@@ -26,14 +26,21 @@ jobs:
           cache: true
 
       - name: gofmt
-        run: test -z "$(gofmt -l jobs/runended_test.go api/runended_test.go)"
+        run: test -z "$(gofmt -l jobs/runended_test.go api/runended_test.go jobs/runended_race_test.go api/runended_next_test.go replay/runended_test.go)"
 
       # Compilation apart from the run, so a build error never reads as a
       # regression failure.
       - name: Compile (vet, and the test binaries with no test run)
         run: |
-          go vet ./jobs ./api
-          go test -count=1 -run '^$' ./jobs ./api
+          go vet ./jobs ./api ./replay
+          go test -count=1 -run '^$' ./jobs ./api ./replay
 
+      # The two tests of the run on 04e0e60, unchanged.
       - name: Regression
-        run: go test ./jobs ./api -run 'TestEndedTurn' -count=1 -v
+        run: go test ./jobs ./api -run '^(TestEndedTurnClosesItsHold|TestEndedTurnWithoutRunEndedTakesNextTurn)$' -count=1 -v
+
+      # What is left after a4c8f85: the next turn, the late run.ended, and
+      # what each record tells own replay. Run whatever the step above says.
+      - name: After closeOpenRuns
+        if: ${{ !cancelled() }}
+        run: go test ./jobs ./api ./replay -run '^(TestEndedTurnLateRunEndedBesideTheFallback|TestEndedTurnFallbackLeavesTheTurnIncomplete|TestEndedTurnWithoutRunEndedNextTurnCompletes|TestEndedTurnHistoryByWhichRecord)$' -count=1 -race -v
