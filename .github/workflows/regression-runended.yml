@@ -1,0 +1,39 @@
+name: Regression (orphaned hold, on main)
+
+# Test-only branch of a fork: reruns the two regression tests for a finished
+# turn whose run.ended never reached control (#98) on current upstream main.
+# The steps follow ci.yml.
+on:
+  push:
+    branches: [test/98-on-71bcffd]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    name: TestEndedTurn (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: test -z "$(gofmt -l jobs/runended_test.go api/runended_test.go)"
+
+      # Compilation apart from the run, so a build error never reads as a
+      # regression failure.
+      - name: Compile (vet, and the test binaries with no test run)
+        run: |
+          go vet ./jobs ./api
+          go test -count=1 -run '^$' ./jobs ./api
+
+      - name: Regression
+        run: go test ./jobs ./api -run 'TestEndedTurn' -count=1 -v
