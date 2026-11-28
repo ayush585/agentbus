@@ -1,0 +1,272 @@
+name: Diagnose (TestLaunchGolden speedup, fork only)
+
+# Test-only branch of a fork, not for upstream. Trees of one package:
+#   base:   upstream main 2beba8a.
+#   sleep0: base plus .github/diag/no-exit-sleep.patch, a diagnostic: the fake
+#     launch child gets GORACE=atexit_sleep_ms=0, so it skips the race
+#     detector's sleep at exit. Race detection stays on in every binary.
+#   par:    the prototype (HEAD^): the cases as parallel subtests of one group.
+#   both:   par plus the same patch.
+#   inject: par plus .github/diag/inject-error.patch: one case fails with
+#     t.Errorf; only for the golden guards, not timed.
+# Jobs:
+#   timing: one ubuntu-latest runner, the four -race test binaries run in
+#     turn, five rounds, the order rotated each round; then the golden each
+#     tree writes, and the prototype's guards on a targeted run and a failed
+#     case.
+#   gate: the gate's go test (-race -tags integration -timeout 20m ./...),
+#     base then par on one runner, with -json, for cmd/agentbus's headroom.
+#   macos: the prototype's golden test on macos-latest, as upstream's CI runs.
+on:
+  push:
+    branches: [test/launch-golden-parallel]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 2beba8a19919a63c373b58613b0471aee755388e
+  PAR: 83c0ba39a636859632f12b10fffb287510ffbc03
+  PKG: github.com/staysup/agentbus/cmd/agentbus
+
+jobs:
+  timing:
+    name: TestLaunchGolden, 4 trees x 5 rounds, -race (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PAR"
+          test "$(git rev-parse "$PAR^")" = "$BASE"
+          test "$(git diff --name-only "$BASE" "$PAR")" = cmd/agentbus/launch_integration_test.go
+          git diff --quiet "$BASE" "$PAR" -- cmd/agentbus/testdata/launch.golden
+          for v in base sleep0; do git worktree add -q "$RUNNER_TEMP/$v" "$BASE"; done
+          for v in par both inject; do git worktree add -q "$RUNNER_TEMP/$v" "$PAR"; done
+          git -C "$RUNNER_TEMP/inject" apply "$GITHUB_WORKSPACE/.github/diag/inject-error.patch"
+          for v in sleep0 both; do git -C "$RUNNER_TEMP/$v" apply "$GITHUB_WORKSPACE/.github/diag/no-exit-sleep.patch"; done
+          for v in base sleep0 par both inject; do echo "--- $v"; git -C "$RUNNER_TEMP/$v" diff --stat "$BASE"; done
+          test -z "$(gofmt -l "$RUNNER_TEMP"/*/cmd/agentbus/launch_integration_test.go)"
+          go version; nproc; uname -r; echo "$ImageOS $ImageVersion"
+      - name: Vet and compile (-race)
+        run: |
+          set -eu
+          for v in base sleep0 par both inject; do
+            (cd "$RUNNER_TEMP/$v" && go vet -tags integration ./cmd/agentbus && go test -c -race -tags integration -o "$RUNNER_TEMP/$v.test" ./cmd/agentbus)
+          done
+      - name: Rounds
+        run: |
+          set -eu
+          printf 'round\ttree\ttest_s\twall_s\n' > "$RUNNER_TEMP/times.tsv"
+          set -- base sleep0 par both
+          for r in 1 2 3 4 5; do
+            for v in "$@"; do
+              out="$RUNNER_TEMP/$v.$r.txt"
+              s=$(date +%s.%N)
+              if ! (cd "$RUNNER_TEMP/$v/cmd/agentbus" && "$RUNNER_TEMP/$v.test" -test.run '^TestLaunchGolden$' -test.count=1 -test.v > "$out" 2>&1); then
+                tail -n 60 "$out"; exit 1
+              fi
+              e=$(date +%s.%N)
+              t=$(sed -n 's/^--- PASS: TestLaunchGolden (\([0-9.]*\)s)$/\1/p' "$out")
+              test -n "$t"
+              case $v in par|both) test "$(grep -c -- '^ *--- PASS: TestLaunchGolden/cases/' "$out")" = 94 ;; esac
+              if grep -q -- '--- FAIL\|WARNING: DATA RACE' "$out"; then tail -n 60 "$out"; exit 1; fi
+              printf '%s\t%s\t%s\t%s\n' "$r" "$v" "$t" "$(awk "BEGIN{printf \"%.1f\", $e - $s}")" | tee -a "$RUNNER_TEMP/times.tsv"
+            done
+            set -- "$2" "$3" "$4" "$1"
+          done
+      - name: Summary
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/times.tsv" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import csv, statistics, sys
+          rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
+          by = {}
+          for r in rows:
+              by.setdefault(r["tree"], []).append(float(r["test_s"]))
+          print("### TestLaunchGolden under -race, seconds\n```")
+          base = statistics.median(by["base"]) if "base" in by else None
+          for v in ("base", "sleep0", "par", "both"):
+              xs = by.get(v, [])
+              if not xs:
+                  continue
+              m = statistics.median(xs)
+              rel = f"  saves {base - m:6.1f}s ({(base - m) / base * 100:4.1f}%)" if base else ""
+              print(f"{v:7} n={len(xs)} median {m:6.1f}  min {min(xs):6.1f}  max {max(xs):6.1f}  [{' '.join(f'{x:.1f}' for x in xs)}]{rel}")
+          print("```")
+          EOF
+      # Each -update-launch run starts from a sentinel golden, so a write and
+      # no write tell apart. Every tree, all cases: the golden written is the
+      # committed one, byte for byte. Then the prototype's guards:
+      #   targeted: one case, no update; it passes, its subtest passes, and
+      #     the golden is not compared (nor touched).
+      #   targeted + update: fails, the sentinel stays.
+      #   inject + update: all cases, one fails with t.Errorf (its output
+      #     still returned); fails, the sentinel stays.
+      - name: The golden each tree writes, and when it must not
+        run: |
+          set -eu
+          g=cmd/agentbus/testdata/launch.golden
+          sentinel() { printf 'sentinel: not written\n' > "$RUNNER_TEMP/$1/$g"; }
+          untouched() { test "$(cat "$RUNNER_TEMP/$1/$g")" = 'sentinel: not written'; }
+          # tbin tree name args...: runs a tree's binary in its package folder,
+          # output to $RUNNER_TEMP/<tree>.<name>.txt; the exit code is in rc.
+          tbin() {
+            v=$1 n=$2; shift 2
+            set +e
+            (cd "$RUNNER_TEMP/$v/cmd/agentbus" && "$RUNNER_TEMP/$v.test" -test.count=1 "$@" > "$RUNNER_TEMP/$v.$n.txt" 2>&1)
+            rc=$?
+            set -e
+            echo "== $v $n: exit $rc"
+            grep -E -- '^--- |--- FAIL|injected failure|golden|cases not run|^(ok|FAIL|PASS)$' "$RUNNER_TEMP/$v.$n.txt" | head -n 8 || true
+          }
+          for v in base sleep0 par both; do
+            sentinel $v
+            tbin $v update -test.run '^TestLaunchGolden$' -update-launch
+            test "$rc" = 0
+            git -C "$RUNNER_TEMP/$v" diff --exit-code --stat -- "$g"
+            git -C "$RUNNER_TEMP/$v" diff --quiet "$BASE" -- "$g"
+            echo "$v: written golden is the committed one ($(sha256sum < "$RUNNER_TEMP/$v/$g"))"
+          done
+          one='^TestLaunchGolden$/^cases$/^claude_edit_none$'
+          tbin par targeted -test.run "$one" -test.v
+          test "$rc" = 0
+          test "$(grep -c -- '^ *--- PASS: TestLaunchGolden/cases/' "$RUNNER_TEMP/par.targeted.txt")" = 1
+          grep -q -- '^ *--- PASS: TestLaunchGolden/cases/claude_edit_none ' "$RUNNER_TEMP/par.targeted.txt"
+          grep -q '93 of 94 cases not run: the golden is not compared' "$RUNNER_TEMP/par.targeted.txt"
+          git -C "$RUNNER_TEMP/par" diff --exit-code --stat -- "$g"
+          sentinel par
+          tbin par targeted-update -test.run "$one" -test.v -update-launch
+          test "$rc" -ne 0
+          grep -q -- '^ *--- PASS: TestLaunchGolden/cases/claude_edit_none ' "$RUNNER_TEMP/par.targeted-update.txt"
+          grep -q -- '-update-launch with 93 of 94 cases not run: the golden is written only from all of them' "$RUNNER_TEMP/par.targeted-update.txt"
+          untouched par
+          git -C "$RUNNER_TEMP/par" checkout -q -- "$g"
+          sentinel inject
+          tbin inject update -test.run '^TestLaunchGolden$' -test.v -update-launch
+          test "$rc" -ne 0
+          grep -q -- '^ *--- FAIL: TestLaunchGolden/cases/claude_edit_none ' "$RUNNER_TEMP/inject.update.txt"
+          test "$(grep -c -- '^ *--- PASS: TestLaunchGolden/cases/' "$RUNNER_TEMP/inject.update.txt")" = 93
+          grep -q 'claude edit none: injected failure' "$RUNNER_TEMP/inject.update.txt"
+          grep -q 'a case failed; the golden is neither compared nor written' "$RUNNER_TEMP/inject.update.txt"
+          untouched inject
+          echo "guards: a targeted run passes uncompared; targeted+update and a t.Errorf case leave the sentinel"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: timing
+          path: |
+            ${{ runner.temp }}/times.tsv
+            ${{ runner.temp }}/*.txt
+
+  gate:
+    name: the gate's go test, 20m, base then par (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PAR"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/par" "$PAR"
+          go version; nproc; uname -r; echo "$ImageOS $ImageVersion"
+      - name: Compile
+        run: |
+          set -eu
+          for v in base par; do (cd "$RUNNER_TEMP/$v" && go test -race -tags integration -count=1 -run '^$' ./... > /dev/null); done
+      - name: Run, base then par
+        run: |
+          set +e
+          for v in base par; do
+            cd "$RUNNER_TEMP/$v"
+            start=$(date +%s)
+            go test -race -tags integration -count=1 -json -timeout 20m ./... > "$RUNNER_TEMP/$v.json" 2> "$RUNNER_TEMP/$v.stderr"
+            echo "$v: go test exit $?, wall $(( $(date +%s) - start ))s"
+            tail -n 5 "$RUNNER_TEMP/$v.stderr"
+          done
+      - name: Where the time goes
+        if: always()
+        run: |
+          for v in base par; do
+            echo "## $v" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 "$GITHUB_WORKSPACE/.github/diag/timing.py" "$RUNNER_TEMP/$v.json" "$PKG" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gate-json
+          path: |
+            ${{ runner.temp }}/base.*
+            ${{ runner.temp }}/par.*
+
+  macos:
+    name: the prototype's golden on macos-latest, -race x3
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PAR"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/par" "$PAR"
+          go version; sysctl -n hw.ncpu; sw_vers; echo "$ImageOS $ImageVersion"
+      - name: Vet and compile
+        run: |
+          set -eu
+          for v in base par; do (cd "$RUNNER_TEMP/$v" && go vet -tags integration ./cmd/agentbus && go test -race -tags integration -count=1 -run '^$' ./cmd/agentbus); done
+      - name: Base, once
+        working-directory: ${{ runner.temp }}/base
+        run: |
+          set -o pipefail
+          go test -race -tags integration -count=1 -v -run '^TestLaunchGolden$' ./cmd/agentbus 2>&1 | tee "$RUNNER_TEMP/base.txt" | grep -E -- '^--- |^(ok|FAIL)\s'
+      - name: Prototype, three times
+        working-directory: ${{ runner.temp }}/par
+        run: |
+          set -o pipefail
+          go test -race -tags integration -count=3 -v -run '^TestLaunchGolden$' ./cmd/agentbus > "$RUNNER_TEMP/par.txt" 2>&1 || { tail -n 60 "$RUNNER_TEMP/par.txt"; exit 1; }
+          grep -E -- '^--- |^(ok|FAIL)\s' "$RUNNER_TEMP/par.txt"
+          test "$(grep -c -- '^--- PASS: TestLaunchGolden ' "$RUNNER_TEMP/par.txt")" = 3
+          test "$(grep -c -- '^ *--- PASS: TestLaunchGolden/cases/' "$RUNNER_TEMP/par.txt")" = 282
+          if grep -q -- '--- FAIL\|WARNING: DATA RACE' "$RUNNER_TEMP/par.txt"; then exit 1; fi
+      - name: The golden the prototype writes
+        working-directory: ${{ runner.temp }}/par
+        run: |
+          set -eu
+          echo 'sentinel: not written' > cmd/agentbus/testdata/launch.golden
+          go test -race -tags integration -count=1 -run '^TestLaunchGolden$' ./cmd/agentbus -update-launch
+          git diff --exit-code --stat -- cmd/agentbus/testdata/launch.golden
+          git diff --quiet "$BASE" -- cmd/agentbus/testdata/launch.golden
+          echo "par on macOS: the golden written over a sentinel is the committed one"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: macos
+          path: ${{ runner.temp }}/*.txt

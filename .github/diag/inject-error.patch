@@ -1,0 +1,16 @@
+diff --git a/cmd/agentbus/launch_integration_test.go b/cmd/agentbus/launch_integration_test.go
+index 14b0eda..751927e 100644
+--- a/cmd/agentbus/launch_integration_test.go
++++ b/cmd/agentbus/launch_integration_test.go
+@@ -457,6 +457,11 @@ func runLaunchCase(t *testing.T, self string, c launchCase) string {
+ 	}
+ 	var b strings.Builder
+ 	fmt.Fprintf(&b, "=== %s\n", c.name)
++	// Diagnostic (fork only): one case fails with t.Errorf and still
++	// returns its output, so the golden is written only if nothing guards it.
++	if c.name == "claude edit none" {
++		t.Errorf("%s: injected failure", c.name)
++	}
+ 	n := 0
+ 	var prev engine.Request
+ 	for _, req := range c.turns {
