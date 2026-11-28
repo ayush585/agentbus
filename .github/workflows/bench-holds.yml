@@ -16,6 +16,8 @@ permissions:
 
 env:
   BASE: 71bcffdd232b867a9b1c1ed8710d4093844e321e
+  QUERY: 6bb8490a8905fa04ee5dd0c4f0752d99f9dfe040
+  INDEX: a78dbdb66d4169f016134c9b6dc0863347508cdc
 
 jobs:
   bench:
@@ -37,13 +39,15 @@ jobs:
         run: |
           set -eu
           git log --oneline -4
-          test "$(git rev-parse HEAD~3)" = "$BASE"
+          test "$(git rev-parse "$QUERY^")" = "$BASE"
+          test "$(git rev-parse "$INDEX^")" = "$QUERY"
+          git merge-base --is-ancestor "$INDEX" HEAD
           git worktree add -q "$RUNNER_TEMP/base" "$BASE"
-          git worktree add -q "$RUNNER_TEMP/query" HEAD~2
-          git worktree add -q "$RUNNER_TEMP/index" HEAD~1
+          git worktree add -q "$RUNNER_TEMP/query" "$QUERY"
+          git worktree add -q "$RUNNER_TEMP/index" "$INDEX"
           cp "$RUNNER_TEMP/query/store/holds_bench_test.go" "$RUNNER_TEMP/base/store/"
           for t in base query index; do cmp store/holds_bench_test.go "$RUNNER_TEMP/$t/store/holds_bench_test.go"; done
-          git diff --stat "$BASE" HEAD~1
+          git diff --stat "$BASE" "$INDEX"
           go version
           nproc
           grep -m1 'model name' /proc/cpuinfo
@@ -65,15 +69,22 @@ jobs:
           go test ./store -count=1 -race -v -run '^(TestSessionHoldsAreOpenHoldsOfTheSession|TestSessionHoldsReadOnlyRunEvents|TestOpenCountsHoldsByID|TestRestartClosesStaleHolds|TestOldRunEventsRenamedOnOpen|TestAgentAndFolderFromTurns)$'
           go test ./store ./jobs ./run -count=1 -race
 
-      # The plan test needs the index: on the first commit alone it fails.
+      # The plan test comes with the index: the second commit's tests on the
+      # first commit's store must fail it, and fail it on the plan (a test
+      # that is not there, or does not build, would also exit non-zero or 0).
       - name: The plan test fails without the index (query tree)
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/query
         run: |
           go test ./store -count=1 -v -run '^TestSessionHoldsAreOpenHoldsOfTheSession$'
-          if go test ./store -count=1 -v -run '^TestSessionHoldsReadOnlyRunEvents$'; then
-            echo "the plan test passed without the index"; exit 1
-          fi
+          git show "$INDEX:store/store_test.go" > store/store_test.go
+          status=0
+          go test ./store -count=1 -v -run '^TestSessionHoldsReadOnlyRunEvents$' > "$RUNNER_TEMP/plan.txt" 2>&1 || status=$?
+          git checkout -- store/store_test.go
+          cat "$RUNNER_TEMP/plan.txt"
+          test "$status" -ne 0
+          grep -q -- '--- FAIL: TestSessionHoldsReadOnlyRunEvents' "$RUNNER_TEMP/plan.txt"
+          grep -q 'want a search of events_session_kind' "$RUNNER_TEMP/plan.txt"
 
       - name: Benchmarks, base / query / index, interleaved
         if: ${{ !cancelled() }}
@@ -125,10 +136,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: The patch alone (HEAD~1), without this workflow and the probe
+      - name: The patch alone, without this workflow and the probe
         run: |
-          test "$(git rev-parse HEAD~3)" = "$BASE"
-          git checkout -q HEAD~1
+          test "$(git rev-parse "$INDEX~2")" = "$BASE"
+          git checkout -q "$INDEX"
           git log --oneline -3
 
       - name: make gate
