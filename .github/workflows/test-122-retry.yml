@@ -112,30 +112,14 @@ jobs:
         working-directory: ${{ runner.temp }}/f
         run: go test -race -count=1 ./queue ./jobs
 
-  fix-gate:
-    name: make gate on the fix
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: make gate
-        run: |
-          git worktree add -q "$RUNNER_TEMP/f" "$FIX"
-          cd "$RUNNER_TEMP/f" && go version && make gate 2>&1 | tee "$RUNNER_TEMP/gate.txt"; rc=${PIPESTATUS[0]}
-          { echo '### make gate, fix'; echo '```'; grep -E -- '^(--- FAIL|FAIL|ok )' "$RUNNER_TEMP/gate.txt" | grep -v '^ok ' ; echo "exit $rc"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
 
-  base-gate:
-    name: make gate on base (for comparison)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  # make gate on the fix failed only in TestXProcStopWhileTheCopyIsMade/stop
+  # (stop ended late), a known flake; on base it passed. The test alone, 20
+  # rounds alternating base and fix on one runner.
+  stop-flake:
+    name: TestXProcStopWhileTheCopyIsMade alone, base / fix x20 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
@@ -145,9 +129,29 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: make gate
+      - name: Two trees
         run: |
-          git worktree add -q "$RUNNER_TEMP/b" "$BASE"
-          cd "$RUNNER_TEMP/b" && go version && make gate 2>&1 | tee "$RUNNER_TEMP/gate.txt"; rc=${PIPESTATUS[0]}
-          { echo '### make gate, base'; echo '```'; grep -E -- '^(--- FAIL|FAIL|ok )' "$RUNNER_TEMP/gate.txt" | grep -v '^ok ' ; echo "exit $rc"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/fix" "$FIX"
+          for t in base fix; do (cd "$RUNNER_TEMP/$t" && go vet -tags integration ./cmd/agentbus && go test -race -tags integration -count=1 -run '^$' ./cmd/agentbus); done
+      - name: 20 rounds
+        run: |
+          set -u
+          name=TestXProcStopWhileTheCopyIsMade
+          for round in $(seq 20); do
+            for t in base fix; do
+              log="$RUNNER_TEMP/$t-$round.txt"
+              if (cd "$RUNNER_TEMP/$t" && go test ./cmd/agentbus -race -tags integration -count=1 -timeout 10m -run "^$name\$" > "$log" 2>&1); then r=pass; else r=FAIL; fi
+              if grep -q 'no tests to run' "$log"; then r=MISSING; fi
+              echo "$round $t $r" | tee -a "$RUNNER_TEMP/runs.txt"
+              if [ "$r" != pass ]; then grep -E -- '--- FAIL|_test.go:[0-9]+: (stop|a stopped)|panic:' "$log" | head -6 || true; fi
+            done
+          done
+          {
+            echo "### $name alone (runs / failures)"
+            echo '```'
+            awk '{n[$2]++; if ($3!="pass") f[$2]++} END {for (k in n) printf "%-6s %d / %d
+", k, n[k], f[k]+0}' "$RUNNER_TEMP/runs.txt" | sort
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          ! grep -q MISSING "$RUNNER_TEMP/runs.txt"
