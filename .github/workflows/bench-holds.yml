@@ -1,0 +1,135 @@
+name: Bench (#128 open holds, fork only)
+
+# Test-only branch of a fork, not for upstream. On one runner, one Go and one
+# dataset, it compares upstream 71bcffd (base), the patch's first commit (a
+# next turn reads its own session's holds: query) and its second (with
+# events_session_kind: index). store/holds_bench_test.go comes with the
+# patch and is copied into the base tree unchanged. Rounds alternate the
+# three trees so a slow minute of the runner falls on all of them.
+on:
+  push:
+    branches: [test/128-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 71bcffdd232b867a9b1c1ed8710d4093844e321e
+
+jobs:
+  bench:
+    name: Bench base, query, index (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Three trees, one bench file
+        run: |
+          set -eu
+          git log --oneline -4
+          test "$(git rev-parse HEAD~3)" = "$BASE"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/query" HEAD~2
+          git worktree add -q "$RUNNER_TEMP/index" HEAD~1
+          cp "$RUNNER_TEMP/query/store/holds_bench_test.go" "$RUNNER_TEMP/base/store/"
+          for t in base query index; do cmp store/holds_bench_test.go "$RUNNER_TEMP/$t/store/holds_bench_test.go"; done
+          git diff --stat "$BASE" HEAD~1
+          go version
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+
+      - name: gofmt
+        run: test -z "$(gofmt -l store/store.go store/store_test.go store/holds_bench_test.go store/holds_probe_test.go)"
+
+      # Compilation apart from the runs, so a build error never reads as a
+      # test or benchmark result.
+      - name: Compile (vet, and each tree's store tests with no test run)
+        run: |
+          for t in base query index; do
+            (cd "$RUNNER_TEMP/$t" && go vet ./store && go test -count=1 -run '^$' ./store)
+          done
+
+      - name: Store tests on the patch
+        working-directory: ${{ runner.temp }}/index
+        run: |
+          go test ./store -count=1 -race -v -run '^(TestSessionHoldsAreOpenHoldsOfTheSession|TestSessionHoldsReadOnlyRunEvents|TestOpenCountsHoldsByID|TestRestartClosesStaleHolds|TestOldRunEventsRenamedOnOpen|TestAgentAndFolderFromTurns)$'
+          go test ./store ./jobs ./run -count=1 -race
+
+      # The plan test needs the index: on the first commit alone it fails.
+      - name: The plan test fails without the index (query tree)
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/query
+        run: |
+          go test ./store -count=1 -v -run '^TestSessionHoldsAreOpenHoldsOfTheSession$'
+          if go test ./store -count=1 -v -run '^TestSessionHoldsReadOnlyRunEvents$'; then
+            echo "the plan test passed without the index"; exit 1
+          fi
+
+      - name: Benchmarks, base / query / index, interleaved
+        if: ${{ !cancelled() }}
+        run: |
+          set -eu
+          for round in 1 2 3 4; do
+            for t in base query index; do
+              echo "== round $round: $t"
+              (cd "$RUNNER_TEMP/$t" && go test ./store -run '^$' -bench '^Benchmark(Continuation|OpenHolds|Append)$' -benchmem -count 2 -timeout 30m) | tee -a "$RUNNER_TEMP/$t.txt"
+            done
+          done
+
+      - name: "Probe (index choices on the patch): plans, sizes, build times"
+        if: ${{ !cancelled() }}
+        run: AGENTBUS_HOLDS_PROBE=1 go test ./store -count=1 -run '^TestHoldsProbe$' -v
+
+      - name: "Probe (index choices on the patch): benchmarks"
+        if: ${{ !cancelled() }}
+        run: go test ./store -run '^$' -bench '^BenchmarkProbe' -benchmem -count 6 -timeout 30m | tee "$RUNNER_TEMP/probe.txt"
+
+      - name: benchstat
+        if: ${{ !cancelled() }}
+        run: |
+          go install golang.org/x/perf/cmd/benchstat@latest
+          go version -m "$(go env GOPATH)/bin/benchstat" | head -3
+          cd "$RUNNER_TEMP"
+          {
+            echo '### base / query / index'
+            echo '```'
+            "$(go env GOPATH)/bin/benchstat" base.txt query.txt index.txt
+            echo '```'
+            echo '### index choices (patch tree)'
+            echo '```'
+            "$(go env GOPATH)/bin/benchstat" -col /index probe.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  gate:
+    name: make gate on the patch (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: The patch alone (HEAD~1), without this workflow and the probe
+        run: |
+          test "$(git rev-parse HEAD~3)" = "$BASE"
+          git checkout -q HEAD~1
+          git log --oneline -3
+
+      - name: make gate
+        run: make gate
