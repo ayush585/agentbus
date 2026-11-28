@@ -1,0 +1,141 @@
+name: Diagnose (cmd/agentbus 20m timeout on ec52f29, fork only)
+
+# Test-only branch of a fork, not for upstream. Upstream main ec52f29's gate
+# (run 46186053992) hit the 20m limit in cmd/agentbus with
+# TestRestartUpMinute 52s into its 60s wait. Three jobs on ubuntu-latest, the
+# runner upstream's gate uses, all on ec52f29 and with the gate's flags
+# (-race -tags integration):
+#   isolated: TestRestartUpMinute alone, three times.
+#   package: the whole cmd/agentbus package with -json and a 60m timeout, so
+#     the suite can finish; where the time goes, per test and per phase.
+#   gate-shape: the gate's go test over ./... with -json and a 60m timeout,
+#     for cmd/agentbus's time next to the other packages, as in CI.
+on:
+  push:
+    branches: [test/cmd-agentbus-timeout-ec52f29]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SHA: ec52f2942c3011b95a8d23b680e877b011ce2137
+
+jobs:
+  isolated:
+    name: TestRestartUpMinute alone x3
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$SHA"
+          git diff --stat "$SHA" HEAD
+          git worktree add -q "$RUNNER_TEMP/t" "$SHA"
+          go version; nproc; uname -r
+      - name: Compile
+        working-directory: ${{ runner.temp }}/t
+        run: go test -race -tags integration -count=1 -run '^$' ./cmd/agentbus
+      - name: Run
+        working-directory: ${{ runner.temp }}/t
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          go test -race -tags integration -count=3 -v -timeout 15m -run '^TestRestartUpMinute$' ./cmd/agentbus 2>&1 | tee "$RUNNER_TEMP/isolated.txt"
+          echo "wall $(( $(date +%s) - start ))s"
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### TestRestartUpMinute alone'; echo '```'; grep -hE -- '--- (PASS|FAIL)|up back after|^(ok|FAIL)\s' "$RUNNER_TEMP/isolated.txt" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  package:
+    name: cmd/agentbus, -json, 60m timeout
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$SHA"
+          git worktree add -q "$RUNNER_TEMP/t" "$SHA"
+          go version; nproc; uname -r
+      # The build apart from the run, so the timings are the tests'.
+      - name: Compile
+        working-directory: ${{ runner.temp }}/t
+        run: go test -race -tags integration -count=1 -run '^$' ./cmd/agentbus
+      - name: Run
+        working-directory: ${{ runner.temp }}/t
+        run: |
+          start=$(date +%s)
+          set +e
+          go test -race -tags integration -count=1 -json -timeout 60m ./cmd/agentbus > "$RUNNER_TEMP/package.json" 2> "$RUNNER_TEMP/package.stderr"
+          rc=$?
+          set -e
+          echo "go test exit $rc, wall $(( $(date +%s) - start ))s"
+          tail -n 20 "$RUNNER_TEMP/package.stderr"
+      - name: Where the time goes
+        if: always()
+        run: python3 "$GITHUB_WORKSPACE/.github/diag/timing.py" "$RUNNER_TEMP/package.json" github.com/staysup/agentbus/cmd/agentbus | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: package-json
+          path: ${{ runner.temp }}/package.*
+
+  gate-shape:
+    name: ./... as the gate runs it, -json, 60m timeout
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$SHA"
+          git worktree add -q "$RUNNER_TEMP/t" "$SHA"
+          go version; nproc; uname -r
+      - name: Compile
+        working-directory: ${{ runner.temp }}/t
+        run: go test -race -tags integration -count=1 -run '^$' ./...
+      - name: Run
+        working-directory: ${{ runner.temp }}/t
+        run: |
+          start=$(date +%s)
+          set +e
+          go test -race -tags integration -count=1 -json -timeout 60m ./... > "$RUNNER_TEMP/gate.json" 2> "$RUNNER_TEMP/gate.stderr"
+          rc=$?
+          set -e
+          echo "go test exit $rc, wall $(( $(date +%s) - start ))s"
+          tail -n 20 "$RUNNER_TEMP/gate.stderr"
+      - name: Where the time goes
+        if: always()
+        run: python3 "$GITHUB_WORKSPACE/.github/diag/timing.py" "$RUNNER_TEMP/gate.json" github.com/staysup/agentbus/cmd/agentbus | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gate-json
+          path: ${{ runner.temp }}/gate.*
