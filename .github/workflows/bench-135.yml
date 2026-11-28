@@ -1,0 +1,81 @@
+name: Bench (#135 on current main, fork only)
+
+# Test-only branch of a fork, not for upstream. Main (2afff1f) already
+# creates events_session_kind (80e162c), so this measures what #135 itself
+# adds on top: a next turn reads its own session's holds. On one runner, one
+# Go and one dataset; the same benchmark file in both trees; rounds alternate
+# the trees so a slow minute of the runner falls on both.
+on:
+  push:
+    branches: [test/135-bench-on-main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAIN: 2afff1ff4fabf5f9f38ed2917467473877483383
+  PATCH: 7f2a4b0829933446aa4e17b34adc05bdb6210438
+
+jobs:
+  bench:
+    name: Bench main / patch (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees, one bench file
+        run: |
+          set -eu
+          test "$(git rev-parse "$PATCH^")" = "$MAIN"
+          git merge-base --is-ancestor "$PATCH" HEAD
+          git worktree add -q "$RUNNER_TEMP/main" "$MAIN"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          git diff --stat "$MAIN" "$PATCH"
+          test "$(grep -c 'CREATE INDEX IF NOT EXISTS events_session_kind' "$RUNNER_TEMP/patch/store/store.go")" = 1
+          cp "$RUNNER_TEMP/patch/store/holds_bench_test.go" "$RUNNER_TEMP/main/store/"
+          go version
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+      # Compilation apart from the runs, so a build error never reads as a
+      # test or benchmark result.
+      - name: Compile
+        run: |
+          (cd "$RUNNER_TEMP/patch" && test -z "$(gofmt -l store)" && go vet ./store && go test -count=1 -run '^$' ./store)
+          (cd "$RUNNER_TEMP/main" && go vet ./store && go test -count=1 -run '^$' ./store)
+      - name: Store tests on the patch
+        working-directory: ${{ runner.temp }}/patch
+        run: |
+          go test ./store -count=1 -race -v -run '^(TestSessionHoldsAreOpenHoldsOfTheSession|TestSessionHoldsReadOnlyRunEvents|TestQueryPlans.*)$' 2>&1 | tee plan.txt
+          grep -q -- '--- PASS: TestSessionHoldsAreOpenHoldsOfTheSession' plan.txt
+          grep -q -- '--- PASS: TestSessionHoldsReadOnlyRunEvents' plan.txt
+          go test ./store ./jobs ./run -count=1 -race
+      - name: Benchmarks, main / patch, interleaved
+        if: ${{ !cancelled() }}
+        run: |
+          set -eu
+          for round in 1 2 3 4; do
+            for t in main patch; do
+              echo "== round $round: $t"
+              (cd "$RUNNER_TEMP/$t" && go test ./store -run '^$' -bench '^Benchmark(Continuation|OpenHolds|Append)$' -benchmem -count 2 -timeout 30m) | tee -a "$RUNNER_TEMP/$t.txt"
+            done
+          done
+      - name: benchstat
+        if: ${{ !cancelled() }}
+        run: |
+          go install golang.org/x/perf/cmd/benchstat@latest
+          go version -m "$(go env GOPATH)/bin/benchstat" | head -3
+          cd "$RUNNER_TEMP"
+          {
+            echo '### main (2afff1f) / patch (7f2a4b0)'
+            echo '```'
+            "$(go env GOPATH)/bin/benchstat" main.txt patch.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
