@@ -150,8 +150,7 @@ jobs:
           {
             echo "### $name alone (runs / failures)"
             echo '```'
-            awk '{n[$2]++; if ($3!="pass") f[$2]++} END {for (k in n) printf "%-6s %d / %d
-", k, n[k], f[k]+0}' "$RUNNER_TEMP/runs.txt" | sort
+            awk '{n[$2]++; if ($3!="pass") f[$2]++} END {for (k in n) printf "%-6s %d / %d\n", k, n[k], f[k]+0}' "$RUNNER_TEMP/runs.txt" | sort
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           ! grep -q MISSING "$RUNNER_TEMP/runs.txt"
