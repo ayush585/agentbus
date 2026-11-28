@@ -144,3 +144,70 @@ jobs:
 
       - name: make gate
         run: make gate
+
+  # make gate on the patch failed in cmd/agentbus on two tests. They run here,
+  # one at a time, 20 times on upstream base and 20 on the patch, alternating
+  # on one runner; and make gate runs on base as on the patch.
+  gate-failures:
+    name: The gate's failures, base and patch (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Two trees
+        run: |
+          test "$(git rev-parse "$INDEX~2")" = "$BASE"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/patch" "$INDEX"
+          for t in base patch; do (cd "$RUNNER_TEMP/$t" && go vet -tags integration ./cmd/agentbus); done
+
+      - name: Each test alone, 20 rounds of base then patch
+        run: |
+          set -u
+          for round in $(seq 20); do
+            for t in base patch; do
+              for name in TestRunWithSessionRunsNextTurnInSameSession TestSessionRunsOnItsFolderMachine; do
+                log="$RUNNER_TEMP/$t-$name-$round.txt"
+                if (cd "$RUNNER_TEMP/$t" && go test ./cmd/agentbus -race -tags integration -count=1 -timeout 10m -run "^$name\$" > "$log" 2>&1); then r=pass; else r=FAIL; fi
+                echo "$round $t $name $r" | tee -a "$RUNNER_TEMP/runs.txt"
+                if [ "$r" = FAIL ]; then grep -E -- '--- FAIL|_test.go:[0-9]+:|panic:' "$log" | head -8; fi
+              done
+            done
+          done
+          {
+            echo '### The gate failures, alone (runs / failures)'
+            echo '```'
+            awk '{n[$2" "$3]++; if ($4=="FAIL") f[$2" "$3]++} END {for (k in n) printf "%-60s %d / %d\n", k, n[k], f[k]}' "$RUNNER_TEMP/runs.txt" | sort
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  gate-base:
+    name: make gate on upstream base (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Upstream base
+        run: |
+          git checkout -q "$BASE"
+          git log --oneline -1
+
+      - name: make gate
+        run: make gate
