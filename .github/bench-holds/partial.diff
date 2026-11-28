@@ -1,0 +1,70 @@
+diff --git a/store/store.go b/store/store.go
+index 84a47c02d54b7b12dbec8bf08de4250215540897..d8d1a47777898e289f1fbd0f22b1c5e84926e31d 100644
+--- a/store/store.go
++++ b/store/store.go
+@@ -47,6 +47,12 @@ CREATE INDEX IF NOT EXISTS events_kind ON events(kind, seq);
+ CREATE INDEX IF NOT EXISTS events_turn ON events(session, turn);
+ CREATE INDEX IF NOT EXISTS events_by_turn ON events(turn, seq);
+ CREATE INDEX IF NOT EXISTS events_time ON events(time);
++-- A session's run events: a next turn's open holds (openHoldsOfSession) and its
++-- resume id read them without stepping over its model calls. A query takes it
++-- only with a term that implies its WHERE: that WHERE as written, or a kind =
++-- of one of the two.
++CREATE INDEX IF NOT EXISTS events_session_runs ON events(session, kind)
++	WHERE kind = 'run.started' OR kind = 'run.ended';
+ -- A retry sends the same conversation, so the same turn: turn.started is kept
+ -- once per (session, turn).
+ CREATE UNIQUE INDEX IF NOT EXISTS events_turn_started ON events(session, turn)
+@@ -722,10 +728,12 @@ func (s *Store) openHoldsOfSession(session string, hi int64) ([]OpenHold, error)
+ 
+ // openHoldsWhere is the query of OpenHolds over the run events that match
+ // where. A hold is open while it has a run.started and no run.ended, counted
+-// by session and hold, so one hold id in two sessions is two holds.
++// by session and hold, so one hold id in two sessions is two holds. Its kind
++// term is events_session_runs's WHERE as written: SQLite does not read kind IN
++// (...) as implying it.
+ func openHoldsWhere(where string) string {
+ 	return `SELECT session, json_extract(data, '$.hold') AS hold, MAX(turn) FROM events
+-		WHERE ` + where + ` AND kind IN ('run.started', 'run.ended')
++		WHERE ` + where + ` AND (kind = 'run.started' OR kind = 'run.ended')
+ 		GROUP BY session, hold
+ 		HAVING SUM(kind = 'run.started') > 0 AND SUM(kind = 'run.ended') = 0
+ 		ORDER BY MIN(seq)`
+diff --git a/store/store_test.go b/store/store_test.go
+index 370f0fef09f1ef5314a1574c06106210ac39426a..cf7018610c76550291c61f2cfe13ce57ed4654b3 100644
+--- a/store/store_test.go
++++ b/store/store_test.go
+@@ -436,6 +436,33 @@ func TestSessionHoldsAreOpenHoldsOfTheSession(t *testing.T) {
+ 	}
+ }
+ 
++// The session's holds are read through events_session_runs: its run events
++// only, however many model calls the session holds (#128). The store runs no
++// ANALYZE, so the plan does not depend on what the store holds.
++func TestSessionHoldsReadOnlyRunEvents(t *testing.T) {
++	s := newStore(t)
++	rows, err := s.r.Query(`EXPLAIN QUERY PLAN `+openHoldsWhere(`session = ? AND seq <= ?`), "s", 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer rows.Close()
++	var plan []string
++	for rows.Next() {
++		var id, parent, unused int
++		var detail string
++		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
++			t.Fatal(err)
++		}
++		plan = append(plan, detail)
++	}
++	if err := rows.Err(); err != nil {
++		t.Fatal(err)
++	}
++	if got := strings.Join(plan, "; "); !strings.Contains(got, "USING INDEX events_session_runs (session=? AND kind=?") {
++		t.Fatalf("plan %q, want a search of events_session_runs by session and kind", got)
++	}
++}
++
+ // Only a run's child makes a session open. The guess that a model call in the
+ // last 30 minutes meant open is gone.
+ func TestOpenOnlyWhileARunsChildRuns(t *testing.T) {

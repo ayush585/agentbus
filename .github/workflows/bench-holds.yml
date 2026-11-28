@@ -1,11 +1,15 @@
 name: Bench (#128 open holds, fork only)
 
 # Test-only branch of a fork, not for upstream. On one runner, one Go and one
-# dataset, it compares upstream 71bcffd (base), the patch's first commit (a
-# next turn reads its own session's holds: query) and its second (with
-# events_session_kind: index). store/holds_bench_test.go comes with the
-# patch and is copied into the base tree unchanged. Rounds alternate the
-# three trees so a slow minute of the runner falls on all of them.
+# dataset, it compares the two indexes the patch could ship on top of its
+# first commit (a next turn reads its own session's holds: query): the full
+# (session, kind) index (the second commit: full), and a partial index of a
+# session's run events (.github/bench-holds/partial.diff on the first commit:
+# partial). Rounds alternate the trees so a slow minute of the runner falls on
+# both.
+#
+# Earlier runs of this branch measured upstream base against query and full,
+# and make gate on base and on full.
 on:
   push:
     branches: [test/128-bench]
@@ -18,12 +22,14 @@ env:
   BASE: 71bcffdd232b867a9b1c1ed8710d4093844e321e
   QUERY: 6bb8490a8905fa04ee5dd0c4f0752d99f9dfe040
   INDEX: a78dbdb66d4169f016134c9b6dc0863347508cdc
+  # The tree of the partial candidate's commit (88cd7c6, on QUERY).
+  PARTIAL_TREE: ef3c0e0fe910957e8666884bb7f507a1a9a5af65
 
 jobs:
   bench:
-    name: Bench base, query, index (ubuntu-24.04)
+    name: Bench full vs partial index (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,75 +41,79 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Three trees, one bench file
+      - name: Trees, one bench file and one probe
         run: |
           set -eu
-          git log --oneline -4
           test "$(git rev-parse "$QUERY^")" = "$BASE"
           test "$(git rev-parse "$INDEX^")" = "$QUERY"
           git merge-base --is-ancestor "$INDEX" HEAD
-          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
           git worktree add -q "$RUNNER_TEMP/query" "$QUERY"
-          git worktree add -q "$RUNNER_TEMP/index" "$INDEX"
-          cp "$RUNNER_TEMP/query/store/holds_bench_test.go" "$RUNNER_TEMP/base/store/"
-          for t in base query index; do cmp store/holds_bench_test.go "$RUNNER_TEMP/$t/store/holds_bench_test.go"; done
-          git diff --stat "$BASE" "$INDEX"
+          git worktree add -q "$RUNNER_TEMP/full" "$INDEX"
+          git worktree add -q "$RUNNER_TEMP/partial" "$QUERY"
+          git -C "$RUNNER_TEMP/partial" apply --index "$GITHUB_WORKSPACE/.github/bench-holds/partial.diff"
+          test "$(git -C "$RUNNER_TEMP/partial" write-tree)" = "$PARTIAL_TREE"
+          git -C "$RUNNER_TEMP/partial" diff --cached --stat
+          git diff --stat "$QUERY" "$INDEX"
+          for t in full partial; do
+            cp store/holds_probe_test.go "$RUNNER_TEMP/$t/store/"
+            cmp store/holds_bench_test.go "$RUNNER_TEMP/$t/store/holds_bench_test.go"
+          done
           go version
           nproc
           grep -m1 'model name' /proc/cpuinfo
 
       - name: gofmt
-        run: test -z "$(gofmt -l store/store.go store/store_test.go store/holds_bench_test.go store/holds_probe_test.go)"
+        run: |
+          test -z "$(gofmt -l store/holds_probe_test.go)"
+          cd "$RUNNER_TEMP/partial" && test -z "$(gofmt -l store/store.go store/store_test.go)"
 
       # Compilation apart from the runs, so a build error never reads as a
       # test or benchmark result.
       - name: Compile (vet, and each tree's store tests with no test run)
         run: |
-          for t in base query index; do
+          for t in full partial; do
             (cd "$RUNNER_TEMP/$t" && go vet ./store && go test -count=1 -run '^$' ./store)
           done
 
-      - name: Store tests on the patch
-        working-directory: ${{ runner.temp }}/index
+      - name: Store tests on partial
+        working-directory: ${{ runner.temp }}/partial
         run: |
-          go test ./store -count=1 -race -v -run '^(TestSessionHoldsAreOpenHoldsOfTheSession|TestSessionHoldsReadOnlyRunEvents|TestOpenCountsHoldsByID|TestRestartClosesStaleHolds|TestOldRunEventsRenamedOnOpen|TestAgentAndFolderFromTurns)$'
+          go test ./store -count=1 -race -v -run '^(TestSessionHoldsAreOpenHoldsOfTheSession|TestSessionHoldsReadOnlyRunEvents|TestSessionAcrossAgents|TestOpenCountsHoldsByID|TestRestartClosesStaleHolds|TestOldRunEventsRenamedOnOpen|TestAgentAndFolderFromTurns)$'
           go test ./store ./jobs ./run -count=1 -race
 
-      # The plan test comes with the index: the second commit's tests on the
-      # first commit's store must fail it, and fail it on the plan (a test
-      # that is not there, or does not build, would also exit non-zero or 0).
-      - name: The plan test fails without the index (query tree)
+      # partial's plan test on the query tree's store must fail, on the plan.
+      - name: The plan test fails without the partial index (query tree)
         if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}/query
         run: |
-          go test ./store -count=1 -v -run '^TestSessionHoldsAreOpenHoldsOfTheSession$'
-          git show "$INDEX:store/store_test.go" > store/store_test.go
+          cp "$RUNNER_TEMP/partial/store/store_test.go" store/store_test.go
           status=0
           go test ./store -count=1 -v -run '^TestSessionHoldsReadOnlyRunEvents$' > "$RUNNER_TEMP/plan.txt" 2>&1 || status=$?
           git checkout -- store/store_test.go
           cat "$RUNNER_TEMP/plan.txt"
           test "$status" -ne 0
           grep -q -- '--- FAIL: TestSessionHoldsReadOnlyRunEvents' "$RUNNER_TEMP/plan.txt"
-          grep -q 'want a search of events_session_kind' "$RUNNER_TEMP/plan.txt"
+          grep -q 'want a search of events_session_runs' "$RUNNER_TEMP/plan.txt"
 
-      - name: Benchmarks, base / query / index, interleaved
+      - name: "Probe on each tree: plans, index size, Open, ResumeID, ResumeStale"
+        if: ${{ !cancelled() }}
+        run: |
+          set -eu
+          for t in full partial; do
+            echo "=== $t"
+            (cd "$RUNNER_TEMP/$t" && AGENTBUS_HOLDS_PROBE=1 go test ./store -count=1 -run '^TestHoldsProbe$' -v)
+          done
+
+      - name: Benchmarks, full / partial, interleaved
         if: ${{ !cancelled() }}
         run: |
           set -eu
           for round in 1 2 3 4; do
-            for t in base query index; do
+            for t in full partial; do
               echo "== round $round: $t"
               (cd "$RUNNER_TEMP/$t" && go test ./store -run '^$' -bench '^Benchmark(Continuation|OpenHolds|Append)$' -benchmem -count 2 -timeout 30m) | tee -a "$RUNNER_TEMP/$t.txt"
             done
           done
-
-      - name: "Probe (index choices on the patch): plans, sizes, build times"
-        if: ${{ !cancelled() }}
-        run: AGENTBUS_HOLDS_PROBE=1 go test ./store -count=1 -run '^TestHoldsProbe$' -v
-
-      - name: "Probe (index choices on the patch): benchmarks"
-        if: ${{ !cancelled() }}
-        run: go test ./store -run '^$' -bench '^BenchmarkProbe' -benchmem -count 6 -timeout 30m | tee "$RUNNER_TEMP/probe.txt"
 
       - name: benchstat
         if: ${{ !cancelled() }}
@@ -112,18 +122,14 @@ jobs:
           go version -m "$(go env GOPATH)/bin/benchstat" | head -3
           cd "$RUNNER_TEMP"
           {
-            echo '### base / query / index'
+            echo '### full / partial'
             echo '```'
-            "$(go env GOPATH)/bin/benchstat" base.txt query.txt index.txt
-            echo '```'
-            echo '### index choices (patch tree)'
-            echo '```'
-            "$(go env GOPATH)/bin/benchstat" -col /index probe.txt
+            "$(go env GOPATH)/bin/benchstat" full.txt partial.txt
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   gate:
-    name: make gate on the patch (ubuntu-latest)
+    name: make gate on partial (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -136,22 +142,25 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: The patch alone, without this workflow and the probe
+      - name: The partial tree alone, without this workflow and the probe
         run: |
-          test "$(git rev-parse "$INDEX~2")" = "$BASE"
-          git checkout -q "$INDEX"
-          git log --oneline -3
+          cp .github/bench-holds/partial.diff "$RUNNER_TEMP/"
+          git checkout -q "$QUERY"
+          git apply --index "$RUNNER_TEMP/partial.diff"
+          test "$(git write-tree)" = "$PARTIAL_TREE"
+          git status --short
 
       - name: make gate
         run: make gate
 
-  # make gate on the patch failed in cmd/agentbus on two tests. They run here,
-  # one at a time, 20 times on upstream base and 20 on the patch, alternating
-  # on one runner; and make gate runs on base as on the patch.
+  # make gate failed on base and on full in cmd/agentbus. The three tests it
+  # failed run here one at a time, 20 rounds of base, full and partial on one
+  # runner. TestXProcStopWhileTheCopyIsMade failed once on full and had not
+  # yet run alone on base.
   gate-failures:
-    name: The gate's failures, base and patch (ubuntu-latest)
+    name: The gate's failures, base / full / partial (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
         with:
@@ -163,21 +172,24 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Two trees
+      - name: Three trees
         run: |
-          test "$(git rev-parse "$INDEX~2")" = "$BASE"
           git worktree add -q "$RUNNER_TEMP/base" "$BASE"
-          git worktree add -q "$RUNNER_TEMP/patch" "$INDEX"
-          for t in base patch; do (cd "$RUNNER_TEMP/$t" && go vet -tags integration ./cmd/agentbus); done
+          git worktree add -q "$RUNNER_TEMP/full" "$INDEX"
+          git worktree add -q "$RUNNER_TEMP/partial" "$QUERY"
+          git -C "$RUNNER_TEMP/partial" apply --index "$GITHUB_WORKSPACE/.github/bench-holds/partial.diff"
+          test "$(git -C "$RUNNER_TEMP/partial" write-tree)" = "$PARTIAL_TREE"
+          for t in base full partial; do (cd "$RUNNER_TEMP/$t" && go vet -tags integration ./cmd/agentbus); done
 
-      - name: Each test alone, 20 rounds of base then patch
+      - name: Each test alone, 20 rounds of base, full, partial
         run: |
           set -u
           for round in $(seq 20); do
-            for t in base patch; do
-              for name in TestRunWithSessionRunsNextTurnInSameSession TestSessionRunsOnItsFolderMachine; do
+            for t in base full partial; do
+              for name in TestRunWithSessionRunsNextTurnInSameSession TestSessionRunsOnItsFolderMachine TestXProcStopWhileTheCopyIsMade; do
                 log="$RUNNER_TEMP/$t-$name-$round.txt"
                 if (cd "$RUNNER_TEMP/$t" && go test ./cmd/agentbus -race -tags integration -count=1 -timeout 10m -run "^$name\$" > "$log" 2>&1); then r=pass; else r=FAIL; fi
+                if grep -q 'no tests to run' "$log"; then r=MISSING; fi
                 echo "$round $t $name $r" | tee -a "$RUNNER_TEMP/runs.txt"
                 if [ "$r" = FAIL ]; then grep -E -- '--- FAIL|_test.go:[0-9]+:|panic:' "$log" | head -8; fi
               done
@@ -186,28 +198,6 @@ jobs:
           {
             echo '### The gate failures, alone (runs / failures)'
             echo '```'
-            awk '{n[$2" "$3]++; if ($4=="FAIL") f[$2" "$3]++} END {for (k in n) printf "%-60s %d / %d\n", k, n[k], f[k]}' "$RUNNER_TEMP/runs.txt" | sort
+            awk '{n[$2" "$3]++; if ($4!="pass") f[$2" "$3]++} END {for (k in n) printf "%-60s %d / %d\n", k, n[k], f[k]+0}' "$RUNNER_TEMP/runs.txt" | sort
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-
-  gate-base:
-    name: make gate on upstream base (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Upstream base
-        run: |
-          git checkout -q "$BASE"
-          git log --oneline -1
-
-      - name: make gate
-        run: make gate
