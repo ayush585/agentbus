@@ -436,6 +436,33 @@ func TestSessionHoldsAreOpenHoldsOfTheSession(t *testing.T) {
 	}
 }
 
+// The session's holds are read through events_session_kind: its run events
+// only, however many model calls the session holds (#128). The store runs no
+// ANALYZE, so the plan does not depend on what the store holds.
+func TestSessionHoldsReadOnlyRunEvents(t *testing.T) {
+	s := newStore(t)
+	rows, err := s.r.Query(`EXPLAIN QUERY PLAN `+openHoldsWhere(`session = ? AND seq <= ?`), "s", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(plan, "; "); !strings.Contains(got, "USING INDEX events_session_kind (session=? AND kind=?") {
+		t.Fatalf("plan %q, want a search of events_session_kind by session and kind", got)
+	}
+}
+
 // Only a run's child makes a session open. The guess that a model call in the
 // last 30 minutes meant open is gone.
 func TestOpenOnlyWhileARunsChildRuns(t *testing.T) {

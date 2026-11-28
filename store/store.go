@@ -47,6 +47,9 @@ CREATE INDEX IF NOT EXISTS events_kind ON events(kind, seq);
 CREATE INDEX IF NOT EXISTS events_turn ON events(session, turn);
 CREATE INDEX IF NOT EXISTS events_by_turn ON events(turn, seq);
 CREATE INDEX IF NOT EXISTS events_time ON events(time);
+-- A next turn's open holds (openHoldsOfSession) read the session's run events
+-- without stepping over its model calls.
+CREATE INDEX IF NOT EXISTS events_session_kind ON events(session, kind);
 -- A retry sends the same conversation, so the same turn: turn.started is kept
 -- once per (session, turn).
 CREATE UNIQUE INDEX IF NOT EXISTS events_turn_started ON events(session, turn)
