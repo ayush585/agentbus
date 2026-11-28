@@ -218,9 +218,42 @@ func TestLaunchGolden(t *testing.T) {
 			turns: []engine.Request{with(first("claude"), or), with(next("t_2"), func(r *engine.Request) { r.Harness = "opencode"; ocOR(r) })}},
 	)
 
+	// The cases run side by side, each with its own folders, store and
+	// engine, and each case's turns one after another. The golden is read
+	// or written once all have run and passed, their output in the cases'
+	// order. A subtest's folders are named after it, so its name drops the
+	// commas: a comma in a folder's name is a case of its own (oddFolder).
+	outs := make([]string, len(cases))
+	ran := make([]bool, len(cases))
+	passed := t.Run("cases", func(t *testing.T) {
+		for i, c := range cases {
+			t.Run(strings.ReplaceAll(c.name, ",", ""), func(t *testing.T) {
+				t.Parallel()
+				outs[i], ran[i] = runLaunchCase(t, self, c), true
+			})
+		}
+	})
+	if !passed {
+		t.Fatal("a case failed; the golden is neither compared nor written")
+	}
+	// A -run that picks some of the cases checks those alone: the golden
+	// is the output of all of them, so it is neither compared nor written.
+	left := 0
+	for i := range cases {
+		if !ran[i] {
+			left++
+		}
+	}
+	if left > 0 {
+		if *updateLaunch {
+			t.Fatalf("-update-launch with %d of %d cases not run: the golden is written only from all of them", left, len(cases))
+		}
+		t.Logf("%d of %d cases not run: the golden is not compared", left, len(cases))
+		return
+	}
 	var out strings.Builder
-	for _, c := range cases {
-		out.WriteString(runLaunchCase(t, self, c))
+	for _, o := range outs {
+		out.WriteString(o)
 	}
 	golden := filepath.Join("testdata", "launch.golden")
 	if *updateLaunch {
