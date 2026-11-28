@@ -1,0 +1,153 @@
+name: Test (#122 delivery.refused retry on e5d35ea, fork only)
+
+# Test-only branch of a fork, not for upstream. On one runner and one Go:
+#   test-only: the test commit on upstream base. The ordinary cost-cap case
+#     must pass; the injected-write case must fail, with the injection fired,
+#     because the receiving session has zero notices.
+#   fix-targeted: the fix. After the failed append the cursor stays before the
+#     turn; a later sweep records exactly one notice and queues zero turns.
+#   fix-gate and base-gate: make gate on the fix and on the same base.
+on:
+  push:
+    branches: [test/122-notice-retry-e5d]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: e5d35eaddae42f0c0daa82230eb77997027e30ec
+  TEST: 15e1c403da74184f6fa43431b9fd4ecc0f9e25a4
+  FIX: 55072c763a84bdc7c4c65c3f2b35250a26738410
+  ORDINARY: TestCostCapRefusalReachesTheWatchingSession
+  INJECTED: TestRefusedNoticeSurvivesAFailedWrite
+
+jobs:
+  test-only:
+    name: Test commit on base (ordinary passes, injected fails at zero notices)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse "$TEST^")" = "$BASE"
+          test "$(git rev-parse "$FIX^")" = "$TEST"
+          git merge-base --is-ancestor "$FIX" HEAD
+          git worktree add -q "$RUNNER_TEMP/t" "$TEST"
+          git diff --stat "$BASE" "$TEST"
+          go version
+      # Compilation apart from the runs, so a build error never reads as the
+      # expected failure.
+      - name: Compile
+        working-directory: ${{ runner.temp }}/t
+        run: go vet -tags integration ./api && go test -tags integration -count=1 -run '^$' ./api
+      - name: Ordinary cost-cap case (must pass)
+        working-directory: ${{ runner.temp }}/t
+        run: |
+          set -o pipefail
+          go test -tags integration -count=1 -v -run "^${ORDINARY}\$" ./api 2>&1 | tee ordinary.txt
+          grep -q -- "--- PASS: ${ORDINARY}" ordinary.txt
+      - name: Injected-write case (must fail at zero notices)
+        working-directory: ${{ runner.temp }}/t
+        run: |
+          set +e
+          go test -tags integration -count=1 -v -run "^${INJECTED}\$" ./api > injected.txt 2>&1
+          rc=$?
+          set -e
+          cat injected.txt
+          { echo '### Test commit on base'; echo '```'; grep -hE -- '--- (PASS|FAIL)|injected delivery.refused|delivery.refused, want' ordinary.txt injected.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test "$rc" -ne 0
+          grep -q -- "--- FAIL: ${INJECTED}" injected.txt
+          grep -q 'injected delivery.refused write failures: 1; first sweep answered: <nil>' injected.txt
+          grep -q 'the receiving session has 0 delivery.refused, want 1: \[\]' injected.txt
+          test "$(grep -c -- '--- FAIL' injected.txt)" = 1
+
+  fix-targeted:
+    name: Fix targeted checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          git merge-base --is-ancestor "$FIX" HEAD
+          git worktree add -q "$RUNNER_TEMP/f" "$FIX"
+          git diff --stat "$BASE" "$FIX"
+          go version
+      - name: Compile
+        working-directory: ${{ runner.temp }}/f
+        run: |
+          test -z "$(gofmt -l api/refused_integration_test.go api/stack_test.go api/asked_integration_test.go jobs/jobs.go queue/on.go queue/watchon.go queue/watchon_test.go)"
+          go vet ./queue ./jobs && go vet -tags integration ./api
+          go test -count=1 -run '^$' ./queue ./jobs && go test -tags integration -count=1 -run '^$' ./api
+      - name: Both cases, 3 runs, race
+        working-directory: ${{ runner.temp }}/f
+        run: |
+          set -o pipefail
+          go test -race -tags integration -count=3 -v -run "^(${ORDINARY}|${INJECTED})\$" ./api 2>&1 | tee fix.txt
+          { echo '### Fix'; echo '```'; grep -E -- '--- (PASS|FAIL)|injected delivery.refused|cursor at the failed sweep' fix.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c -- "--- PASS: ${ORDINARY}" fix.txt)" = 3
+          test "$(grep -c -- "--- PASS: ${INJECTED}" fix.txt)" = 3
+          test "$(grep -c 'injected delivery.refused write failures: 1; first sweep answered: .*injected: the record is not writable' fix.txt)" = 3
+          test "$(grep -c 'cursor at the failed sweep' fix.txt)" = 3
+          ! grep -q -- '--- FAIL' fix.txt
+      - name: queue and jobs, race
+        working-directory: ${{ runner.temp }}/f
+        run: go test -race -count=1 ./queue ./jobs
+
+  fix-gate:
+    name: make gate on the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make gate
+        run: |
+          git worktree add -q "$RUNNER_TEMP/f" "$FIX"
+          cd "$RUNNER_TEMP/f" && go version && make gate 2>&1 | tee "$RUNNER_TEMP/gate.txt"; rc=${PIPESTATUS[0]}
+          { echo '### make gate, fix'; echo '```'; grep -E -- '^(--- FAIL|FAIL|ok )' "$RUNNER_TEMP/gate.txt" | grep -v '^ok ' ; echo "exit $rc"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+  base-gate:
+    name: make gate on base (for comparison)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make gate
+        run: |
+          git worktree add -q "$RUNNER_TEMP/b" "$BASE"
+          cd "$RUNNER_TEMP/b" && go version && make gate 2>&1 | tee "$RUNNER_TEMP/gate.txt"; rc=${PIPESTATUS[0]}
+          { echo '### make gate, base'; echo '```'; grep -E -- '^(--- FAIL|FAIL|ok )' "$RUNNER_TEMP/gate.txt" | grep -v '^ok ' ; echo "exit $rc"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
