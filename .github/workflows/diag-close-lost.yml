@@ -1,0 +1,33 @@
+name: CloseLost baseline
+
+on:
+  push:
+    branches: [test/128-close-lost]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the baseline commit and scope
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = 314ac8c616d599dd84543a32859a9486b29ba392
+          test "$(git diff --name-only HEAD^ HEAD)" = $'.github/workflows/diag-close-lost.yml\njobs/close_lost_diagnostic_test.go'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check late-record recovery
+        run: |
+          gofmt -w jobs/close_lost_diagnostic_test.go
+          go test -race -count=3 -v -run '^TestCloseLost($|AfterAdmittedRecord$)' ./jobs
+      - name: Time the existing Go sweep
+        run: go test -run '^$' -bench '^BenchmarkCloseLostSweep$' -benchmem -benchtime=5x -count=5 ./jobs
