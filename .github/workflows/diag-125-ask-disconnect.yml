@@ -1,0 +1,154 @@
+name: Diagnose (#125 TestAskAgentDisconnectStillDelivers on macOS, fork only)
+
+# Test-only branch of a fork, not for upstream. One tree, upstream main
+# 314ac8c, built two ways:
+#   main: as it is.
+#   instrumented: plus .github/diag/diag125_integration_test.go and
+#     125-hooks.patch, test files only: deliverUntil logs the chain's state
+#     when it changes (jobs, the on's cursor and fires, the record's turn
+#     events, the delivered turns), and on a failure says which link is
+#     missing (the asked turn's end, the queued result, the delivered turn)
+#     and dumps the tables, the fake agent's files and the goroutines.
+# Each runs the existing test under -race -tags integration, one process per
+# run, for up to 60 minutes: alone, and beside the gate's own go test
+# (-race -tags integration -timeout 20m ./...) looping in the background, as
+# in CI where the packages run at once.
+on:
+  push:
+    branches: [test/125-ask-disconnect-macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAIN: 314ac8c616d599dd84543a32859a9486b29ba392
+  TEST: TestAskAgentDisconnectStillDelivers
+  MINUTES: 60
+  MAX_RUNS: 400
+
+jobs:
+  loop:
+    name: ${{ matrix.tree }} tree, ${{ matrix.load }} (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [main, instrumented]
+        load: [alone, beside-the-gate]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$MAIN"
+          test -z "$(git diff --name-only "$MAIN" HEAD | grep -v '^\.github/' || true)"
+          git worktree add -q "$RUNNER_TEMP/tree" "$MAIN"
+          if [ "${{ matrix.tree }}" = instrumented ]; then
+            cp .github/diag/diag125_integration_test.go "$RUNNER_TEMP/tree/api/"
+            git -C "$RUNNER_TEMP/tree" apply "$GITHUB_WORKSPACE/.github/diag/125-hooks.patch"
+          fi
+          git -C "$RUNNER_TEMP/tree" status --short
+          git -C "$RUNNER_TEMP/tree" diff --stat
+          go version; sysctl -n hw.ncpu hw.memsize machdep.cpu.brand_string; sw_vers; echo "$ImageOS $ImageVersion"
+      - name: Vet and compile (-race -tags integration)
+        working-directory: ${{ runner.temp }}/tree
+        run: |
+          set -eu
+          go vet -tags integration ./api
+          go test -c -race -tags integration -o "$RUNNER_TEMP/api.test" ./api
+      - name: Loop the test
+        working-directory: ${{ runner.temp }}/tree
+        run: |
+          set -u
+          out=$RUNNER_TEMP/out
+          mkdir -p "$out/gate" "$out/dumps"
+          export DIAG125_OUT=$out/dumps
+          if [ "${{ matrix.load }}" = beside-the-gate ]; then
+            (
+              k=0
+              while [ ! -e "$RUNNER_TEMP/stop" ]; do
+                k=$((k + 1))
+                s=$(date +%s)
+                go test -race -tags integration -timeout 20m ./... > "$out/gate/pass-$k.txt" 2>&1
+                echo "gate pass $k: exit $? in $(( $(date +%s) - s ))s" >> "$out/gate/exits.txt"
+              done
+            ) &
+            echo "the gate loops in the background"
+          fi
+          end=$(( $(date +%s) + MINUTES * 60 ))
+          i=0
+          : > "$out/runs.txt"
+          while [ "$i" -lt "$MAX_RUNS" ] && [ "$(date +%s)" -lt "$end" ]; do
+            i=$((i + 1))
+            f=$out/run-$i.txt
+            s=$(date +%s)
+            (cd api && "$RUNNER_TEMP/api.test" -test.run "^$TEST\$" -test.count=1 -test.v -test.timeout 6m) > "$f" 2>&1
+            rc=$?
+            wall=$(( $(date +%s) - s ))
+            res=pass
+            if [ "$rc" -ne 0 ] || grep -E -q -- '--- FAIL|WARNING: DATA RACE|^panic:' "$f"; then res=FAIL; fi
+            secs=$(sed -n "s/^--- [A-Z]*: $TEST (\([0-9.]*\)s)$/\1/p" "$f")
+            after=$(sed -n 's/.*diag125: delivered after \([0-9.]*\)s.*/\1/p' "$f")
+            echo "run $i: $res rc=$rc wall=${wall}s test=${secs:-?}s delivered_after=${after:--}" | tee -a "$out/runs.txt"
+            if [ "$res" = FAIL ]; then
+              grep -E -- 'diag125|--- FAIL|_test.go:[0-9]+:|DATA RACE|^panic' "$f" | head -n 80
+            else
+              # Keep the instrumented chain of a pass; drop a plain pass.
+              if [ "${{ matrix.tree }}" = instrumented ]; then grep -- 'diag125' "$f" > "$out/pass-$i.diag.txt"; fi
+              rm -f "$f"
+            fi
+          done
+          touch "$RUNNER_TEMP/stop"
+          if [ "${{ matrix.load }}" = beside-the-gate ]; then
+            pkill -f 'go test -race -tags integration -timeout 20m' || true
+            pkill -f '\.test -test\.' || true
+            sleep 5
+            cat "$out/gate/exits.txt" 2>/dev/null || true
+          fi
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          set -u
+          out=$RUNNER_TEMP/out
+          {
+            echo "### ${{ matrix.tree }} tree, ${{ matrix.load }}"
+            echo '```'
+            runs=$(grep -c '^run ' "$out/runs.txt" || true)
+            fails=$(grep -c ': FAIL ' "$out/runs.txt" || true)
+            echo "$TEST: $fails failed of $runs runs"
+            grep ': FAIL ' "$out/runs.txt" || true
+            echo "test seconds, sorted (min p50 p90 p99 max):"
+            sed -n 's/.* test=\([0-9.]*\)s.*/\1/p' "$out/runs.txt" | sort -n | awk 'function at(p,  i) {i = int(NR * p + 0.999); if (i < 1) i = 1; if (i > NR) i = NR; return a[i]} {a[NR] = $1} END {if (NR) print a[1], at(0.5), at(0.9), at(0.99), a[NR]}'
+            if [ "${{ matrix.tree }}" = instrumented ]; then
+              echo "deliverUntil seconds to the delivered turn, sorted (min p50 p90 p99 max), of 120 allowed:"
+              sed -n 's/.* delivered_after=\([0-9.]*\)$/\1/p' "$out/runs.txt" | sort -n | awk 'function at(p,  i) {i = int(NR * p + 0.999); if (i < 1) i = 1; if (i > NR) i = NR; return a[i]} {a[NR] = $1} END {if (NR) print a[1], at(0.5), at(0.9), at(0.99), a[NR]}'
+            fi
+            if [ -e "$out/gate/exits.txt" ]; then
+              echo "background gate passes:"; cat "$out/gate/exits.txt"
+              echo "$TEST in the background gate's api package:"
+              grep -h -- "--- [A-Z]*: $TEST " "$out"/gate/pass-*.txt || echo "(not printed: go test prints a passing test only with -v)"
+              grep -h -- '^--- FAIL: \|^FAIL\s\|^ok\s' "$out"/gate/pass-*.txt | sort | uniq -c || true
+            fi
+            for f in "$out"/run-*.txt; do
+              [ -e "$f" ] || continue
+              echo "== $(basename "$f")"
+              grep -E -- 'diag125: (NOT|asked|[123]\.|dump)|--- FAIL|_test.go:[0-9]+:' "$f" | head -n 40
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: ${{ matrix.tree }}-${{ matrix.load }}
+          path: ${{ runner.temp }}/out

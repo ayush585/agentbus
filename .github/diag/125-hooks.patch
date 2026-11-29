@@ -1,0 +1,36 @@
+diff --git a/api/asked_integration_test.go b/api/asked_integration_test.go
+index d6b3b29..89d993a 100644
+--- a/api/asked_integration_test.go
++++ b/api/asked_integration_test.go
+@@ -37,6 +37,7 @@ func askEnv(t *testing.T) (*env, string) {
+ func askEnvWith(t *testing.T, perm string) (*env, string) {
+ 	t.Helper()
+ 	dir := t.TempDir()
++	diagAskDir = dir // diag125
+ 	script := `for a; do p="$a"; done; echo '{"type":"result","session_id":"sid-'$$'"}'; ` +
+ 		`case "$p" in "[AgentBus]"*) printf '%s' "$p" > "$D/delivered-$$"; exit 0;; quick|"Review a change"*|"Review the changes"*) exit 0;; esac; ` +
+ 		`printf '%s\n' "$@" > "$D/args-$p"; env > "$D/env-$p.tmp"; pwd > "$D/pwd-$p.tmp"; mv "$D/pwd-$p.tmp" "$D/pwd-$p"; mv "$D/env-$p.tmp" "$D/env-$p"; ` +
+@@ -164,7 +165,9 @@ func recordReader(st *store.Store) queue.RecordReader {
+ // deliverUntil waits until session holds want delivered results.
+ func deliverUntil(t *testing.T, e *env, session string, want int) []store.Turn {
+ 	t.Helper()
++	d := newDiag125(t, e, session) // diag125
+ 	for deadline := time.Now().Add(deliverWait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
++		d.pollStart() // diag125
+ 		// Mirror the sweep: record each ended turn's end, then fire the ons
+ 		// that read it from the record (C0).
+ 		if _, _, err := jobs.RecordTurnEnds(e.q, e.store, nil, time.Now().Add(time.Hour), 200); err != nil {
+@@ -186,10 +189,13 @@ func deliverUntil(t *testing.T, e *env, session string, want int) []store.Turn {
+ 				got = append(got, tn)
+ 			}
+ 		}
++		d.poll(len(got)) // diag125
+ 		if len(got) >= want {
++			d.done() // diag125
+ 			return got
+ 		}
+ 	}
++	d.fail() // diag125
+ 	t.Fatalf("fewer than %d results delivered to %s", want, session)
+ 	return nil
+ }
