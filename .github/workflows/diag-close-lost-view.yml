@@ -63,7 +63,7 @@ jobs:
         shell: bash
         run: make gate 2>&1 | tee /tmp/gate-cand.txt; exit "${PIPESTATUS[0]}"
       - name: make gate (base), only if the candidate's failed
-        if: steps.gate.outcome == 'failure'
+        if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}
         continue-on-error: true
         working-directory: ../base
         shell: bash

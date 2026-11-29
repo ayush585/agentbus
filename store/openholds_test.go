@@ -202,8 +202,8 @@ func TestOpenHoldsNowSeesLaterRuns(t *testing.T) {
 }
 
 // A sweep's read of new run events searches events_kind over their range, and
-// a new hold's earlier end is a search of events_session_kind: neither reads
-// every event.
+// a new hold's earlier end is a search of events_session_kind, its seq bound
+// too: neither reads every event.
 func TestOpenHoldsNowUsesItsIndexes(t *testing.T) {
 	s := newStore(t)
 	for _, c := range []struct {
@@ -213,7 +213,7 @@ func TestOpenHoldsNowUsesItsIndexes(t *testing.T) {
 		want string
 	}{
 		{"run events of a range", holdRunsSQL, []any{5, 9}, "INDEX events_kind (kind=? AND seq>? AND seq<?)"},
-		{"a hold's earlier end", holdEndedSQL, []any{"s", "h", 9}, "INDEX events_session_kind (session=? AND kind=?)"},
+		{"a hold's earlier end", holdEndedSQL, []any{"s", "h", 9}, "INDEX events_session_kind (session=? AND kind=? AND rowid<?)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plan := planOf(t, s, c.q, c.args...)
