@@ -1,0 +1,104 @@
+name: Diagnose (#165 installer Next command, fork only)
+
+# Test-only branch of a fork, not for upstream. Two trees:
+#   base:  upstream main 314ac8c.
+#   patch: HEAD^, the #165 fix: the Next command names the installed binary
+#     by its full path, quoted for the shell.
+# Jobs, on ubuntu-latest and macos-latest:
+#   next: sh -n on each tree's install.sh, then .github/diag/installer-next.sh:
+#     each tree's real install.sh with fixture downloads and stand-in
+#     binaries (AGENTBUS_WALL=no), into a folder with a space and an
+#     apostrophe, in four PATH cases, and the printed Next command run with
+#     /bin/sh; which binary started, and with what arguments.
+#   go: the patch's untagged cmd/agentbus tests (TestInstallSaysUpOpenNext
+#     among them), gofmt and vet.
+on:
+  push:
+    branches: [test/165-installer-next-command]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 314ac8c616d599dd84543a32859a9486b29ba392
+  PATCH: 696d0376a237ccbc5dc62c1ab68a7ad6e127f6c4
+
+jobs:
+  next:
+    name: install.sh's Next command (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PATCH"
+          test "$(git rev-parse "$PATCH^")" = "$BASE"
+          test "$(git diff --name-only "$BASE" "$PATCH" | tr '\n' ' ')" = "cmd/agentbus/install_next_test.go install.sh "
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          git -C "$RUNNER_TEMP/patch" diff "$BASE" -- install.sh
+          uname -a; echo "$ImageOS $ImageVersion"; ls -l /bin/sh
+      - name: sh -n
+        run: |
+          set -eu
+          for v in base patch; do
+            sh -n "$RUNNER_TEMP/$v/install.sh"
+            /bin/sh -n "$RUNNER_TEMP/$v/install.sh"
+            echo "$v: sh -n and /bin/sh -n pass"
+          done
+      - name: The four PATH cases, base and patch
+        run: bash .github/diag/installer-next.sh "$RUNNER_TEMP/base" "$RUNNER_TEMP/patch" "$RUNNER_TEMP/work" 2>&1 | tee "$RUNNER_TEMP/next.txt"
+        shell: bash -o pipefail {0}
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${{ matrix.os }}"; echo '```'; grep -E '^(==|base |patch|  MISMATCH|all cases|[0-9]+ mismatches)' "$RUNNER_TEMP/next.txt" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: next-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/next.txt
+            ${{ runner.temp }}/work/*.txt
+
+  go:
+    name: the patch's cmd/agentbus unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PATCH"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          go version
+      - name: gofmt, vet, tests
+        working-directory: ${{ runner.temp }}/patch
+        run: |
+          set -eu -o pipefail
+          test -z "$(gofmt -l cmd/agentbus/install_next_test.go)"
+          go vet ./cmd/agentbus
+          go test -count=1 -v -run '^TestInstall' ./cmd/agentbus | grep -E '^(=== RUN|--- |ok|FAIL|PASS)'
+          go test -count=1 ./cmd/agentbus
