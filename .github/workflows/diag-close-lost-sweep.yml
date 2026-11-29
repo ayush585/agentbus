@@ -1,0 +1,74 @@
+name: CloseLost sweep candidate
+
+on:
+  push:
+    branches: [test/128-close-lost-sweep]
+
+permissions:
+  contents: read
+
+env:
+  MAIN: 4ed3288f88b062416baff6e3532de00a231ebb2e
+  CAND: de014b035018760ebc3664898413089d5092cc2a
+  TESTED: 384f519dd941120ad24abe2ada2eccabaf31c6f9
+
+jobs:
+  targeted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the trees and scope
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "$CAND"
+          test "$(git rev-parse "$CAND^")" = "$MAIN"
+          git diff --name-only "$CAND" HEAD | tee /tmp/ci-only
+          test "$(cat /tmp/ci-only)" = .github/workflows/diag-close-lost-sweep.yml
+          F="jobs/record.go store/store.go store/openholds.go store/openholds_test.go"
+          git diff --name-only "$MAIN" "$CAND" | tee /tmp/scope
+          test "$(cat /tmp/scope)" = $'jobs/record.go\nstore/openholds.go\nstore/openholds_test.go\nstore/store.go'
+          # Against the tested head, the four files differ in comment lines only.
+          git diff -U0 "$TESTED" "$CAND" -- $F | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' > /tmp/changed || true
+          cat /tmp/changed
+          if grep -vE '^[+-][[:space:]]*//' /tmp/changed; then echo "a non-comment line changed"; exit 1; fi
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: New tests and TestCloseLost (-race, 3 times)
+        run: go test -race -count=3 -v -run '^Test(OpenHoldsNow|CloseLost)' ./store ./jobs
+      - name: Late-record regression from the tested head's fixture, not committed (-race, 3 times)
+        shell: bash
+        run: |
+          git show "$TESTED:jobs/close_lost_diagnostic_test.go" > jobs/close_lost_diagnostic_test.go
+          go test -race -count=3 -v -run '^TestCloseLostAfterAdmittedRecord$' ./jobs
+          rm jobs/close_lost_diagnostic_test.go
+          test -z "$(git status --porcelain)"
+
+  gate:
+    name: make gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: make gate
+        shell: bash
+        run: |
+          make gate 2>&1 | tee /tmp/gate.txt; rc=${PIPESTATUS[0]}
+          echo "make gate exit code: $rc"
+          grep -E '^(--- FAIL|FAIL|panic:)' /tmp/gate.txt || true
+          exit "$rc"
