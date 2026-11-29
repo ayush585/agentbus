@@ -1,0 +1,81 @@
+name: CloseLost view candidate
+
+on:
+  push:
+    branches: [test/128-close-lost-view]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      BASE: 314ac8c616d599dd84543a32859a9486b29ba392
+      FIXTURE: f5b033c15d13fa9e8f20827a8cbc46219f9ecf34
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the trees and scope
+        shell: bash
+        run: |
+          git merge-base --is-ancestor "$FIXTURE" HEAD
+          test "$(git rev-parse "$FIXTURE^")" = "$BASE"
+          git diff --name-only "$FIXTURE" HEAD | tee /tmp/scope
+          test "$(cat /tmp/scope)" = $'.github/workflows/diag-close-lost-view.yml\njobs/close_lost_diagnostic_test.go\njobs/record.go\nstore/openholds.go\nstore/openholds_test.go\nstore/store.go'
+          # Base: upstream main with the same fixture file, nothing else.
+          git worktree add -q ../base "$BASE"
+          cp jobs/close_lost_diagnostic_test.go ../base/jobs/
+          git -C ../base status --short
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Candidate — view equals OpenHolds, late record, index plans (-race)
+        run: go test -race -count=3 -v -run '^Test(OpenHoldsNow|CloseLost)' ./store ./jobs
+      - name: Base — late record with the same fixture (-race)
+        working-directory: ../base
+        run: go test -race -count=3 -v -run '^TestCloseLost' ./jobs
+      - name: Time the sweep, base and candidate alternating
+        shell: bash
+        run: |
+          for round in 1 2 3; do
+            for tree in base cand; do
+              dir=.; [ "$tree" = base ] && dir=../base
+              (cd "$dir" && go test -run '^$' -bench '^BenchmarkCloseLost(Sweep|NewRun|Cold)$' -benchmem -benchtime=5x -count=1 ./jobs) | tee -a "/tmp/$tree.txt"
+              (cd "$dir" && go test -run '^$' -bench '^BenchmarkCloseLostAppend$' -benchmem -benchtime=500x -count=2 ./jobs) | tee -a "/tmp/$tree.txt"
+            done
+          done
+      - name: Compare
+        shell: bash
+        run: |
+          go run golang.org/x/perf/cmd/benchstat@latest base=/tmp/base.txt cand=/tmp/cand.txt
+      - name: Candidate — packages touched and their callers (-race)
+        if: ${{ !cancelled() }}
+        run: go test -race -tags integration -count=1 ./store ./jobs ./api ./queue
+      - name: make gate (candidate)
+        id: gate
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: make gate 2>&1 | tee /tmp/gate-cand.txt; exit "${PIPESTATUS[0]}"
+      - name: make gate (base), only if the candidate's failed
+        if: steps.gate.outcome == 'failure'
+        continue-on-error: true
+        working-directory: ../base
+        shell: bash
+        run: |
+          git checkout -q -- jobs/close_lost_diagnostic_test.go 2>/dev/null || rm -f jobs/close_lost_diagnostic_test.go
+          make gate 2>&1 | tee /tmp/gate-base.txt; exit "${PIPESTATUS[0]}"
+      - name: Gate failures, candidate then base
+        if: always()
+        shell: bash
+        run: |
+          for f in /tmp/gate-cand.txt /tmp/gate-base.txt; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -E '^(--- FAIL|FAIL|panic:)' "$f" || true
+          done

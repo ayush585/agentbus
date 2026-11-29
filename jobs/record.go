@@ -204,9 +204,10 @@ const RunnerLostText = "The runner stopped answering; send the turn again."
 // attempt ended by a finish has its open runs closed by the finisher, before
 // the job ends (closeOpenRuns): between the two, every run control saw start
 // ends there. It is what store.CloseStaleHolds does at start for an engine's
-// own turns.
+// own turns. It reads the store's view of the open holds, so a sweep reads
+// only the run events stored since the one before.
 func CloseLost(q *queue.Queue, st *store.Store, now time.Time) (int, error) {
-	holds, err := st.OpenHolds(st.Last())
+	holds, err := st.OpenHoldsNow()
 	if err != nil || len(holds) == 0 {
 		return 0, err
 	}

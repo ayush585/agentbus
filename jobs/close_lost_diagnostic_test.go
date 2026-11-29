@@ -295,3 +295,113 @@ func BenchmarkCloseLostSweep(b *testing.B) {
 		})
 	}
 }
+
+// closeLostBenchStore is a store of turns of history, closed, beside an empty
+// queue, swept once: the warm-up a running control has already done.
+func closeLostBenchStore(b *testing.B, turns int, oneSession bool) (*queue.Queue, *store.Store, string, time.Time) {
+	b.Helper()
+	now := time.Date(2026, time.November, 30, 12, 0, 0, 0, time.UTC)
+	dir := b.TempDir()
+	q := closeLostDiagnosticQueue(b, filepath.Join(dir, "jobs.db"), func() time.Time { return now })
+	path := filepath.Join(dir, "events.db")
+	seedCloseLostHistory(b, path, "ses_bench_hot", turns, oneSession, now)
+	st := closeLostDiagnosticStore(b, path)
+	if n, err := CloseLost(q, st, now); err != nil || n != 0 {
+		b.Fatalf("warm-up: closed=%d err=%v", n, err)
+	}
+	return q, st, path, now
+}
+
+// closeLostBenchRun stores a run's events the way a runner's /record does.
+func closeLostBenchRun(b *testing.B, st *store.Store, session string, i int, now time.Time, kinds ...event.Kind) {
+	b.Helper()
+	turn, hold := fmt.Sprintf("trn_new_%08d", i), fmt.Sprintf("hold_new_%08d", i)
+	for _, kind := range kinds {
+		e := event.Event{ID: fmt.Sprintf("evt_new_%08d_%s", i, kind), Kind: kind, Time: now,
+			Session: session, Turn: turn, Harness: "claude"}
+		if kind == event.RunStarted || kind == event.RunEnded {
+			e.Hold = hold
+		}
+		if stored, err := st.AppendOnce(e); err != nil || !stored {
+			b.Fatalf("append %s: stored=%v err=%v", kind, stored, err)
+		}
+	}
+}
+
+// One turn's run as the sweep sees it: its run.started and a model call
+// stored since the sweep before, a sweep, its run.ended, a sweep. An op is
+// the two sweeps; the appends are not timed.
+func BenchmarkCloseLostNewRun(b *testing.B) {
+	for _, c := range []struct {
+		name       string
+		turns      int
+		oneSession bool
+	}{
+		{name: "50k", turns: 50_000},
+		{name: "100k", turns: 100_000},
+		{name: "50k_one_session", turns: 50_000, oneSession: true},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			q, st, _, now := closeLostBenchStore(b, c.turns, c.oneSession)
+			session := "ses_bench_000000"
+			if c.oneSession {
+				session = "ses_bench_hot"
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				b.StopTimer()
+				closeLostBenchRun(b, st, session, i, now, event.RunStarted, event.ModelRequested)
+				b.StartTimer()
+				if n, err := CloseLost(q, st, now); err != nil || n != 0 {
+					b.Fatalf("sweep after run.started: closed=%d err=%v", n, err)
+				}
+				b.StopTimer()
+				closeLostBenchRun(b, st, session, i, now, event.RunEnded)
+				b.StartTimer()
+				if n, err := CloseLost(q, st, now); err != nil || n != 0 {
+					b.Fatalf("sweep after run.ended: closed=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// The first sweep after control opens its store again.
+func BenchmarkCloseLostCold(b *testing.B) {
+	for _, c := range []struct {
+		name  string
+		turns int
+	}{
+		{name: "50k", turns: 50_000},
+		{name: "100k", turns: 100_000},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			q, st, path, now := closeLostBenchStore(b, c.turns, false)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				b.StopTimer()
+				if err := st.Close(); err != nil {
+					b.Fatal(err)
+				}
+				st = closeLostDiagnosticStore(b, path)
+				b.StartTimer()
+				if n, err := CloseLost(q, st, now); err != nil || n != 0 {
+					b.Fatalf("cold sweep: closed=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+}
+
+// A run's three events as /record stores them, on a store the sweep has
+// read: what the sweep's view costs an append, if anything.
+func BenchmarkCloseLostAppend(b *testing.B) {
+	_, st, _, now := closeLostBenchStore(b, 50_000, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		closeLostBenchRun(b, st, "ses_bench_000000", i, now, event.RunStarted, event.ModelRequested, event.RunEnded)
+	}
+}
