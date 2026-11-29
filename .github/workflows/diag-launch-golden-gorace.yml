@@ -1,0 +1,218 @@
+name: Diagnose (TestLaunchGolden without the race exit sleep, fork only)
+
+# Test-only branch of a fork, not for upstream. Two trees:
+#   base:  upstream main 314ac8c.
+#   patch: HEAD^, base plus GORACE=atexit_sleep_ms=0 in the fake launch
+#     agent's environment only; the cases stay sequential, -race stays on.
+# Jobs:
+#   golden: ubuntu-latest; the patch's focused test under -race, and the
+#     golden it writes over a sentinel is the committed one, byte for byte.
+#   macos: the same on macos-latest.
+#   gate: the gate's go test (-race -tags integration -timeout 20m ./...),
+#     base then patch on one runner, with -json: each exit code and the time
+#     left when cmd/agentbus's parallel tests (the restart ones) begin.
+on:
+  push:
+    branches: [test/launch-golden-gorace]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE: 314ac8c616d599dd84543a32859a9486b29ba392
+  PATCH: be0dffd39cfa0c0ed40761a40c76b55ea7c12623
+  PKG: github.com/staysup/agentbus/cmd/agentbus
+  G: cmd/agentbus/testdata/launch.golden
+
+jobs:
+  golden:
+    name: the patch's golden, -race x3 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PATCH"
+          test "$(git rev-parse "$PATCH^")" = "$BASE"
+          test "$(git diff --name-only "$BASE" "$PATCH")" = cmd/agentbus/launch_integration_test.go
+          git diff --quiet "$BASE" "$PATCH" -- "$G"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          git -C "$RUNNER_TEMP/patch" diff --stat "$BASE"
+          test -z "$(gofmt -l "$RUNNER_TEMP/patch/cmd/agentbus")"
+          go version; nproc; uname -r; echo "$ImageOS $ImageVersion"
+      - name: Vet and compile (-race)
+        run: |
+          set -eu
+          for v in base patch; do
+            (cd "$RUNNER_TEMP/$v" && go vet -tags integration ./cmd/agentbus && go test -c -race -tags integration -o "$RUNNER_TEMP/$v.test" ./cmd/agentbus)
+          done
+      - name: Focused test, base once, patch three times
+        run: |
+          set -eu
+          for r in base:1 patch:1 patch:2 patch:3; do
+            v=${r%:*} out="$RUNNER_TEMP/${r/:/.}.txt"
+            if ! (cd "$RUNNER_TEMP/$v/cmd/agentbus" && "$RUNNER_TEMP/$v.test" -test.run '^TestLaunchGolden$' -test.count=1 -test.v > "$out" 2>&1); then
+              tail -n 60 "$out"; exit 1
+            fi
+            if grep -q -- '--- FAIL\|WARNING: DATA RACE\|environment lacks' "$out"; then tail -n 60 "$out"; exit 1; fi
+            grep -- '^--- PASS: TestLaunchGolden ' "$out" | sed "s/^/$r: /" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: The golden the patch writes, over a sentinel
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/patch"
+          echo 'sentinel: not written' > "$G"
+          (cd cmd/agentbus && "$RUNNER_TEMP/patch.test" -test.run '^TestLaunchGolden$' -test.count=1 -update-launch)
+          git diff --exit-code --stat -- "$G"
+          git diff --quiet "$BASE" -- "$G"
+          cmp "$G" "$RUNNER_TEMP/base/$G"
+          echo "patch on Linux: the golden written over a sentinel is the committed one ($(sha256sum < "$G"))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: golden
+          path: ${{ runner.temp }}/*.txt
+
+  macos:
+    name: the patch's golden on macos-latest, -race x3
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PATCH"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          go version; sysctl -n hw.ncpu; sw_vers; echo "$ImageOS $ImageVersion"
+      - name: Vet and compile
+        working-directory: ${{ runner.temp }}/patch
+        run: go vet -tags integration ./cmd/agentbus && go test -race -tags integration -count=1 -run '^$' ./cmd/agentbus
+      - name: Focused test, three times
+        working-directory: ${{ runner.temp }}/patch
+        run: |
+          set -o pipefail
+          go test -race -tags integration -count=3 -v -run '^TestLaunchGolden$' ./cmd/agentbus > "$RUNNER_TEMP/patch.txt" 2>&1 || { tail -n 60 "$RUNNER_TEMP/patch.txt"; exit 1; }
+          grep -E -- '^--- |^(ok|FAIL)\s' "$RUNNER_TEMP/patch.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c -- '^--- PASS: TestLaunchGolden ' "$RUNNER_TEMP/patch.txt")" = 3
+          if grep -q -- '--- FAIL\|WARNING: DATA RACE\|environment lacks' "$RUNNER_TEMP/patch.txt"; then exit 1; fi
+      - name: The golden the patch writes, over a sentinel
+        working-directory: ${{ runner.temp }}/patch
+        run: |
+          set -eu
+          echo 'sentinel: not written' > "$G"
+          go test -race -tags integration -count=1 -run '^TestLaunchGolden$' ./cmd/agentbus -update-launch
+          git diff --exit-code --stat -- "$G"
+          git diff --quiet "$BASE" -- "$G"
+          echo "patch on macOS: the golden written over a sentinel is the committed one ($(shasum -a 256 < "$G"))" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: macos
+          path: ${{ runner.temp }}/*.txt
+
+  gate:
+    name: the gate's go test, 20m, base then patch (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Trees
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = "$PATCH"
+          git worktree add -q "$RUNNER_TEMP/base" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
+          go version; nproc; uname -r; echo "$ImageOS $ImageVersion"
+      - name: Compile
+        run: |
+          set -eu
+          for v in base patch; do (cd "$RUNNER_TEMP/$v" && go test -race -tags integration -count=1 -run '^$' ./... > /dev/null); done
+      - name: Run, base then patch
+        run: |
+          set +e
+          for v in base patch; do
+            cd "$RUNNER_TEMP/$v"
+            start=$(date +%s)
+            go test -race -tags integration -count=1 -json -timeout 20m ./... > "$RUNNER_TEMP/$v.json" 2> "$RUNNER_TEMP/$v.stderr"
+            rc=$?
+            echo "$v: go test exit $rc, wall $(( $(date +%s) - start ))s" | tee -a "$RUNNER_TEMP/exits.txt"
+            tail -n 5 "$RUNNER_TEMP/$v.stderr"
+          done
+      # Time left at the first parallel resume in cmd/agentbus (where the
+      # restart tests begin), counted from the package's first event, as the
+      # test binary's own 20m clock starts there.
+      - name: Where the time goes
+        if: always()
+        run: |
+          { echo '### Exit codes'; echo '```'; cat "$RUNNER_TEMP/exits.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          for v in base patch; do
+            echo "## $v" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 - "$RUNNER_TEMP/$v.json" "$PKG" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, re, sys
+          from datetime import datetime
+          def ts(s):
+              s = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s).replace("Z", "+00:00")
+              return datetime.fromisoformat(s).timestamp()
+          ev = []
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              if line.startswith("{"):
+                  try:
+                      e = json.loads(line)
+                  except ValueError:
+                      continue
+                  if e.get("Package") == sys.argv[2] and "Time" in e:
+                      ev.append(e)
+          t0 = ts(ev[0]["Time"])
+          conts = [ts(e["Time"]) - t0 for e in ev if e["Action"] == "cont" and "/" not in e.get("Test", "/")]
+          # A restart test begins at its resume if it is parallel, else at its run.
+          began = {}
+          for e in ev:
+              n = e.get("Test", "")
+              if n.startswith("TestRestart") and "/" not in n and e["Action"] in ("run", "cont"):
+                  began[n] = ts(e["Time"]) - t0
+          restart = sorted((at, n) for n, at in began.items())
+          lg = [e.get("Elapsed") for e in ev if e.get("Test") == "TestLaunchGolden" and e["Action"] in ("pass", "fail")]
+          print("```")
+          print(f"TestLaunchGolden: {lg[0] if lg else 'did not finish'}s")
+          if conts:
+              print(f"first parallel resume: {min(conts):.1f}s, so {1200 - min(conts):.1f}s of 1200s left")
+          if restart:
+              print(f"first restart test began: {restart[0][1]} at {restart[0][0]:.1f}s, so {1200 - restart[0][0]:.1f}s left")
+          print("```")
+          EOF
+            python3 "$GITHUB_WORKSPACE/.github/diag/timing.py" "$RUNNER_TEMP/$v.json" "$PKG" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gate-json
+          path: |
+            ${{ runner.temp }}/exits.txt
+            ${{ runner.temp }}/base.*
+            ${{ runner.temp }}/patch.*
