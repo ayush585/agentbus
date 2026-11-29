@@ -9,7 +9,8 @@
 # $0 and its arguments, in a tar.gz with its checksums.txt. A curl shim serves
 # those two files by name for the one release URL, and fails any other. An
 # older stand-in sits in its own folder. The install folder holds a space and
-# an apostrophe. The installer and the Next command see the same PATH.
+# an apostrophe. The Next command runs with the case's PATH; the installer
+# with the shim's folder before it, which holds curl only.
 set -euo pipefail
 
 base_tree=$(cd "$1" && pwd -P)
@@ -68,7 +69,11 @@ cp "$FIXTURE/${url##*/}" "$out"
 EOF
 chmod 755 "$shim/curl"
 
-if env -i PATH="$sys:$shim" /bin/sh -c 'command -v agentbus' > /dev/null 2>&1; then
+[ "$(env -i PATH="$shim:$sys" /bin/sh -c 'command -v curl')" = "$shim/curl" ] || {
+  echo "the installer would not use the fixture curl" >&2
+  exit 1
+}
+if env -i PATH="$sys" /bin/sh -c 'command -v agentbus' > /dev/null 2>&1; then
   echo "an agentbus is already on the system PATH; the cases would not mean what they say" >&2
   exit 1
 fi
@@ -79,8 +84,9 @@ fails=0
 bad() { echo "  MISMATCH: $*"; fails=$((fails + 1)); }
 
 # run_case <tree label> <tree> <case> <PATH> <install dir> <install cwd>
-# Installs with that PATH into a fresh folder, then runs the printed Next
-# command with /bin/sh, the same PATH, from another folder. Sets got_rc,
+# Installs into a fresh folder with the shim's folder and then that PATH,
+# then runs the printed Next command with /bin/sh, that PATH, from another
+# folder. Sets got_rc,
 # got_id, got_self, got_args and next.
 run_case() {
   label=$1 tree=$2 c=$3 path=$4 idir=$5 icwd=$6
@@ -88,7 +94,7 @@ run_case() {
   rm -rf "$dest_parent" "$work/rel"
   mkdir -p "$work/rel"
   inst=$work/$label.$c.install.txt run=$work/$label.$c.run.txt
-  if ! (cd "$icwd" && env -i HOME="$home" PATH="$path" SHELL=/bin/sh FIXTURE="$fix" \
+  if ! (cd "$icwd" && env -i HOME="$home" PATH="$shim:$path" SHELL=/bin/sh FIXTURE="$fix" \
     AGENTBUS_INSTALL_DIR="$idir" AGENTBUS_VERSION=$version AGENTBUS_WALL=no \
     /bin/sh "$tree/install.sh") > "$inst" 2>&1; then
     echo "  install failed:"; sed 's/^/    /' "$inst"; fails=$((fails + 1)); return 0
@@ -126,10 +132,10 @@ note_says() {
 
 paths=(
   ""
-  "$sys:$shim"
-  "$old:$sys:$shim"
-  "$old:$dest:$sys:$shim"
-  "$dest:$old:$sys:$shim"
+  "$sys"
+  "$old:$sys"
+  "$old:$dest:$sys"
+  "$dest:$old:$sys"
 )
 descs=(
   ""
@@ -149,7 +155,7 @@ for c in 1 2 3 4; do
   expect base $c "$rc" "$id"
   note_says "$work/base.$c.install.txt" "${notes[$c]}"
   run_case patch "$patch_tree" $c "${paths[$c]}" "$dest" "$work"
-  installed="$(cd "$dest" && pwd -P)/agentbus"
+  installed="$(cd "$dest" 2>/dev/null && pwd -P)/agentbus" || installed="(not installed)"
   expect patch $c 0 new "$installed"
   note_says "$work/patch.$c.install.txt" "${notes[$c]}"
   # The two trees print the same lines but the Next one.
@@ -161,9 +167,9 @@ done
 # Extra: a relative AGENTBUS_INSTALL_DIR, run from another folder; the
 # patch's cd -P makes the printed path absolute.
 echo "== extra: relative install folder \"it's rel/bin\", off PATH, Next run from another folder"
-run_case base "$base_tree" rel "$sys:$shim" "it's rel/bin" "$work/rel"
+run_case base "$base_tree" rel "$sys" "it's rel/bin" "$work/rel"
 expect base rel 127 none
-run_case patch "$patch_tree" rel "$sys:$shim" "it's rel/bin" "$work/rel"
+run_case patch "$patch_tree" rel "$sys" "it's rel/bin" "$work/rel"
 expect patch rel 0 new "$work/rel/it's rel/bin/agentbus"
 
 echo

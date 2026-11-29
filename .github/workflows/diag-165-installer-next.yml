@@ -2,7 +2,8 @@ name: Diagnose (#165 installer Next command, fork only)
 
 # Test-only branch of a fork, not for upstream. Two trees:
 #   base:  upstream main 314ac8c.
-#   patch: HEAD^, the #165 fix: the Next command names the installed binary
+#   patch: 696d037, the #165 fix (the commits after it touch .github only):
+#     the Next command names the installed binary
 #     by its full path, quoted for the shell.
 # Jobs, on ubuntu-latest and macos-latest:
 #   next: sh -n on each tree's install.sh, then .github/diag/installer-next.sh:
@@ -41,7 +42,8 @@ jobs:
       - name: Trees
         run: |
           set -eu
-          test "$(git rev-parse HEAD^)" = "$PATCH"
+          git merge-base --is-ancestor "$PATCH" HEAD
+          test -z "$(git diff --name-only "$PATCH" HEAD | grep -v '^\.github/' || true)"
           test "$(git rev-parse "$PATCH^")" = "$BASE"
           test "$(git diff --name-only "$BASE" "$PATCH" | tr '\n' ' ')" = "cmd/agentbus/install_next_test.go install.sh "
           git worktree add -q "$RUNNER_TEMP/base" "$BASE"
@@ -91,7 +93,8 @@ jobs:
       - name: Tree
         run: |
           set -eu
-          test "$(git rev-parse HEAD^)" = "$PATCH"
+          git merge-base --is-ancestor "$PATCH" HEAD
+          test -z "$(git diff --name-only "$PATCH" HEAD | grep -v '^\.github/' || true)"
           git worktree add -q "$RUNNER_TEMP/patch" "$PATCH"
           go version
       - name: gofmt, vet, tests
