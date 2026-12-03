@@ -1,0 +1,144 @@
+# Fork-only diagnostics for the runner restart inventory gap in
+# StaysUp/agentbus: after a restart, GET /api/v0/harnesses may read the
+# runner's unprobed report as reported instead of waiting for its probe.
+# Checks out upstream main at a pinned SHA, adds one test file to api/, and
+# runs it. No production code is changed; nothing is written upstream.
+name: restart inventory gap
+
+on:
+  push:
+    branches: ['test/restart-inventory-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIN: 8c6a983064c1fd7effa9d06376913630f5931b36
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the diagnostics
+        uses: actions/checkout@v4
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Check out upstream at the pin
+        uses: actions/checkout@v4
+        with:
+          repository: StaysUp/agentbus
+          ref: 8c6a983064c1fd7effa9d06376913630f5931b36
+          path: src
+          persist-credentials: false
+
+      - name: Verify the pin
+        run: |
+          head=$(git -C src rev-parse HEAD)
+          echo "upstream HEAD $head"
+          test "$head" = "$PIN"
+          test -z "$(git -C src status --porcelain)"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Environment
+        run: |
+          go version
+          go version | grep -q 'go1.27.1 '
+          uname -a
+          nproc
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}"
+          echo "diag commit $GITHUB_SHA"
+
+      - name: Add the diagnostic test (only file added)
+        run: |
+          cp diag/api/restartinventory_diag_test.go src/api/
+          st=$(git -C src status --porcelain)
+          echo "$st"
+          test "$st" = "?? api/restartinventory_diag_test.go"
+          mkdir -p logs
+          cd src && go mod download
+
+      - name: Baseline - existing runner and harness tests, unchanged
+        working-directory: src
+        run: |
+          set +e
+          go test ./api -count=1 -v -run 'TestListRunners|Harness' -skip 'RestartInventory' 2>&1 | tee ../logs/baseline.txt
+          echo "baseline=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Control - first startup waits for the probe
+        working-directory: src
+        run: |
+          set +e
+          go test ./api -count=1 -v -run '^TestRestartInventoryFirstStartupWaits$' 2>&1 | tee ../logs/first.txt
+          echo "first=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Probe - a restarted runner, probe pending
+        working-directory: src
+        run: |
+          set +e
+          go test ./api -count=1 -v -run '^TestRestartInventoryRestartWaits$' 2>&1 | tee ../logs/restart.txt
+          echo "restart=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Control - a second healthy runner answers
+        working-directory: src
+        run: |
+          set +e
+          go test ./api -count=1 -v -run '^TestRestartInventorySecondRunnerAnswers$' 2>&1 | tee ../logs/second.txt
+          echo "second=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Probe again, 5 runs (stability)
+        working-directory: src
+        run: |
+          set +e
+          go test ./api -count=5 -run '^TestRestartInventoryRestartWaits$' 2>&1 | tee ../logs/restart-x5.txt
+          echo "restart_x5=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Verdict
+        run: |
+          set +e
+          cat logs/rc
+          . <(sed 's/^/rc_/' logs/rc)
+          ok=1
+          verdict() { echo "$1: $2"; echo "- $1: $2" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "## restart inventory gap at $PIN (diag $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          for s in baseline first second; do
+            rc=$(eval echo \$rc_$s)
+            if [ "$rc" = 0 ]; then verdict "$s" "passed"; else verdict "$s" "FAILED rc=$rc"; ok=0; fi
+          done
+          # Expected on main: the pending-probe assertion fails, and only it;
+          # codex is found again once the probe is released.
+          n=$(grep -c 'with the new probe pending, GET /api/v0/harnesses answered' logs/restart.txt || true)
+          if [ "$rc_restart" != 0 ] && [ "$n" = 1 ] \
+            && grep -q 'RESTARTINV restart, probe released: 200 .*"found":true' logs/restart.txt \
+            && ! grep -q "want found again" logs/restart.txt; then
+            verdict "restart" "FAILED for the expected reason (answered at once with codex not found; found again after the probe), rc=$rc_restart"
+          elif [ "$rc_restart" = 0 ]; then
+            verdict "restart" "PASSED: the GET waited (no gap at the pin)"
+          else
+            verdict "restart" "UNEXPECTED (rc=$rc_restart)"; ok=0
+          fi
+          n5=$(grep -c 'with the new probe pending, GET /api/v0/harnesses answered' logs/restart-x5.txt || true)
+          verdict "restart x5" "rc=$rc_restart_x5, pending-probe assertion failed in $n5 of 5 runs"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -h 'RESTARTINV\|restartinventory_diag_test.go' logs/first.txt logs/restart.txt logs/second.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          test "$ok" = 1
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restart-inventory-logs
+          path: logs/
