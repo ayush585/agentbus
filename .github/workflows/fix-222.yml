@@ -1,0 +1,220 @@
+# Fork-only paired run for StaysUp/agentbus#222: upstream main at a pinned
+# SHA with only the new API test added (base), and the same tree with the
+# fix patch applied (fix). The patch is fix-222.patch on this branch; the
+# base tree takes only its API test file, byte for byte. Nothing is written
+# upstream.
+name: 222 fix paired
+
+on:
+  push:
+    branches: ['test/222-fix-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PIN: 1dc3392e93e1eb10016bd372bcbab3aa36b6fe37
+  # The tree of the fix commit 0520a52 (PIN + fix-222.patch).
+  FIX_TREE: c1f624e6e8bc3065b981ab8691e6a7762a1c7269
+  TEST: api/harnesses_restart_integration_test.go
+  CONTROLS: '^(TestHarnessesWaitForFirstProbe|TestHarnessesAnswerFromAnotherRunner)$'
+  RESTART: '^TestHarnessesWaitAfterRestart$'
+
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out the patch
+        uses: actions/checkout@v4
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Check out upstream at the pin (base)
+        uses: actions/checkout@v4
+        with:
+          repository: StaysUp/agentbus
+          ref: 1dc3392e93e1eb10016bd372bcbab3aa36b6fe37
+          path: base
+          persist-credentials: false
+
+      - name: Check out upstream at the pin (fix)
+        uses: actions/checkout@v4
+        with:
+          repository: StaysUp/agentbus
+          ref: 1dc3392e93e1eb10016bd372bcbab3aa36b6fe37
+          path: fix
+          persist-credentials: false
+
+      - name: Verify the pin, then build both trees
+        run: |
+          for d in base fix; do
+            head=$(git -C $d rev-parse HEAD)
+            echo "$d upstream HEAD $head"
+            test "$head" = "$PIN"
+            test -z "$(git -C $d status --porcelain)"
+          done
+          git -C fix apply --index ../diag/fix-222.patch
+          tree=$(git -C fix write-tree)
+          echo "fix tree $tree"
+          test "$tree" = "$FIX_TREE"
+          git -C base apply --include="$TEST" ../diag/fix-222.patch
+          st=$(git -C base status --porcelain)
+          echo "base status: $st"
+          test "$st" = "?? $TEST"
+          sha256sum base/$TEST fix/$TEST
+          cmp base/$TEST fix/$TEST
+          echo "fix changes:"; git -C fix diff --cached --stat
+          mkdir -p logs
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fix/go.mod
+          cache-dependency-path: fix/go.sum
+
+      - name: Environment
+        run: |
+          go version
+          go version | grep -q 'go1.27.1 '
+          uname -a
+          nproc
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}"
+          echo "patch commit $GITHUB_SHA"
+          cd fix && go mod download
+
+      - name: Base - restart case (expected to fail, answering early)
+        working-directory: base
+        run: |
+          set +e
+          go test -tags integration ./api -count=1 -v -run "$RESTART" 2>&1 | tee ../logs/base-restart.txt
+          echo "base_restart=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Base - both controls
+        working-directory: base
+        run: |
+          set +e
+          go test -tags integration ./api -count=1 -v -run "$CONTROLS" 2>&1 | tee ../logs/base-controls.txt
+          echo "base_controls=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Fix - restart case, 5 runs
+        working-directory: fix
+        run: |
+          set +e
+          go test -tags integration ./api -count=5 -v -run "$RESTART" 2>&1 | tee ../logs/fix-restart-x5.txt
+          echo "fix_restart_x5=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Fix - both controls
+        working-directory: fix
+        run: |
+          set +e
+          go test -tags integration ./api -count=1 -v -run "$CONTROLS" 2>&1 | tee ../logs/fix-controls.txt
+          echo "fix_controls=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Fix - gofmt and vet (queue, api, jobs)
+        working-directory: fix
+        run: |
+          set +e
+          out=$(gofmt -l $(git ls-files '*.go') </dev/null)
+          echo "gofmt: ${out:-clean}" | tee ../logs/fix-vet.txt
+          rc=0; [ -z "$out" ] || rc=1
+          go vet ./queue ./api ./jobs 2>&1 | tee -a ../logs/fix-vet.txt; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+          go vet -tags integration ./queue ./api ./jobs 2>&1 | tee -a ../logs/fix-vet.txt; [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+          echo "fix_vet=$rc" >> ../logs/rc
+          exit 0
+
+      - name: Fix - full queue suite (as make gate runs it)
+        working-directory: fix
+        run: |
+          set +e
+          go test -race -tags integration -timeout 40m -count=1 ./queue 2>&1 | tee ../logs/fix-queue.txt
+          echo "fix_queue=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Fix - full API suite with integration tests (as make gate runs it)
+        working-directory: fix
+        run: |
+          set +e
+          go test -race -tags integration -timeout 40m -count=1 ./api 2>&1 | tee ../logs/fix-api.txt
+          echo "fix_api=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Base - rerun any suite failure, for comparison
+        working-directory: base
+        run: |
+          set +e
+          for p in queue api; do
+            names=$(grep -oE '^--- FAIL: Test[A-Za-z0-9_]+' ../logs/fix-$p.txt | awk '{print $3}' | sort -u | paste -sd'|' || true)
+            [ -n "$names" ] || continue
+            echo "rerunning on base in ./$p: $names"
+            go test -race -tags integration -timeout 40m -count=1 ./$p -v -run "^($names)\$" -skip 'TestHarnessesWaitAfterRestart' 2>&1 | tee ../logs/base-rerun-$p.txt
+            echo "base_rerun_$p=${PIPESTATUS[0]}" >> ../logs/rc
+          done
+          exit 0
+
+      - name: Verdict
+        run: |
+          set +e
+          cat logs/rc
+          . <(sed 's/^/rc_/' logs/rc)
+          ok=1
+          verdict() { echo "$1: $2"; echo "- $1: $2" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "## #222 paired at $PIN (patch $GITHUB_SHA, fix tree $FIX_TREE)" >> "$GITHUB_STEP_SUMMARY"
+
+          # Base: the restart case fails, and only for answering early with
+          # codex not found: one message from the test, that one.
+          f=logs/base-restart.txt
+          early=$(grep -cE 'with the new probe pending, GET /api/v0/harnesses answered 200 in .* with codex found=false: .*"found":false' $f || true)
+          msgs=$(grep -cE 'harnesses_restart_integration_test\.go:[0-9]+:' $f || true)
+          fails=$(grep -c -- '--- FAIL: TestHarnessesWaitAfterRestart' $f || true)
+          if [ "$rc_base_restart" != 0 ] && [ "$early" = 1 ] && [ "$msgs" = 1 ] && [ "$fails" = 1 ] && ! grep -q '^panic:' $f; then
+            verdict "base restart" "FAILED for the expected reason only (answered early with codex found=false), rc=$rc_base_restart"
+          else
+            verdict "base restart" "UNEXPECTED: rc=$rc_base_restart early=$early messages=$msgs fails=$fails"; ok=0
+          fi
+
+          for tree in base fix; do
+            f=logs/$tree-controls.txt
+            p=$(grep -cE -- '--- PASS: (TestHarnessesWaitForFirstProbe|TestHarnessesAnswerFromAnotherRunner) ' $f || true)
+            rc=$(eval echo \$rc_${tree}_controls)
+            if [ "$rc" = 0 ] && [ "$p" = 2 ]; then verdict "$tree controls" "both passed"; else verdict "$tree controls" "FAILED rc=$rc passes=$p of 2"; ok=0; fi
+          done
+
+          f=logs/fix-restart-x5.txt
+          p=$(grep -c -- '--- PASS: TestHarnessesWaitAfterRestart ' $f || true)
+          fl=$(grep -c -- '--- FAIL' $f || true)
+          took=$(grep -oE -- '--- PASS: TestHarnessesWaitAfterRestart \([0-9.]+s\)' $f | grep -oE '[0-9.]+s' | paste -sd' ' || true)
+          if [ "$rc_fix_restart_x5" = 0 ] && [ "$p" = 5 ] && [ "$fl" = 0 ]; then
+            verdict "fix restart x5" "passed 5 of 5 (took $took)"
+          else
+            verdict "fix restart x5" "FAILED rc=$rc_fix_restart_x5 passes=$p fails=$fl"; ok=0
+          fi
+
+          for s in vet queue api; do
+            rc=$(eval echo \$rc_fix_$s)
+            if [ "$rc" = 0 ]; then verdict "fix $s" "passed"; else verdict "fix $s" "FAILED rc=$rc"; ok=0; fi
+          done
+          for p in queue api; do
+            g=$(grep -E '^(ok|FAIL|---)' logs/fix-$p.txt | grep -vE -- '--- (PASS|SKIP)' | tail -20 || true)
+            echo "fix $p: $g"
+            rr=$(eval echo \${rc_base_rerun_$p:-})
+            [ -z "$rr" ] || verdict "base rerun of fix $p failures" "rc=$rr (see logs/base-rerun-$p.txt)"
+          done
+
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -h 'harnesses_restart_integration_test.go\|^--- \|^ok \|^FAIL' logs/base-restart.txt logs/base-controls.txt logs/fix-restart-x5.txt logs/fix-controls.txt >> "$GITHUB_STEP_SUMMARY" || true
+          grep -h '^ok \|^FAIL\|^--- FAIL' logs/fix-queue.txt logs/fix-api.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          test "$ok" = 1
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-222-logs
+          path: logs/
