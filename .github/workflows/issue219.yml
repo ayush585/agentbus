@@ -1,0 +1,149 @@
+# Fork-only diagnostics for StaysUp/agentbus#219 (FireWatchOns cost per
+# standing on). Checks out upstream main at a pinned SHA, adds one test file
+# to queue/, and runs it. No production code is changed; nothing is written
+# upstream.
+name: issue-219 watch-on cost
+
+on:
+  push:
+    branches: ['test/219-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: StaysUp/agentbus
+  PIN: 8c6a983064c1fd7effa9d06376913630f5931b36
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the diagnostics
+        uses: actions/checkout@v4
+        with:
+          path: diag
+          persist-credentials: false
+
+      - name: Check out upstream at the pin
+        uses: actions/checkout@v4
+        with:
+          repository: StaysUp/agentbus
+          ref: 8c6a983064c1fd7effa9d06376913630f5931b36
+          path: src
+          persist-credentials: false
+
+      - name: Verify the pin
+        run: |
+          head=$(git -C src rev-parse HEAD)
+          echo "upstream HEAD $head"
+          test "$head" = "$PIN"
+          test -z "$(git -C src status --porcelain)"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Environment
+        run: |
+          go version
+          go version | grep -q 'go1.27.1 '
+          uname -a
+          nproc
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}"
+          echo "diag commit $GITHUB_SHA"
+
+      - name: Add the diagnostic test (only file added)
+        run: |
+          cp diag/queue/issue219_diag_test.go src/queue/
+          st=$(git -C src status --porcelain)
+          echo "$st"
+          test "$st" = "?? queue/issue219_diag_test.go"
+          mkdir -p logs
+          cd src && go mod download
+
+      - name: Baseline - existing queue tests, unchanged
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -timeout 25m -skip 'Issue219|TestWatchOnsCostDoesNotGrow' 2>&1 | tee ../logs/baseline.txt
+          echo "baseline=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Umar's reproduction, report=done
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -v -run '^TestWatchOnsCostDoesNotGrowWithEverySessionEverOpened$/^report=done$' 2>&1 | tee ../logs/umar-done.txt
+          echo "umar_done=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Umar's reproduction, report=every
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -v -run '^TestWatchOnsCostDoesNotGrowWithEverySessionEverOpened$/^report=every$' 2>&1 | tee ../logs/umar-every.txt
+          echo "umar_every=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Positive control
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -v -run '^TestIssue219PositiveControl$' 2>&1 | tee ../logs/control.txt
+          echo "control=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Mixed cursors
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -v -run '^TestIssue219MixedCursor$' 2>&1 | tee ../logs/mixed.txt
+          echo "mixed=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Measure
+        working-directory: src
+        run: |
+          set +e
+          go test ./queue -count=1 -v -timeout 25m -run '^TestIssue219Measure$' 2>&1 | tee ../logs/measure.txt
+          echo "measure=${PIPESTATUS[0]}" >> ../logs/rc
+          exit 0
+
+      - name: Verdict
+        run: |
+          set +e
+          cat logs/rc
+          . <(sed 's/^/rc_/' logs/rc)
+          ok=1
+          verdict() { echo "$1: $2"; echo "- $1: $2" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "## #219 diagnostics at $PIN (diag $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          for m in done every; do
+            rc=$(eval echo \$rc_umar_$m)
+            f=logs/umar-$m.txt
+            if [ "$rc" != 0 ] \
+              && grep -q 'an idle tick read the record 200 times for 200 standing ons' $f \
+              && grep -q "one turn's end wrote 200 rows for 200 standing ons" $f; then
+              verdict "umar report=$m" "FAILED for the expected reason (200 reads idle, 200 rows on an unrelated end), rc=$rc"
+            else
+              verdict "umar report=$m" "UNEXPECTED (rc=$rc)"; ok=0
+            fi
+          done
+          for s in baseline control mixed measure; do
+            rc=$(eval echo \$rc_$s)
+            if [ "$rc" = 0 ]; then verdict "$s" "passed"; else verdict "$s" "FAILED rc=$rc"; ok=0; fi
+          done
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -h 'ISSUE219\|an idle tick\|one turn' logs/*.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          test "$ok" = 1
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue219-logs
+          path: logs/
