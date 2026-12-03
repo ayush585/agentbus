@@ -214,11 +214,14 @@ func TestRestartInventoryFirstStartupWaits(t *testing.T) {
 	if got, early := within(ch, pendingWindow); early {
 		raw, _ := codexOf(t, got)
 		t.Errorf("first startup: GET /api/v0/harnesses answered %d in %s with the probe pending, codex %s; want it to wait", got.code, got.took, raw)
-		ch = getHarnesses(t, e)
+		ch = nil // asked again once the probe is sent, so it cannot race the probe
 	} else {
 		t.Logf("RESTARTINV first startup: GET still waiting after %s with the probe pending", pendingWindow)
 	}
 	probedReport(t, e, a, 2, machineA)
+	if ch == nil {
+		ch = getHarnesses(t, e)
+	}
 	got, ok := within(ch, releaseWait)
 	if !ok {
 		t.Fatalf("first startup: no answer %s after the probe was sent", releaseWait)
@@ -255,12 +258,15 @@ func TestRestartInventoryRestartWaits(t *testing.T) {
 		t.Logf("RESTARTINV restart, probe pending: %d after %s body %s", got.code, got.took.Round(time.Millisecond), got.raw)
 		t.Errorf("after a restart, with the new probe pending, GET /api/v0/harnesses answered %d in %s with codex found=%t: %s; want it to wait for the new report as on first startup",
 			got.code, got.took.Round(time.Millisecond), codex.Found, raw)
-		ch = getHarnesses(t, e)
+		ch = nil // asked again once the probe is sent, so it cannot race the probe
 	} else {
 		t.Logf("RESTARTINV restart, probe pending: GET still waiting after %s", pendingWindow)
 	}
 
 	probedReport(t, e, a, gen+1, machineA)
+	if ch == nil {
+		ch = getHarnesses(t, e)
+	}
 	got, ok = within(ch, releaseWait)
 	if !ok {
 		t.Fatalf("after the restart: no answer %s after the probe was sent", releaseWait)
