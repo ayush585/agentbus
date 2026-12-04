@@ -1,0 +1,46 @@
+name: 211 Apply containment candidate
+on:
+  push:
+    branches: ['test/211-containment-dc89b20']
+permissions:
+  contents: read
+env:
+  PIN: dc89b204e1c9669020e70768c04b176efee47a96
+jobs:
+  containment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus
+          ref: dc89b204e1c9669020e70768c04b176efee47a96
+          path: upstream
+          persist-credentials: false
+      - name: Apply only the reviewed candidate and regression
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = "$PIN"
+          test -z "$(git -C upstream status --porcelain)"
+          printf '%s  %s\n' 'a2849e5491b9997b5714bfca347fe19f5361da5e41d3375c57d3350a6a998d1b' diagnostic/containment.patch '8f74ba32115d7ad2137e308a1fe50d1416935fe3caced076c2e6d866c5d1284a' diagnostic/containment_test.patch | sha256sum --check
+          git -C upstream apply --index ../diagnostic/containment.patch
+          git -C upstream apply --index ../diagnostic/containment_test.patch
+          git -C upstream diff --cached --check
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+      - name: Check formatting and Apply-related queue and API tests
+        working-directory: upstream
+        run: |
+          go version
+          changed=$(git diff --cached --name-only -- '*.go')
+          formatting=$(gofmt -l $changed)
+          test -z "$formatting" || { printf '%s\n' "$formatting"; gofmt -d $changed; exit 1; }
+          go test -race -count=1 -v -run 'Apply|AskUpdate|Preview|Update' ./queue ./api
+      - name: Check both request orderings with a real runner
+        working-directory: upstream
+        run: go test -race -tags integration -count=2 -timeout=15m -v -run '^(TestXProcApplyKeepsFolderEditsAfterInTurnUpdate|TestXProcUpdateDuringATurn)$' ./cmd/agentbus

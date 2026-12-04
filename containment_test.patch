@@ -1,9 +1,9 @@
 diff --git a/cmd/agentbus/apply_update_order_integration_test.go b/cmd/agentbus/apply_update_order_integration_test.go
 new file mode 100644
-index 0000000..32b3131
+index 0000000..0c9533f
 --- /dev/null
 +++ b/cmd/agentbus/apply_update_order_integration_test.go
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,209 @@
 +//go:build integration
 +
 +package main
@@ -175,7 +175,23 @@ index 0000000..32b3131
 +		t.Fatalf("the running turn did not import b.txt: files=%v, err=%v", files, err)
 +	}
 +	if !applyBefore {
-+		applyFirst()
++		code, body := x.post("/api/v0/workspaces/"+ws.Workspace+"/apply", map[string]any{"turn": first})
++		if code != http.StatusConflict || !strings.Contains(string(body), "wait for the turn to end and try again") {
++			t.Fatalf("Apply during the in-turn update: %d %s, want retryable conflict", code, body)
++		}
++		if got := readFile(a); got != "original a\n" {
++			t.Fatalf("the refused Apply wrote a.txt: %q", got)
++		}
++		writeFile(b, "original b\n")
++		writeFile(permitFinish, "go")
++		waitTurn(second)
++		if got := apply(second); len(got) != 2 || !slices.Contains(got, "a.txt") || !slices.Contains(got, "d.txt") {
++			t.Fatalf("Apply after the turn wrote %v, want a.txt and d.txt", got)
++		}
++		if got := readFile(b); got != "original b\n" {
++			t.Fatalf("Apply after the turn overwrote b.txt: %q", got)
++		}
++		return
 +	}
 +	if got := x.turnState(second); got != "running" {
 +		t.Fatalf("the second turn is %q, want it held until after the person's edits", got)
