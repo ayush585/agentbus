@@ -28,12 +28,18 @@ import (
 type upProc struct {
 	cmd  *exec.Cmd
 	done chan struct{}
+	addr string
 }
 
 // startUp starts agentbus up from bin on addr and waits until it listens.
 func startUp(t *testing.T, bin, tag, addr string, env []string, args ...string) *upProc {
 	t.Helper()
-	cmd := exec.Command(bin, append([]string{"up", "-listen", addr}, args...)...)
+	return startRestartableTestProcess(t, bin, tag, env, append([]string{"up", "-listen", addr}, args...)...)
+}
+
+func startRestartableTestProcess(t *testing.T, bin, tag string, env []string, args ...string) *upProc {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
 	cmd.Env = env
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -44,15 +50,15 @@ func startUp(t *testing.T, bin, tag, addr string, env []string, args ...string) 
 		t.Fatal(err)
 	}
 	p := &upProc{cmd: cmd, done: make(chan struct{})}
-	ready := make(chan struct{}, 1)
+	ready := make(chan string, 1)
 	go func() {
 		defer close(p.done)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			t.Logf("[%s] %s", tag, sc.Text())
-			if reListening.MatchString(sc.Text()) {
+			if m := reListening.FindStringSubmatch(sc.Text()); m != nil {
 				select {
-				case ready <- struct{}{}:
+				case ready <- m[1]:
 				default:
 				}
 			}
@@ -60,7 +66,7 @@ func startUp(t *testing.T, bin, tag, addr string, env []string, args ...string) 
 	}()
 	t.Cleanup(func() { p.stop(t) })
 	select {
-	case <-ready:
+	case p.addr = <-ready:
 	case <-p.done:
 		t.Fatalf("%s exited before it listened", tag)
 	case <-time.After(30 * time.Second):

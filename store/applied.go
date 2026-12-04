@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -100,4 +101,39 @@ func (s *Store) Applied(ws ids.WorkspaceID) (applied.State, error) {
 		return applied.State{}, fmt.Errorf("store: read applied: %w", err)
 	}
 	return f.State(), nil
+}
+
+// InTurnUpdateChangesets reads the folder and merge changesets that
+// workspace.updated records for updates inside a turn. Old job results do
+// not keep these references. A workspace close retires those checkpoints,
+// including if a later turn opens the workspace again.
+func (s *Store) InTurnUpdateChangesets(ctx context.Context) ([]string, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT COALESCE(json_extract(u.data, '$.updated.from'), ''),
+		json_extract(u.data, '$.updated.to')
+		FROM events u
+		WHERE u.kind = 'workspace.updated'
+		  AND json_extract(u.data, '$.updated.by.kind') = 'turn'
+		  AND json_extract(u.data, '$.updated.to') <> ''
+		  AND NOT EXISTS (
+		    SELECT 1 FROM events c
+		    WHERE c.kind = 'workspace.closed'
+		      AND json_extract(c.data, '$.workspace') = json_extract(u.data, '$.workspace')
+		      AND c.seq > u.seq
+		  )`)
+	if err != nil {
+		return nil, fmt.Errorf("store: read in-turn update changesets: %w", err)
+	}
+	defer rows.Close()
+	var hashes []string
+	for rows.Next() {
+		var from, to string
+		if err := rows.Scan(&from, &to); err != nil {
+			return nil, fmt.Errorf("store: read in-turn update changesets: %w", err)
+		}
+		if from != "" {
+			hashes = append(hashes, from)
+		}
+		hashes = append(hashes, to)
+	}
+	return hashes, rows.Err()
 }

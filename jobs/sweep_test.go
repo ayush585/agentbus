@@ -9,9 +9,79 @@ import (
 	"time"
 
 	"github.com/staysup/agentbus/blobs"
+	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/queue"
 	"github.com/staysup/agentbus/workspace"
 )
+
+func TestSweepRetiresInTurnUpdateBlobsWhenCopyIsClosed(t *testing.T) {
+	env := newOutcomeEnv(t)
+	ctx := context.Background()
+	blobStore, err := blobs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweep := NewSweeper(env.q, blobStore, nil)
+	sweep.InTurnUpdateChangesets = env.st.InTurnUpdateChangesets
+	old := time.Now().Add(-2 * SweepGrace)
+	putOld := func(body []byte) string {
+		t.Helper()
+		hash, err := blobStore.PutBytes(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(blobStore.Path(hash), old, old); err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	appendEvent := func(e event.Event) {
+		t.Helper()
+		e.Time = time.Now().UTC()
+		if stored, err := env.st.AppendOnce(e); err != nil || !stored {
+			t.Fatalf("append %s: stored %v, error %v", e.Kind, stored, err)
+		}
+	}
+	appendUpdate := func(ws, name string) []string {
+		t.Helper()
+		file := putOld([]byte(name))
+		cs, err := json.Marshal(workspace.Changeset{Space: ws, Checkpoint: name, Files: []workspace.FileChange{{
+			Path: "edit.txt", Now: &workspace.File{Hash: file, Size: int64(len(name)), Mode: 0o644},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		merge := putOld(cs)
+		appendEvent(event.Event{ID: "update-" + name, Kind: event.WorkspaceUpdated, Workspace: ws, Session: "s_" + name, Turn: "t_" + name,
+			Updated: &event.Updated{To: merge, Result: "updated", By: &event.By{Kind: "turn"}}})
+		return []string{merge, file}
+	}
+	assertHeld := func(hashes []string, want bool) {
+		t.Helper()
+		for _, hash := range hashes {
+			if held := blobStore.Has(hash); held != want {
+				t.Errorf("blob %s held %v, want %v", hash, held, want)
+			}
+		}
+	}
+	const ws, otherWS = "ws_1234567890abcdef", "ws_0987654321fedcba"
+	original := appendUpdate(ws, "original")
+	other := appendUpdate(otherWS, "other")
+	if _, removed, err := sweep.Once(ctx); err != nil || removed != 0 {
+		t.Fatalf("while both copies are open: removed %d, error %v", removed, err)
+	}
+	assertHeld(original, true)
+	assertHeld(other, true)
+
+	appendEvent(event.Event{ID: "closed-original", Kind: event.WorkspaceClosed, Workspace: ws})
+	reopened := appendUpdate(ws, "reopened")
+	if _, removed, err := sweep.Once(ctx); err != nil || removed != len(original) {
+		t.Fatalf("after closing and reopening the copy: removed %d, error %v", removed, err)
+	}
+	assertHeld(original, false)
+	assertHeld(reopened, true)
+	assertHeld(other, true)
+}
 
 // Live reaches every file and tree under a snapshot, and every file a
 // changeset names; a sweep then removes only what none reaches.

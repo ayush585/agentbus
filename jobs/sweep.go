@@ -113,6 +113,9 @@ type Sweeper struct {
 	Every time.Duration // zero: SweepEvery
 	Logf  func(string, ...any)
 
+	// InTurnUpdateChangesets reads the roots held by the control record.
+	InTurnUpdateChangesets func(context.Context) ([]string, error)
+
 	kick chan struct{}
 }
 
@@ -137,6 +140,13 @@ func (s *Sweeper) Once(ctx context.Context) (kept, removed int, err error) {
 	roots, err := s.Queue.BlobRoots()
 	if err != nil {
 		return 0, 0, err
+	}
+	if s.InTurnUpdateChangesets != nil {
+		hashes, err := s.InTurnUpdateChangesets(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		roots.Changesets = append(roots.Changesets, hashes...)
 	}
 	live, err := Live(ctx, s.Store, roots)
 	if err != nil {

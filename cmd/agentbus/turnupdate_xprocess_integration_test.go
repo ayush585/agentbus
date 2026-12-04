@@ -11,8 +11,10 @@ package main
 // An Apply of the turn then writes only those into the folder.
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +25,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/staysup/agentbus/blobs"
 	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/jobs"
 )
 
 func claudeMain(prompt string, steps ...string) string {
@@ -37,6 +41,19 @@ func claudeMain(prompt string, steps ...string) string {
 }
 
 func TestXProcUpdateDuringATurn(t *testing.T) {
+	xprocUpdateDuringTurn(t, "")
+}
+
+func TestXProcInTurnUpdateAcrossUpgrade(t *testing.T) {
+	oldBin := os.Getenv("AGENTBUS_TEST_OLD_RELEASE")
+	if oldBin == "" {
+		t.Skip("set AGENTBUS_TEST_OLD_RELEASE to the AgentBus 0.6.11 binary")
+	}
+	xprocUpdateDuringTurn(t, oldBin)
+}
+
+func xprocUpdateDuringTurn(t *testing.T, oldBin string) {
+	t.Helper()
 	dir := t.TempDir()
 	moved, askOut, seenOut := filepath.Join(dir, "moved"), filepath.Join(dir, "ask"), filepath.Join(dir, "seen")
 	// told and taken: the vendor saw the note, and the update's answer.
@@ -85,13 +102,30 @@ func TestXProcUpdateDuringATurn(t *testing.T) {
 		"two": []map[string]any{{"write": "theirs.txt=from the other workspace\n"}},
 	}
 	raw, _ := json.Marshal(steps)
-	x := startServerEnv(t, []string{"AGENTBUS_TEST_UPSTREAM=" + upstream.URL}, "claude")
+	upstreamEnv := "AGENTBUS_TEST_UPSTREAM=" + upstream.URL
+	var x *xproc
+	var oldControl *upProc
+	var controlEnv []string
+	if oldBin == "" {
+		x = startServerEnv(t, []string{upstreamEnv}, "claude")
+	} else {
+		x = &xproc{t: t, bin: oldBin, serverHome: t.TempDir(), agentEnv: fakeLoginVars(t)}
+		x.setAgentEnv(upstreamEnv)
+		controlEnv = append(os.Environ(), "AGENTBUS_HOME="+x.serverHome, upstreamEnv)
+		oldControl = startRestartableTestProcess(t, oldBin, "0.6.11 control", controlEnv, "server", "-listen", "127.0.0.1:0")
+		x.base, x.tok = "http://"+oldControl.addr, readToken(t, x.serverHome)
+	}
+	// update_files needs the full copy's checkpoint history. On Linux hosts
+	// with user namespaces the default is Overlay, which cannot update.
+	if code, b := x.do("PUT", "/api/v0/settings/permissions", map[string]string{"isolation": "copy"}); code != http.StatusOK {
+		t.Fatalf("select the full-copy backend: HTTP %d: %s", code, b)
+	}
 	x.setAgentEnv("AGENTBUS_FAKE_STEPS=" + string(raw))
 	folder := t.TempDir()
 	if err := os.WriteFile(filepath.Join(folder, "a.txt"), []byte("line1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	x.addRunner("far", folder)
+	runner := x.startRunner(x.base, "far", folder)
 	fs := x.folders()
 	start := func(prompt string) turnStart {
 		code, st := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": fs[0].Ref,
@@ -194,7 +228,32 @@ func TestXProcUpdateDuringATurn(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(folder, "theirs.txt"), []byte("the person's own edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := apply(workspaceOf(one.Session), one.Turn)
+	ws := workspaceOf(one.Session)
+	if oldControl != nil {
+		oldControl.stop(t)
+		ageAndRestartControl(t, x.serverHome, oldControl.addr, controlEnv, runner.Environ())
+		code, b := x.get("/api/v0/workspaces/" + ws + "/changes?fresh=true")
+		var preview struct {
+			Unapplied bool `json:"unapplied"`
+			Files     []struct {
+				Path string `json:"path"`
+			} `json:"files"`
+			Conflicts []json.RawMessage `json:"conflicts"`
+		}
+		if code != 200 || json.Unmarshal(b, &preview) != nil {
+			t.Errorf("Preview after upgrade: HTTP %d: %s", code, b)
+		} else {
+			var names []string
+			for _, file := range preview.Files {
+				names = append(names, file.Path)
+			}
+			sort.Strings(names)
+			if !preview.Unapplied || len(preview.Conflicts) != 0 || strings.Join(names, ",") != "mine.txt,mine2.txt" {
+				t.Errorf("Preview after upgrade: want exactly two turn edits and no conflicts; got %s", b)
+			}
+		}
+	}
+	got := apply(ws, one.Turn)
 	sort.Strings(got.Files)
 	if strings.Join(got.Files, ",") != "mine.txt,mine2.txt" {
 		t.Fatalf("the apply wrote %v, want only the turn's own files", got.Files)
@@ -203,5 +262,64 @@ func TestXProcUpdateDuringATurn(t *testing.T) {
 		if b, err := os.ReadFile(filepath.Join(folder, p)); err != nil || string(b) != want {
 			t.Errorf("the folder's %s = %q, %v; want %q", p, b, err, want)
 		}
+	}
+}
+
+func ageAndRestartControl(t *testing.T, home, addr string, env, runnerEnv []string) {
+	t.Helper()
+	store, err := blobs.Open(filepath.Join(home, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused, err := store.PutBytes([]byte("unreferenced control blob for the upgrade test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ageUpgradeBlobs(t, store.Dir())
+
+	// Force the runner to fetch from upgraded control, even though it has
+	// the old workspace. The cache is private to this test's runner.
+	var runnerHome string
+	for _, kv := range runnerEnv {
+		if value, ok := strings.CutPrefix(kv, "AGENTBUS_HOME="); ok {
+			runnerHome = value
+		}
+	}
+	if runnerHome == "" {
+		t.Fatal("runner has no AGENTBUS_HOME")
+	}
+	cache, err := blobs.Open(filepath.Join(runnerHome, cacheDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ageUpgradeBlobs(t, cache.Dir())
+	_, removed, err := cache.Sweep(context.Background(), func(string) bool { return false }, jobs.SweepGrace)
+	if err != nil || removed == 0 {
+		t.Fatalf("age out the runner cache: %d removed, %v", removed, err)
+	}
+
+	t.Log("0.6.11 wrote the workspace and stopped; starting updated control on its home")
+	startRestartableTestProcess(t, agentbusBinary(t), "upgraded control", env, "server", "-listen", addr)
+	waitForN(t, "the upgraded control to finish its startup sweep", 15*time.Second, func() bool {
+		log, _ := os.ReadFile(filepath.Join(home, "logs", "service.log"))
+		return strings.Contains(string(log), "blobs.sweep kept=") && !store.Has(unused)
+	})
+	t.Log("startup sweep reclaimed the unreferenced blob")
+}
+
+func ageUpgradeBlobs(t *testing.T, dir string) {
+	t.Helper()
+	old := time.Now().Add(-2 * jobs.SweepGrace)
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() || !blobs.Valid(d.Name()) {
+			return nil
+		}
+		return os.Chtimes(path, old, old)
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
