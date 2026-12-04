@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  PIN: dc89b204e1c9669020e70768c04b176efee47a96
+  PIN: 73618e3ae6ea9ebd388c49bcca9efd38ceee0af4
 jobs:
   containment:
     runs-on: ubuntu-latest
@@ -18,14 +18,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: StaysUp/agentbus
-          ref: dc89b204e1c9669020e70768c04b176efee47a96
+          ref: 73618e3ae6ea9ebd388c49bcca9efd38ceee0af4
           path: upstream
           persist-credentials: false
       - name: Apply only the reviewed candidate and regression
         run: |
           test "$(git -C upstream rev-parse HEAD)" = "$PIN"
           test -z "$(git -C upstream status --porcelain)"
-          printf '%s  %s\n' '0458b1cce58d25cb48ff94f1241004f956ad686a6e6b6c14980bb4d2b8a3dc18' diagnostic/containment.patch '8f74ba32115d7ad2137e308a1fe50d1416935fe3caced076c2e6d866c5d1284a' diagnostic/containment_test.patch | sha256sum --check
+          printf '%s  %s\n' 'd06b1568a3c5d711d6b453ce9fb0bb3e851e30d7791efdd26d14444ea418fae7' diagnostic/containment.patch '742579e107b761a671d5a897cbf4b5d0d89577fca0c7c68cd9f1cb843a7d8625' diagnostic/containment_test.patch | sha256sum --check
           git -C upstream apply --index ../diagnostic/containment.patch
           git -C upstream apply --index ../diagnostic/containment_test.patch
           git -C upstream diff --cached --check

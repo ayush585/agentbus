@@ -1,9 +1,9 @@
 diff --git a/cmd/agentbus/apply_update_order_integration_test.go b/cmd/agentbus/apply_update_order_integration_test.go
 new file mode 100644
-index 0000000..0c9533f
+index 0000000..408d030
 --- /dev/null
 +++ b/cmd/agentbus/apply_update_order_integration_test.go
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,217 @@
 +//go:build integration
 +
 +package main
@@ -176,7 +176,7 @@ index 0000000..0c9533f
 +	}
 +	if !applyBefore {
 +		code, body := x.post("/api/v0/workspaces/"+ws.Workspace+"/apply", map[string]any{"turn": first})
-+		if code != http.StatusConflict || !strings.Contains(string(body), "wait for the turn to end and try again") {
++		if code != http.StatusConflict || !strings.Contains(string(body), "review the workspace's latest changes before applying") {
 +			t.Fatalf("Apply during the in-turn update: %d %s, want retryable conflict", code, body)
 +		}
 +		if got := readFile(a); got != "original a\n" {
@@ -185,11 +185,19 @@ index 0000000..0c9533f
 +		writeFile(b, "original b\n")
 +		writeFile(permitFinish, "go")
 +		waitTurn(second)
-+		if got := apply(second); len(got) != 2 || !slices.Contains(got, "a.txt") || !slices.Contains(got, "d.txt") {
-+			t.Fatalf("Apply after the turn wrote %v, want a.txt and d.txt", got)
++		// Use the workspace's current head, as the 409 tells the person to.
++		// The earlier turn's work may now be carried by the later turn.
++		outcome := x.act(ws.Workspace, "apply", map[string]any{})
++		if outcome.Applied == nil || outcome.Applied.Result != "applied" {
++			t.Fatalf("workspace Apply after the turn: %+v", outcome.Applied)
 +		}
-+		if got := readFile(b); got != "original b\n" {
-+			t.Fatalf("Apply after the turn overwrote b.txt: %q", got)
++		if got := outcome.Applied.Files; len(got) != 2 || !slices.Contains(got, "a.txt") || !slices.Contains(got, "d.txt") {
++			t.Fatalf("workspace Apply after the turn wrote %v, want a.txt and d.txt", got)
++		}
++		for path, want := range map[string]string{a: "first turn\n", b: "original b\n", d: "second turn\n"} {
++			if got := readFile(path); got != want {
++				t.Errorf("%s after workspace Apply = %q, want %q", filepath.Base(path), got, want)
++			}
 +		}
 +		return
 +	}
