@@ -46,13 +46,13 @@ jobs:
           test_status=${PIPESTATUS[0]}
           set -e
           test "$test_status" -eq 1
-          rg -q '^--- PASS: TestXProcUpdateDuringATurn ' "$RUNNER_TEMP/base.log"
-          rg -q '^--- PASS: TestXProcInTurnUpdateWithColdCache ' "$RUNNER_TEMP/base.log"
-          test "$(rg '^--- FAIL:' "$RUNNER_TEMP/base.log" | wc -l)" -eq 1
-          rg -q '^--- FAIL: TestXProcInTurnUpdateAfterBlobSweep ' "$RUNNER_TEMP/base.log"
-          rg -q 'control sweep kept .*reclaimed the unreferenced blob' "$RUNNER_TEMP/base.log"
-          rg -q 'Preview after cache eviction: HTTP' "$RUNNER_TEMP/base.log"
-          rg -q 'apply of (job|t|turn|[[:alnum:]_]+):' "$RUNNER_TEMP/base.log"
+          grep -Eq '^--- PASS: TestXProcUpdateDuringATurn ' "$RUNNER_TEMP/base.log"
+          grep -Eq '^--- PASS: TestXProcInTurnUpdateWithColdCache ' "$RUNNER_TEMP/base.log"
+          test "$(grep -c '^--- FAIL:' "$RUNNER_TEMP/base.log")" -eq 1
+          grep -Eq '^--- FAIL: TestXProcInTurnUpdateAfterBlobSweep ' "$RUNNER_TEMP/base.log"
+          grep -Eq 'control sweep kept .*reclaimed the unreferenced blob' "$RUNNER_TEMP/base.log"
+          grep -Eq 'Preview after cache eviction: HTTP 409:.*could not be read from the control plane' "$RUNNER_TEMP/base.log"
+          grep -Eq 'apply of t_[[:alnum:]]+:.*Result:refused.*could not be read from the control plane' "$RUNNER_TEMP/base.log"
       - name: Same test with update roots retained
         working-directory: upstream
         run: |
