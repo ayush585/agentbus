@@ -1,0 +1,79 @@
+name: Protect existing Copy work during upgrade
+on:
+  push:
+    branches: [test/248-release-upgrade-cdb3920]
+permissions:
+  contents: read
+env:
+  LEGACY: 73618e3ae6ea9ebd388c49bcca9efd38ceee0af4
+  PIN: cdb3920b017e584f762ff49a1e92937f61021cbe
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus
+          ref: 73618e3ae6ea9ebd388c49bcca9efd38ceee0af4
+          path: legacy
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus
+          ref: cdb3920b017e584f762ff49a1e92937f61021cbe
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+      - name: Build the 0.6.11 source pin unchanged
+        working-directory: legacy
+        run: |
+          test "$(git rev-parse HEAD)" = "$LEGACY"
+          test -z "$(git status --porcelain)"
+          go version
+          go build -o "$RUNNER_TEMP/agentbus-0611" ./cmd/agentbus
+          "$RUNNER_TEMP/agentbus-0611" version
+          echo "AGENTBUS_TEST_OLD_RELEASE=$RUNNER_TEMP/agentbus-0611" >> "$GITHUB_ENV"
+      - name: Install the paired regression
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = "$PIN"
+          test -z "$(git status --porcelain)"
+          git apply --index ../diagnostic/upgrade-regression.patch
+          gofmt -w cmd/agentbus/restart_integration_test.go cmd/agentbus/turnupdate_xprocess_integration_test.go
+          git add cmd/agentbus/restart_integration_test.go cmd/agentbus/turnupdate_xprocess_integration_test.go
+          git diff --cached --check
+          sha256sum cmd/agentbus/{restart,turnupdate_xprocess}_integration_test.go > "$RUNNER_TEMP/test.sha256"
+      - name: Upgrade with new-job roots only
+        working-directory: upstream
+        run: |
+          git apply --index ../diagnostic/forward-only.patch
+          set +e
+          go test -race -tags integration -count=1 -v ./cmd/agentbus -run '^TestXProcInTurnUpdateAcrossUpgrade$' 2>&1 | tee "$RUNNER_TEMP/forward.log"
+          test_status=${PIPESTATUS[0]}
+          set -e
+          test "$test_status" -eq 1
+          grep -Fq 'startup sweep reclaimed the unreferenced blob' "$RUNNER_TEMP/forward.log"
+          grep -Eq 'Preview after upgrade: HTTP 409:.*could not be read from the control plane' "$RUNNER_TEMP/forward.log"
+          grep -Eq 'apply of t_[[:alnum:]]+:.*Result:refused.*could not be read from the control plane' "$RUNNER_TEMP/forward.log"
+          grep -q '^--- FAIL: TestXProcInTurnUpdateAcrossUpgrade ' "$RUNNER_TEMP/forward.log"
+      - name: Upgrade with roots read from the record
+        working-directory: upstream
+        run: |
+          git restore --staged --worktree -- jobs/outcome.go queue/roots.go
+          git apply --index ../diagnostic/record-retention.patch
+          gofmt -w cmd/agentbus/main.go jobs/sweep.go store/applied.go
+          git add cmd/agentbus/main.go jobs/sweep.go store/applied.go
+          git diff --cached --check
+          sha256sum --check "$RUNNER_TEMP/test.sha256"
+          go test -race -tags integration -count=2 -v ./cmd/agentbus -run '^TestXProcInTurnUpdateAcrossUpgrade$'
+      - name: Check store and jobs tests
+        working-directory: upstream
+        run: go test -race -count=1 ./jobs ./store

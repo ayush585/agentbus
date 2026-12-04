@@ -1,0 +1,82 @@
+--- a/cmd/agentbus/main.go
++++ b/cmd/agentbus/main.go
+@@ -714,5 +714,6 @@
+ 		}
+ 		bs.Clean(time.Hour)
+ 		blobSweep = jobs.NewSweeper(q, bs, nil) // logs once the log is open
++		blobSweep.InTurnUpdateChangesets = st.InTurnUpdateChangesets
+ 		// Runners' model calls get their credential here: an API key set
+ 		// in Settings, or else from this process's environment by its
+--- a/jobs/sweep.go
++++ b/jobs/sweep.go
+@@ -112,6 +112,7 @@
+ 	Grace time.Duration // zero: SweepGrace
+ 	Every time.Duration // zero: SweepEvery
+ 	Logf  func(string, ...any)
++	InTurnUpdateChangesets func(context.Context) ([]string, error)
+ 
+ 	kick chan struct{}
+ }
+@@ -137,6 +138,13 @@
+ 	roots, err := s.Queue.BlobRoots()
+ 	if err != nil {
+ 		return 0, 0, err
++	}
++	if s.InTurnUpdateChangesets != nil {
++		hashes, err := s.InTurnUpdateChangesets(ctx)
++		if err != nil {
++			return 0, 0, err
++		}
++		roots.Changesets = append(roots.Changesets, hashes...)
+ 	}
+ 	live, err := Live(ctx, s.Store, roots)
+ 	if err != nil {
+--- a/store/applied.go
++++ b/store/applied.go
+@@ -1,6 +1,7 @@
+ package store
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"time"
+@@ -101,3 +102,38 @@
+ 	}
+ 	return f.State(), nil
+ }
++
++// InTurnUpdateChangesets reads the folder and merge changesets that
++// workspace.updated records for updates inside a turn. Old job results do
++// not keep these references. A workspace close retires those checkpoints,
++// including if a later turn opens the workspace again.
++func (s *Store) InTurnUpdateChangesets(ctx context.Context) ([]string, error) {
++	rows, err := s.r.QueryContext(ctx, `SELECT COALESCE(json_extract(u.data, '$.updated.from'), ''),
++		json_extract(u.data, '$.updated.to')
++		FROM events u
++		WHERE u.kind = 'workspace.updated'
++		  AND json_extract(u.data, '$.updated.by.kind') = 'turn'
++		  AND json_extract(u.data, '$.updated.to') <> ''
++		  AND NOT EXISTS (
++		    SELECT 1 FROM events c
++		    WHERE c.kind = 'workspace.closed'
++		      AND json_extract(c.data, '$.workspace') = json_extract(u.data, '$.workspace')
++		      AND c.seq > u.seq
++		  )`)
++	if err != nil {
++		return nil, fmt.Errorf("store: read in-turn update changesets: %w", err)
++	}
++	defer rows.Close()
++	var hashes []string
++	for rows.Next() {
++		var from, to string
++		if err := rows.Scan(&from, &to); err != nil {
++			return nil, fmt.Errorf("store: read in-turn update changesets: %w", err)
++		}
++		if from != "" {
++			hashes = append(hashes, from)
++		}
++		hashes = append(hashes, to)
++	}
++	return hashes, rows.Err()
++}
