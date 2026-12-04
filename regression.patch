@@ -1,0 +1,155 @@
+--- a/cmd/agentbus/turnupdate_xprocess_integration_test.go
++++ b/cmd/agentbus/turnupdate_xprocess_integration_test.go
+@@ -11,6 +11,8 @@
+ // An Apply of the turn then writes only those into the folder.
+ 
+ import (
++	"context"
++	"io/fs"
+ 	"encoding/json"
+ 	"io"
+ 	"net/http"
+@@ -23,7 +25,10 @@
+ 	"testing"
+ 	"time"
+ 
++	"github.com/staysup/agentbus/blobs"
+ 	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/jobs"
++	"github.com/staysup/agentbus/queue"
+ )
+ 
+ func claudeMain(prompt string, steps ...string) string {
+@@ -37,6 +42,19 @@
+ }
+ 
+ func TestXProcUpdateDuringATurn(t *testing.T) {
++	xprocUpdateDuringTurn(t, false, false)
++}
++
++func TestXProcInTurnUpdateWithColdCache(t *testing.T) {
++	xprocUpdateDuringTurn(t, true, false)
++}
++
++func TestXProcInTurnUpdateAfterBlobSweep(t *testing.T) {
++	xprocUpdateDuringTurn(t, true, true)
++}
++
++func xprocUpdateDuringTurn(t *testing.T, coldCache, sweepControl bool) {
++	t.Helper()
+ 	dir := t.TempDir()
+ 	moved, askOut, seenOut := filepath.Join(dir, "moved"), filepath.Join(dir, "ask"), filepath.Join(dir, "seen")
+ 	// told and taken: the vendor saw the note, and the update's answer.
+@@ -91,7 +109,7 @@
+ 	if err := os.WriteFile(filepath.Join(folder, "a.txt"), []byte("line1\n"), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	x.addRunner("far", folder)
++	runner := x.startRunner(x.base, "far", folder)
+ 	fs := x.folders()
+ 	start := func(prompt string) turnStart {
+ 		code, st := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": fs[0].Ref,
+@@ -194,7 +212,55 @@
+ 	if err := os.WriteFile(filepath.Join(folder, "theirs.txt"), []byte("the person's own edit\n"), 0o644); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	got := apply(workspaceOf(one.Session), one.Turn)
++	ws := workspaceOf(one.Session)
++	if sweepControl {
++		sweepOldControlBlobs(t, x.serverHome)
++	}
++	if coldCache {
++		var home string
++		for _, kv := range runner.Environ() {
++			if value, ok := strings.CutPrefix(kv, "AGENTBUS_HOME="); ok {
++				home = value
++			}
++		}
++		if home == "" {
++			t.Fatal("runner has no AGENTBUS_HOME")
++		}
++		cache, err := blobs.Open(filepath.Join(home, cacheDir))
++		if err != nil {
++			t.Fatal(err)
++		}
++		ageTestBlobs(t, cache)
++		_, removed, err := cache.Sweep(context.Background(), func(string) bool { return false }, jobs.SweepGrace)
++		if err != nil || removed == 0 {
++			t.Fatalf("age out runner cache: removed %d, error %v", removed, err)
++		}
++		t.Logf("aged out %d runner cache blobs", removed)
++
++		code, b := x.get("/api/v0/workspaces/" + ws + "/changes?fresh=true")
++		var preview struct {
++			Unapplied bool `json:"unapplied"`
++			Count int `json:"count"`
++			Files []struct { Path string `json:"path"` } `json:"files"`
++			Conflicts []json.RawMessage `json:"conflicts"`
++		}
++		if code != 200 || json.Unmarshal(b, &preview) != nil {
++			t.Errorf("Preview after cache eviction: HTTP %d: %s", code, b)
++		} else {
++			var paths []string
++			for _, f := range preview.Files {
++				paths = append(paths, f.Path)
++			}
++			sort.Strings(paths)
++			if !preview.Unapplied || preview.Count != 2 || len(preview.Conflicts) != 0 || strings.Join(paths, ",") != "mine.txt,mine2.txt" {
++				t.Errorf("Preview after cache eviction: want two own edits and no conflicts, got %s", b)
++			}
++		}
++		if b, err := os.ReadFile(filepath.Join(folder, "theirs.txt")); err != nil || string(b) != "the person's own edit\n" {
++			t.Errorf("Preview changed the person's file: %q, %v", b, err)
++		}
++	}
++	got := apply(ws, one.Turn)
+ 	sort.Strings(got.Files)
+ 	if strings.Join(got.Files, ",") != "mine.txt,mine2.txt" {
+ 		t.Fatalf("the apply wrote %v, want only the turn's own files", got.Files)
+@@ -205,3 +271,46 @@
+ 		}
+ 	}
+ }
++
++func ageTestBlobs(t *testing.T, store *blobs.Store) {
++	t.Helper()
++	old := time.Now().Add(-2 * jobs.SweepGrace)
++	err := filepath.WalkDir(store.Dir(), func(path string, entry fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if !entry.Type().IsRegular() || !blobs.Valid(entry.Name()) {
++			return nil
++		}
++		return os.Chtimes(path, old, old)
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++func sweepOldControlBlobs(t *testing.T, home string) {
++	t.Helper()
++	store, err := blobs.Open(filepath.Join(home, "blobs"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	unused, err := store.PutBytes([]byte("unreferenced blob for the in-turn update sweep test"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	ageTestBlobs(t, store)
++
++	// Use control's production roots and collector on the idle test queue.
++	// No preview or apply job for this workspace has yet pinned the update.
++	q, err := queue.Open(filepath.Join(home, "jobs.db"), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer q.Close()
++	kept, removed, err := jobs.NewSweeper(q, store, nil).Once(context.Background())
++	if err != nil || removed == 0 || store.Has(unused) {
++		t.Fatalf("control sweep: kept %d, removed %d, unreferenced blob still held %v, error %v", kept, removed, store.Has(unused), err)
++	}
++	t.Logf("control sweep kept %d blobs, removed %d and reclaimed the unreferenced blob", kept, removed)
++}

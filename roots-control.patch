@@ -1,0 +1,24 @@
+--- a/jobs/outcome.go
++++ b/jobs/outcome.go
+@@ -255,7 +255,6 @@
+ 				return nil, err
+ 			}
+ 		}
+-		res.Updates = nil
+ 		// The changeset and checkpoint go on the event, apart from the file
+ 		// list: a finish without a list records no list, not an empty one.
+ 		cp := res.Checkpoint
+--- a/queue/roots.go
++++ b/queue/roots.go
+@@ -110,6 +110,11 @@
+ 			// and the apply fails.
+ 			out.Changesets = appendSet(out.Changesets, u.From, u.To)
+ 		}
++		for _, u := range res.Updates {
++			if u.Clean() {
++				out.Changesets = appendSet(out.Changesets, u.From, u.To)
++			}
++		}
+ 		if s := res.Snapshot; s != nil {
+ 			out.Trees = appendSet(out.Trees, s.ID, s.Git)
+ 			out.Blobs = appendSet(out.Blobs, s.Times)
