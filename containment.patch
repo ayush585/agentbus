@@ -87,7 +87,7 @@ index 4108801..66e2fa7 100644
  	for _, a := range applies {
  		if a.State != Finished && a.Links.AppliesTurn == turn {
 diff --git a/queue/turnupdate.go b/queue/turnupdate.go
-index 7bab4c1..bca0cd2 100644
+index 7bab4c1..0b1068b 100644
 --- a/queue/turnupdate.go
 +++ b/queue/turnupdate.go
 @@ -27,6 +27,7 @@ import (
@@ -110,7 +110,7 @@ index 7bab4c1..bca0cd2 100644
 +	var busy bool
 +	err := q.db.QueryRow(`SELECT EXISTS (
 +		SELECT 1 FROM jobs WHERE team = ? AND `+jobWorkspace+` = ?
-+			AND kind = 'turn' AND ended IS NULL
++			AND kind = 'turn' AND state IN ('queued','taken','running') AND ended IS NULL
 +			AND EXISTS (SELECT 1 FROM update_asks WHERE team = jobs.team AND turn = jobs.turn)
 +	)`, team, string(ws)).Scan(&busy)
 +	if err != nil {

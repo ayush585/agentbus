@@ -25,7 +25,7 @@ jobs:
         run: |
           test "$(git -C upstream rev-parse HEAD)" = "$PIN"
           test -z "$(git -C upstream status --porcelain)"
-          printf '%s  %s\n' 'a4c262297a4c082d1fef5182473ab0346ce8dcd0569ee37a21cc186743010aba' diagnostic/containment.patch '8f74ba32115d7ad2137e308a1fe50d1416935fe3caced076c2e6d866c5d1284a' diagnostic/containment_test.patch | sha256sum --check
+          printf '%s  %s\n' '0458b1cce58d25cb48ff94f1241004f956ad686a6e6b6c14980bb4d2b8a3dc18' diagnostic/containment.patch '8f74ba32115d7ad2137e308a1fe50d1416935fe3caced076c2e6d866c5d1284a' diagnostic/containment_test.patch | sha256sum --check
           git -C upstream apply --index ../diagnostic/containment.patch
           git -C upstream apply --index ../diagnostic/containment_test.patch
           git -C upstream diff --cached --check
