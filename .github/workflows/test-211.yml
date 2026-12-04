@@ -53,11 +53,12 @@ jobs:
           git --version
           gofmt -d "$TEST_FILE"
           set +e
-          go test -race -tags integration -count=2 -timeout=20m -v             -run "^$TEST_NAME$" ./cmd/agentbus 2>&1 | tee ../logs/regression.txt
+          go test -race -tags integration -count=2 -timeout=20m -v             -run "^(TestXProcUpdateDuringATurn|$TEST_NAME)$" ./cmd/agentbus 2>&1 | tee ../logs/regression.txt
           status=${PIPESTATUS[0]}
           set -e
 
           log=../logs/regression.txt
+          established=$(grep -cE "^--- PASS: TestXProcUpdateDuringATurn " "$log" || true)
           control=$(grep -cE "^[[:space:]]*--- PASS: $TEST_NAME/apply_before_update " "$log" || true)
           reproduced=$(grep -cE "^[[:space:]]*--- FAIL: $TEST_NAME/update_before_apply " "$log" || true)
           wrote=$(grep -cE 'second Apply wrote \[(a\.txt d\.txt|d\.txt a\.txt)\], want only \[d\.txt\]' "$log" || true)
@@ -65,13 +66,14 @@ jobs:
           secondary=$(grep -cE 'b\.txt after Apply = ' "$log" || true)
           {
             echo "### #211 on $PIN"
+            echo "- Existing cross-process update test passed: $established/2"
             echo "- Apply before update passed: $control/2"
             echo "- Update before apply failed: $reproduced/2"
             echo "- Failed variant wrote a.txt and d.txt: $wrote/2"
             echo "- Failed variant restored the old a.txt: $restored/2"
             echo "- b.txt assertions failed: $secondary"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$status" != 1 ] || [ "$control" != 2 ] || [ "$reproduced" != 2 ] ||              [ "$wrote" != 2 ] || [ "$restored" != 2 ] || [ "$secondary" != 0 ]; then
+          if [ "$status" != 1 ] || [ "$established" != 2 ] || [ "$control" != 2 ] || [ "$reproduced" != 2 ] ||              [ "$wrote" != 2 ] || [ "$restored" != 2 ] || [ "$secondary" != 0 ]; then
             echo "Unexpected result. Read the regression log."
             exit 1
           fi
