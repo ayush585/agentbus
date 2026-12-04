@@ -1,0 +1,76 @@
+diff --git a/cmd/agentbus/agents_integration_test.go b/cmd/agentbus/agents_integration_test.go
+index bcf080e..497a457 100644
+--- a/cmd/agentbus/agents_integration_test.go
++++ b/cmd/agentbus/agents_integration_test.go
+@@ -708,16 +708,56 @@ func TestIsolatedFolderNotInCommitRefused(t *testing.T) {
+ 	if code != http.StatusBadRequest || !strings.Contains(out["error"].(string), "not in its repo's last commit") {
+ 		t.Fatalf("%d %s", code, raw)
+ 	}
+-	if entries := copiesMade(home); len(entries) != 0 {
++	if entries := copiesMade(t, home); len(entries) != 0 {
+ 		t.Fatalf("copies left: %v", entries)
+ 	}
+ }
+ 
+-// copiesMade are the entries of home's copies folder but the folders a runner
+-// makes there at start: its sessions' homes and the API client's folder.
+-func copiesMade(home string) []os.DirEntry {
+-	entries, _ := os.ReadDir(newCopies(home))
+-	return slices.DeleteFunc(entries, func(e os.DirEntry) bool { return e.Name() == homesDir || e.Name() == apiDir })
++// copiesMade excludes runner infrastructure. The Linux overlay probe can
++// leave the empty .isolation container, but a workspace record inside it
++// still counts as a leak.
++func copiesMade(t *testing.T, home string) []os.DirEntry {
++	t.Helper()
++	copies := newCopies(home)
++	entries, err := os.ReadDir(copies)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	return slices.DeleteFunc(entries, func(e os.DirEntry) bool {
++		switch e.Name() {
++		case homesDir, apiDir:
++			return true
++		case ".isolation":
++			if e.IsDir() {
++				state, err := os.ReadDir(filepath.Join(copies, e.Name()))
++				if err != nil {
++					t.Fatal(err)
++				}
++				return len(state) == 0
++			}
++		}
++		return false
++	})
++}
++
++func TestCopiesMadeDetectsIsolationState(t *testing.T) {
++	home := t.TempDir()
++	state := filepath.Join(newCopies(home), ".isolation")
++	if err := os.MkdirAll(state, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if got := copiesMade(t, home); len(got) != 0 {
++		t.Fatalf("empty state container counted as a copy: %v", got)
++	}
++	if err := os.Mkdir(filepath.Join(state, "ws_leaked"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if got := copiesMade(t, home); len(got) != 1 || got[0].Name() != ".isolation" {
++		t.Fatalf("workspace state lost from leak check: got %v", got)
++	}
+ }
+ 
+ // B15: TestReviewBySavedAgent retired. A reviewer is resolved exactly as any
+@@ -748,7 +788,7 @@ func TestIsolatedSymlinkOutRefused(t *testing.T) {
+ 	if _, err := os.Stat(filepath.Join(outside, "ran")); err == nil {
+ 		t.Fatal("the agent ran outside the worktree")
+ 	}
+-	if entries := copiesMade(home); len(entries) != 0 {
++	if entries := copiesMade(t, home); len(entries) != 0 {
+ 		t.Fatalf("copies left: %v", entries)
+ 	}
+ }

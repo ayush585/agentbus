@@ -1,0 +1,64 @@
+name: Isolation worktree leak assertions
+on:
+  push:
+    branches: ['test/isolation-state-container-dc89b20']
+
+permissions:
+  contents: read
+
+env:
+  TESTS: '^(TestIsolatedFolderNotInCommitRefused|TestIsolatedSymlinkOutRefused)$'
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus
+          ref: dc89b204e1c9669020e70768c04b176efee47a96
+          path: upstream
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - name: Run both tests on unchanged main
+        working-directory: upstream
+        run: |
+          test "$(git rev-parse HEAD)" = "dc89b204e1c9669020e70768c04b176efee47a96"
+          test -z "$(git status --porcelain)"
+          set +e
+          go test -race -tags integration -count=2 -timeout=10m -v -run "$TESTS" ./cmd/agentbus 2>&1 | tee ../base.log
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > ../base-status
+
+      - name: Verify the test-only patch
+        working-directory: upstream
+        run: |
+          printf '%s  %s\n' 'c21d4e2ce51c8b3fec09b428070b5c44bb8a80390464cb977c6b5fea17db0f13' ../diagnostic/isolation.patch | sha256sum --check
+          git apply --index ../diagnostic/isolation.patch
+          test "$(git diff --cached --name-only)" = cmd/agentbus/agents_integration_test.go
+          git diff --cached --check
+          test -z "$(gofmt -l cmd/agentbus/agents_integration_test.go)"
+
+      - name: Rerun both tests and verify that leaked workspace state is still caught
+        working-directory: upstream
+        run: go test -race -tags integration -count=2 -timeout=10m -v -run '^(TestIsolatedFolderNotInCommitRefused|TestIsolatedSymlinkOutRefused|TestCopiesMadeDetectsIsolationState)$' ./cmd/agentbus
+
+      - name: Verify the baseline failed only for the probe container
+        working-directory: upstream
+        run: |
+          test "$(cat ../base-status)" = 1
+          test "$(grep -c -- '--- FAIL: TestIsolatedFolderNotInCommitRefused ' ../base.log)" = 2
+          test "$(grep -c -- '--- FAIL: TestIsolatedSymlinkOutRefused ' ../base.log)" = 2
+          test "$(grep -cF 'copies left: [d .isolation/]' ../base.log)" = 4
