@@ -60,7 +60,7 @@ jobs:
           log=../logs/regression.txt
           control=$(grep -cE "^[[:space:]]*--- PASS: $TEST_NAME/apply_before_update " "$log" || true)
           reproduced=$(grep -cE "^[[:space:]]*--- FAIL: $TEST_NAME/update_before_apply " "$log" || true)
-          wrote=$(grep -cE 'second Apply wrote \[a\.txt d\.txt\], want only \[d\.txt\]' "$log" || true)
+          wrote=$(grep -cE 'second Apply wrote \[(a\.txt d\.txt|d\.txt a\.txt)\], want only \[d\.txt\]' "$log" || true)
           restored=$(grep -cE 'a\.txt after Apply = "first turn\\n", want "original a\\n"' "$log" || true)
           secondary=$(grep -cE 'b\.txt after Apply = ' "$log" || true)
           {
@@ -71,7 +71,7 @@ jobs:
             echo "- Failed variant restored the old a.txt: $restored/2"
             echo "- b.txt assertions failed: $secondary"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$status" = 0 ] || [ "$control" != 2 ] || [ "$reproduced" != 2 ] ||              [ "$wrote" != 2 ] || [ "$restored" != 2 ] || [ "$secondary" != 0 ]; then
+          if [ "$status" != 1 ] || [ "$control" != 2 ] || [ "$reproduced" != 2 ] ||              [ "$wrote" != 2 ] || [ "$restored" != 2 ] || [ "$secondary" != 0 ]; then
             echo "Unexpected result. Read the regression log."
             exit 1
           fi
