@@ -148,7 +148,7 @@ index 7bab4c1..bca0cd2 100644
  		return err
  	}
 diff --git a/queue/turnupdate_test.go b/queue/turnupdate_test.go
-index 0d36643..87de90b 100644
+index 0d36643..3744b5c 100644
 --- a/queue/turnupdate_test.go
 +++ b/queue/turnupdate_test.go
 @@ -162,3 +162,57 @@ func TestFolderMovedNotesEveryFolder(t *testing.T) {
@@ -166,7 +166,7 @@ index 0d36643..87de90b 100644
 +		r := capsRunner(t, q, nil, &Capabilities{Wall: testWall(), Connector: conA})
 +		initial := makeJob(t, q, Spec{Harness: "claude", FolderRef: refX, Machine: conA, Isolate: true})
 +		first := run(t, q, r, Result{Changeset: hexOf('1'), Checkpoint: "cp1"})
-+		makeJob(t, q, Spec{Session: ids.SessionID(initial.Session)})
++		makeJob(t, q, Spec{Session: ids.SessionID(initial.Session), Isolate: true})
 +		second, a := take(t, q, r)
 +		if _, _, err := q.Start(r.ID, a.ID, a.Number, lease); err != nil {
 +			t.Fatal(err)
