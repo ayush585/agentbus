@@ -1,0 +1,62 @@
+name: First-run key setup reaches Keys
+on:
+  push:
+    branches: [test/first-run-keys-aa]
+permissions:
+  contents: read
+jobs:
+  onboarding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus-cockpit
+          ref: 540502be81c88d9c0fd21723a214b8a1dc26b559
+          path: cockpit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: StaysUp/agentbus
+          ref: cdb3920b017e584f762ff49a1e92937f61021cbe
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: cockpit/package-lock.json
+      - name: Check the Quickstart patch applies to the pinned core source
+        working-directory: core
+        run: |
+          test "$(git rev-parse HEAD)" = "cdb3920b017e584f762ff49a1e92937f61021cbe"
+          test -z "$(git status --porcelain)"
+          git apply --index ../diagnostic/quickstart-machines.patch
+          git diff --cached --check
+      - name: Reproduce the first-run dead end
+        working-directory: cockpit
+        env:
+          NO_COLOR: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = "540502be81c88d9c0fd21723a214b8a1dc26b559"
+          test -z "$(git status --porcelain)"
+          git apply --index ../diagnostic/first-run-test.patch
+          npm ci
+          set +e
+          npm test -- src/__tests__/start.test.tsx -t 'from the first-run hint' 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+          test_status=${PIPESTATUS[0]}
+          set -e
+          test "$test_status" -eq 1
+          grep -Eq 'Tests.*2 failed' "$RUNNER_TEMP/baseline.log"
+          grep -Fq '/settings#keys' "$RUNNER_TEMP/baseline.log"
+      - name: Test both key types and the existing start flow
+        working-directory: cockpit
+        run: |
+          git apply --index ../diagnostic/first-run-keys.patch
+          git diff --cached --check
+          npm test -- src/__tests__/start.test.tsx src/__tests__/bang.test.tsx
+          npm run build

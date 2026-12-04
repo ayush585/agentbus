@@ -1,0 +1,55 @@
+--- a/src/__tests__/start.test.tsx
++++ b/src/__tests__/start.test.tsx
+@@ -114,7 +114,8 @@
+   // GET /harnesses. GET /agents lists `saved`, and POST, PUT and DELETE
+   // under /agents change it.
+   agents?: unknown[];
+-  saved?: Record<string, unknown>[];
++  saved?: Record<string, unknown>[];
++  subscriptions?: Record<string, unknown>;
+   // POST /turns for a new session's first turn (its session is 'new1').
+   runs?: (body: unknown) => Response | Promise<Response>;
+   // POST /workspaces: the first of the three calls. Without it, a workspace
+@@ -162,7 +163,8 @@
+     reqs.push({ method, path: url.pathname, query: url.search, body });
+     const p = url.pathname;
+     if (p === '/api/v0/sessions' && method === 'GET') return json({ store: 'st_1', seq, sessions: state.sessions });
+-    if (p === '/api/v0/harnesses') return json({ harnesses: opts.agents ?? [] });
++    if (p === '/api/v0/subscriptions' && opts.subscriptions) return json(opts.subscriptions);
++    if (p === '/api/v0/harnesses') return json({ harnesses: opts.agents ?? [] });
+     if (p === '/api/v0/folders' && opts.folders) return json({ folders: opts.folders });
+     if (p === '/api/v0/runners' && opts.runners) return json({ runners: opts.runners });
+     if (p === '/api/v0/agents' && method === 'GET') return json({ agents: state.saved });
+@@ -580,9 +582,29 @@
+     expect(r.container.querySelector('#convo .next-step-go')!.textContent).toBe('Add agent');
+     r.unmount();
+   });
+-});
+-
+-describe('The mode selector', () => {
++
++  it.each(['openrouter', 'api'])('takes an agent with missing %s credentials to Keys from the first-run hint', async (access) => {
++    const svc = fakeService({
++      sessions: [],
++      agents: AGENTS,
++      saved: [{ ...SAVED[0], access }],
++      subscriptions: { subscriptions: [{ harness: 'claude' }], api_keys: {}, env_keys: {} },
++    });
++    const r = await mount(svc);
++    try {
++      const action = r.container.querySelector('#convo .next-step-go');
++      await click(action);
++      await settle();
++      expect(window.location.pathname + window.location.hash).toBe('/settings#keys');
++      expect(action?.textContent).toBe('Open Keys');
++    } finally {
++      r.unmount();
++      window.history.replaceState(null, '', '/');
++    }
++  });
++});
++
++describe('The mode selector', () => {
+   const mode = (dialog: Element, v: string) => dialog.querySelector(`[data-mode="${v}"]`) as HTMLButtonElement;
+ 
+   it('offers Direct, Copy and Sandbox, defaults to Copy, and creates the workspace in the mode', async () => {

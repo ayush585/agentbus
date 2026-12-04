@@ -1,0 +1,34 @@
+--- a/README.md
++++ b/README.md
+@@ -61,8 +61,8 @@
+ 2. **Add your agents.** A new AgentBus has no agents. Press **+ Agent** at the top of the Agents
+    column, pick Claude Code, and press **Create agent**. Do the same for Codex.
+ 3. **Log in to your tools.** If you have not yet, run `claude auth login` and `codex login` on
+-   this machine. AgentBus uses each tool's own login, so you do this once per machine. Settings,
+-   Keys shows whether each tool is logged in.
++   this machine. AgentBus uses each tool's own login, so you do this once per machine. **Machines**
++   shows whether each tool is logged in.
+ 4. **Ask Claude something.** Press **+ Session**, pick Claude Code, type the path of a project
+    folder and press **Start**. Send a first message, such as "what does this project do?".
+ 5. **Ask Codex about it.** In the same session, switch the agent beside Send to Codex. Send "what
+@@ -144,8 +144,7 @@
+ 
+ A turn on a subscription uses the tool's own login on the machine that runs it: run
+ `claude auth login` or `codex login` there once, or run `agy` and log in. The tool's calls still
+-go through AgentBus, so every call is recorded. Settings, Keys shows each tool's login on each
+-machine: Logged in, Not logged in, or Unknown. A turn on a machine where the tool is not logged in
++go through AgentBus, so every call is recorded. **Machines** shows each tool's login on each machine: Logged in, Not logged in, or Unknown. A turn on a machine where the tool is not logged in
+ ends with a sentence that says how to log in. The rest of your setup comes along, since the turn
+ runs in your real home: `CLAUDE.md`, hooks, plugins, skills, and logins such as `gh`, `aws`,
+ `ssh` and `gitconfig`.
+@@ -208,8 +207,8 @@
+ 
+ Open **Settings** in the cockpit. A change applies from the next turn.
+ 
+-- **Keys:** paste an API key, see whether each tool is logged in on each machine and how much of
+-  each plan is used, and remove token files an AgentBus before 0.6.11 kept.
++- **Keys:** paste an API key and remove token files an AgentBus before 0.6.11 kept. The
++  **Machines** page shows each tool's login on each machine.
+ - **Sandbox:** Allow, Ask and Forbid rules for commands and tools, in Sandbox sessions only, and
+   whether an agent may apply its own changes. By default everything runs.
+   A call on Ask waits up to 60 seconds for your answer.

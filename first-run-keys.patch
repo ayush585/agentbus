@@ -1,0 +1,84 @@
+--- a/src/data/nextStep.ts
++++ b/src/data/nextStep.ts
+@@ -5,7 +5,8 @@
+ 
+ export type NextStep =
+   | { kind: 'add-agent' }
+-  | { kind: 'connect'; agent: SavedAgent }
++  | { kind: 'connect'; agent: SavedAgent }
++  | { kind: 'add-key'; agent: SavedAgent }
+   | { kind: 'start'; agent?: SavedAgent };
+ 
+ 
+@@ -19,5 +20,7 @@
+   if (subs === undefined) return null;
+   const ready = agents.find((a) => signInOf(a, subs)?.ok !== false);
+   if (ready) return { kind: 'start', agent: ready };
+-  return { kind: 'connect', agent: agents[0] };
++  const agent = agents[0];
++  if (agent.access === 'openrouter' || agent.access === 'api') return { kind: 'add-key', agent };
++  return { kind: 'connect', agent };
+ }
+--- a/src/components/NextStep.tsx
++++ b/src/components/NextStep.tsx
+@@ -11,14 +11,15 @@
+   step: Step;
+   onAddAgent?: () => void;
+   onConnect?: (agentId: string) => void;
+-  onNewSession?: (agentId?: string) => void;
+-}> = ({ step, onAddAgent, onConnect, onNewSession }) => {
+-  let text: string;
+-  let label: string;
+-  let act: (() => void) | undefined;
+-  switch (step.kind) {
+-    case 'add-agent':
+-      text = `Add your first agent, then connect it to start a ${SESSION}.`;
++  onOpenKeys?: (agent: Extract<Step, { kind: 'add-key' }>['agent']) => void;
++  onNewSession?: (agentId?: string) => void;
++}> = ({ step, onAddAgent, onConnect, onOpenKeys, onNewSession }) => {
++  let text: string;
++  let label: string;
++  let act: (() => void) | undefined;
++  switch (step.kind) {
++    case 'add-agent':
++      text = `Add your first agent to start a ${SESSION}.`;
+       label = 'Add agent';
+       act = onAddAgent;
+       break;
+@@ -27,7 +28,12 @@
+       label = 'Connect';
+       act = onConnect && (() => onConnect(step.agent.id));
+       break;
+-    default:
++    case 'add-key':
++      text = `Add the key for ${step.agent.name} in Settings to start a ${SESSION}.`;
++      label = 'Open Keys';
++      act = onOpenKeys && (() => onOpenKeys(step.agent));
++      break;
++    default:
+       text = `Start a ${SESSION}: pick a folder and send a first message.`;
+       label = `New ${SESSION}`;
+       act = onNewSession && (() => onNewSession(step.agent?.id));
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1911,7 +1911,8 @@
+                       }
+                     : undefined
+                 }
+-                onNewSession={(agent) => setNewSession({ agent })}
++                onOpenKeys={keysApi && settingsApi ? openSignIn : undefined}
++                onNewSession={(agent) => setNewSession({ agent })}
+               />
+             ) : (
+               <p className="empty">
+--- a/src/__tests__/start.test.tsx
++++ b/src/__tests__/start.test.tsx
+@@ -576,7 +576,7 @@
+     expect(r.container.querySelector('#sessions .empty')?.textContent).toBe('No sessions yet. Add an agent first.');
+     // The line names the Agents column's button as it reads on screen.
+     expect(r.container.querySelector('#agents button.add-agent')?.textContent).toBe('New');
+-    expect(r.container.querySelector('#convo .next-step')!.textContent).toContain('Add your first agent, then connect it to start a session.');
++    expect(r.container.querySelector('#convo .next-step')!.textContent).toContain('Add your first agent to start a session.');
+     expect(r.container.querySelector('#convo .next-step-go')!.textContent).toBe('Add agent');
+     r.unmount();
+   });
