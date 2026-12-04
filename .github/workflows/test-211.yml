@@ -8,7 +8,7 @@ permissions:
 
 env:
   PIN: dc89b204e1c9669020e70768c04b176efee47a96
-  PATCH_SHA256: 6c587f95e3215da2ed4fa943b2c59156c917a5e3211a7291caec4732bc3a049e
+  PATCH_SHA256: 2e838894990f78bdff49d111aaf9dc83ff5a6079998dab8ee6c253a1afaf7c44
   TEST_FILE: cmd/agentbus/apply_update_order_integration_test.go
   TEST_NAME: TestXProcApplyKeepsFolderEditsAfterInTurnUpdate
 
