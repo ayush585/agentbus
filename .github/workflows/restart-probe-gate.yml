@@ -69,12 +69,13 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReportRestart.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart)$' ./queue ./api ./cmd/agentbus 2>&1 | tee "$LOGS/baseline-focused.jsonl"
+          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReportRestart.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart)$' ./queue ./api ./cmd/agentbus 2> "$LOGS/baseline-focused.stderr" | tee "$LOGS/baseline-focused.jsonl"
           code=${PIPESTATUS[0]}
           set -e
           printf '%s\n' "$code" > "$LOGS/baseline-focused.exit"
           test "$code" -eq 1
-          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" baseline "$LOGS/baseline-focused.jsonl"
+          cat "$LOGS/baseline-focused.stderr"
+          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" baseline "$LOGS/baseline-focused.jsonl" "$LOGS/baseline-focused.stderr"
 
       - name: Candidate discovery and compatibility race checks three times
         id: focused
@@ -83,12 +84,13 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReport.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart|TestOpenAPIOperationsNamedAndTagged)$' ./queue ./api ./cmd/agentbus 2>&1 | tee "$LOGS/candidate-focused.jsonl"
+          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReport.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart|TestOpenAPIOperationsNamedAndTagged)$' ./queue ./api ./cmd/agentbus 2> "$LOGS/candidate-focused.stderr" | tee "$LOGS/candidate-focused.jsonl"
           code=${PIPESTATUS[0]}
           set -e
           printf '%s\n' "$code" > "$LOGS/candidate-focused.exit"
           test "$code" -eq 0
-          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" candidate "$LOGS/candidate-focused.jsonl"
+          cat "$LOGS/candidate-focused.stderr"
+          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" candidate "$LOGS/candidate-focused.jsonl" "$LOGS/candidate-focused.stderr"
 
       - name: Preserve focused evidence before the full gate
         if: always()

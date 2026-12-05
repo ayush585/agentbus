@@ -2,10 +2,13 @@
 import collections
 import json
 import pathlib
+import re
 import sys
 
-mode, filename = sys.argv[1:]
+mode, filename, stderr_filename = sys.argv[1:]
 assert mode in ("baseline", "candidate")
+stderr_lines = pathlib.Path(stderr_filename).read_text().splitlines()
+assert all(re.fullmatch(r"go: downloading \S+ \S+", line) for line in stderr_lines), stderr_lines
 rows = [json.loads(line) for line in pathlib.Path(filename).read_text().splitlines()]
 prefix = "github.com/staysup/agentbus/"
 regressions = {
