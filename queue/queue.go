@@ -2640,6 +2640,11 @@ func (q *Queue) End(runnerID, attemptID string, number int, f Finish) (Job, erro
 			f.Status, reason, result, nanos(now), nanos(now), j.ID); err != nil {
 			return fmt.Errorf("queue: write job: %w", err)
 		}
+		if j.Kind == KindClose && f.Status == Finished {
+			if err := stopClosedRetries(tx, j, now); err != nil {
+				return err
+			}
+		}
 		// A turn that ran in a copy records the copy for its WORKSPACE (one row
 		// per workspace, keyed by the workspace id), so apply and changes find
 		// the one copy every session of the workspace shares. The first turn of
