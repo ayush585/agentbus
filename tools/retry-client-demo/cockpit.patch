@@ -44,7 +44,7 @@ index 0000000000000000000000000000000000000000..604d6140d94a7bade873e52f9c24cdf3
 +  }
 +});
 diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
-index 5d331b19f24395d40b8ee26910ac92a08c2759b3..65144ad72965e06fe485edc4c527907a2c8166cc 100644
+index 5d331b19f24395d40b8ee26910ac92a08c2759b3..30282432241c65fe7ef5436e8e037e8f254d0017 100644
 --- a/src/components/ConvoColumn.tsx
 +++ b/src/components/ConvoColumn.tsx
 @@ -3,7 +3,8 @@ import { ArrowDown } from 'lucide-react';
@@ -81,11 +81,13 @@ index 5d331b19f24395d40b8ee26910ac92a08c2759b3..65144ad72965e06fe485edc4c527907a
        cancelling: recordUi[q.id]?.cancelling,
        cancelError: recordUi[q.id]?.cancelError,
      });
-@@ -1015,7 +1019,9 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+@@ -1014,8 +1018,10 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+         </div>
        ) : (
          <div className="tb-foot">
-           <span className="tb-state">
+-          <span className="tb-state">
 -            {p.state === 'sending'
++          <span className={`tb-state${p.retry ? ' retry-state' : ''}`}>
 +            {p.retry && p.state === 'queued'
 +              ? <RetryLine retry={p.retry} state="queued" />
 +              : p.state === 'sending'
@@ -173,6 +175,19 @@ index 09f5237efdd0a67a7d237da112f7580961f02bfe..bc8ac3964496ab636f5d92185186e73f
    // The whole prompt and reply are not on the list: GET /api/v0/turns/{id}
    // serves them, read from the record. The list carries facts only.
    prompt?: string;
+diff --git a/src/styles/app.css b/src/styles/app.css
+index 3b16545c246bf9bd3687e25479a68aa789b6bdf9..eeec8cfc286d4b7f8fcbd89d2d5060b0b363c3b1 100644
+--- a/src/styles/app.css
++++ b/src/styles/app.css
+@@ -259,6 +259,8 @@ tr.ev-open > td { background: var(--bg); border-bottom: 1px solid var(--line); p
+ .tb-foot .link-btn:disabled { opacity: 0.5; cursor: default; }
+ /* A turn stopped before it started: one quiet line where it sat. */
+ .tb-state { font-size: var(--fs-s); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 65%; }
++.tb-state.retry-state { white-space: normal; overflow: visible; text-overflow: clip; max-width: none; }
++.retry-line { font-size: var(--fs-s); white-space: normal; }
+ .tb-stat { margin-left: auto; font-size: var(--fs-s); color: var(--ink3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+ .tb-discarded { flex: none; font-size: var(--fs-xs); color: var(--ink3); background: var(--code-bg); border-radius: 0.3rem; padding: 0 0.35rem; white-space: nowrap; }
+ 
 diff --git a/src/types.ts b/src/types.ts
 index 72d6e0a309f4050d7bfb73fc4fd886e507d756d4..bdc4af615b43897e0abaa3c8588653c021918ee2 100644
 --- a/src/types.ts

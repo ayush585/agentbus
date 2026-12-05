@@ -140,6 +140,12 @@ for build in ("main", "patched"):
                             const row=page.locator(SELECTOR).last();
                             const got=await row.locator('time').evaluateAll(nodes => nodes.map(n=>n.getAttribute('datetime')));
                             if(JSON.stringify(got)!==JSON.stringify(EXPECTED)) throw new Error('Rendered times differ from actual API response');
+                            const clipped=await row.evaluate(el => {
+                                const parent=el.parentElement;
+                                return getComputedStyle(parent).textOverflow==='ellipsis' ||
+                                    parent.scrollWidth>parent.clientWidth+1;
+                            });
+                            if(clipped) throw new Error('Retry information is clipped');
                             return got;
                         }""".replace("SELECTOR", json.dumps(selector)).replace("EXPECTED", json.dumps(expected)),
                             save=phase + "-rendered-times.txt")
