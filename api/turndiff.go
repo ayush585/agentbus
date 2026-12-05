@@ -51,8 +51,9 @@ type FilesSummary struct {
 	Isolated bool   `json:"isolated" doc:"The turn ran in an isolated copy, between two checkpoints: POST /api/v0/workspaces/{id}/apply can put its changes in the person's folder."`
 	From     string `json:"from,omitempty" doc:"The checkpoint the turn started from. In an isolated copy only."`
 	To       string `json:"to,omitempty" doc:"The checkpoint the turn ended with. The same as from: the turn changed nothing."`
-	Kind     string `json:"kind" doc:"Always snapshot: the files were compared by their SHA-256."`
-	Count    int    `json:"count" doc:"The files the turn added, modified or deleted."`
+	Kind     string `json:"kind" doc:"Always snapshot: file comparison by SHA-256. With error, the comparison could not be completed."`
+	Count    int    `json:"count" doc:"The files the turn added, modified or deleted. With error, the changes could not be measured: zero does not mean no edits."`
+	Error    string `json:"error,omitempty" doc:"Why the workspace could not be read at the end of the turn, from its turn.changed. With error, count is not evidence that the turn made no edits."`
 }
 
 // FileChange is one changed file.
@@ -154,7 +155,8 @@ type TurnRecord struct {
 	Agent   string `json:"agent" doc:"The harness that ran the turn."`
 	State   string `json:"state" doc:"running, finished, failed or stopped."`
 	// The machine half, files first.
-	Files          []FileChange     `json:"files" doc:"The files the turn changed, the changeset without per-file diffs. Empty for a turn with no checkpoint (a direct-mode turn, which records commands only), or while it runs."`
+	Files          []FileChange     `json:"files" doc:"The files the turn changed, the changeset without per-file diffs. Empty for a turn with no checkpoint (a direct-mode turn, which records commands only), or while it runs. With files_error, an empty list does not mean no edits."`
+	FilesError     string           `json:"files_error,omitempty" doc:"Why the workspace could not be read at the end of the turn, from its turn.changed. The file list could not be measured; the turn's state and its original failure remain unchanged."`
 	FilesTruncated bool             `json:"files_truncated,omitempty" doc:"The file list was cut; the whole list pages at GET /api/v0/turns/{id}/changes."`
 	Commands       []CommandRecord  `json:"commands" doc:"Each shell command the turn ran, oldest first, with its output, as the agent's tool calls reported them. A tool call the gateway refused is left out: it never ran."`
 	Network        []NetworkRefusal `json:"network" doc:"Each host the turn was refused when closed off from the network, oldest first."`
@@ -290,17 +292,22 @@ func (a *API) turnRecord(w http.ResponseWriter, r *http.Request, id string) {
 			} else if c, err := jobs.Changes(a.cfg.Store, j); err != nil {
 				a.internal(w)
 				return
-			} else if c != nil && c.Isolated {
-				changes, truncated, _, _, _ := fileChanges(c)
-				// The per-file diffs and content page at /changes; the record
-				// lists the changeset itself, so it stays bounded.
-				for i := range changes {
-					changes[i].Diff, changes[i].Content = nil, nil
+			} else if c != nil {
+				// An unreadable end checkpoint has an error but no isolated
+				// diff. Keep that warning even when there are no files to list.
+				rec.FilesError = c.Error
+				if c.Isolated {
+					changes, truncated, _, _, _ := fileChanges(c)
+					// The per-file diffs and content page at /changes; the record
+					// lists the changeset itself, so it stays bounded.
+					for i := range changes {
+						changes[i].Diff, changes[i].Content = nil, nil
+					}
+					if changes != nil {
+						rec.Files = changes
+					}
+					rec.FilesTruncated = truncated
 				}
-				if changes != nil {
-					rec.Files = changes
-				}
-				rec.FilesTruncated = truncated
 			}
 		}
 	}
@@ -318,7 +325,7 @@ func filesSummary(c *event.TurnChanges) *FilesSummary {
 	if c == nil {
 		return nil
 	}
-	return &FilesSummary{Isolated: c.Isolated, From: c.From, To: c.To, Kind: workspace.KindSnapshot, Count: c.Count}
+	return &FilesSummary{Isolated: c.Isolated, From: c.From, To: c.To, Kind: workspace.KindSnapshot, Count: c.Count, Error: c.Error}
 }
 
 // fileChanges is a turn's changes as the changes route lists them: the full
