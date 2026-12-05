@@ -1,0 +1,152 @@
+//go:build integration
+
+package main
+
+// CI-only companion to the external #64 prototype. Inject into cmd/agentbus
+// for this check; it is not part of the proposed core patch.
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestXProcKindFilterReviewDraft(t *testing.T) {
+	program := os.Getenv("AGENTBUS_REVIEW_DEMO")
+	if program == "" {
+		t.Fatal("AGENTBUS_REVIEW_DEMO must name review_draft.py")
+	}
+	folder := t.TempDir()
+	if err := os.WriteFile(filepath.Join(folder, "personal.txt"), []byte("my handwritten note\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x := &xproc{t: t, bin: agentbusBinary(t), serverHome: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(x.serverHome, "permissions.toml"), []byte("isolation = \"copy\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loginFake(t)
+	addr := x.spawn(t, "server", []string{"server", "-listen", "127.0.0.1:0", "-replay=false"},
+		append(os.Environ(), "AGENTBUS_HOME="+x.serverHome), reListening)
+	x.base, x.tok = "http://"+addr, readToken(t, x.serverHome)
+	runnerHome := t.TempDir()
+	signInRunner(t, x.base, x.tok, runnerHome, "review-demo")
+	fakeDir := fakeAgentDir(t)
+	runnerEnv := append(os.Environ(), "AGENTBUS_HOME="+runnerHome,
+		"PATH="+fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"AGENTBUS_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+t.TempDir(),
+		"AGENTBUS_FAKE_WRITE=answer.txt=42\n",
+		`AGENTBUS_FAKE_STDOUT={"type":"result","session_id":"review-source","result":"AUTHOR CLAIM MUST NOT ENTER DRAFT"}`)
+	x.spawn(t, "runner:review-demo", []string{"runner", "-server", x.base, "-name", "review-demo",
+		"-folder", folder, "-replay=false"}, runnerEnv, reRunnerReady)
+	x.waitFolders(1)
+	waitWallReport(t, x, "review-demo")
+	f := x.folders()[0]
+	code, raw := x.postWorkspace(map[string]any{"machine": f.Machine, "folder_ref": f.Ref})
+	var ws struct {
+		Workspace string `json:"workspace"`
+	}
+	if code != 201 || json.Unmarshal(raw, &ws) != nil {
+		t.Fatalf("workspace: %d %s", code, raw)
+	}
+	// The runner owns its copies; close it through the public API.
+	t.Cleanup(func() { x.act(ws.Workspace, "close", map[string]any{}) })
+	code, raw = x.post("/api/v0/sessions", map[string]any{"workspace": ws.Workspace})
+	var session struct {
+		Session string `json:"session"`
+	}
+	if code != 201 || json.Unmarshal(raw, &session) != nil {
+		t.Fatalf("session: %d %s", code, raw)
+	}
+	code, raw = x.get("/api/v0/sessions")
+	var snapshot struct {
+		Store string `json:"store"`
+	}
+	if code != 200 || json.Unmarshal(raw, &snapshot) != nil || snapshot.Store == "" {
+		t.Fatalf("snapshot: %d %s", code, raw)
+	}
+	output := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	args := []string{program, "--session", session.Session, "--output", output, "--cursor", snapshot.Store + "/0", "--once"}
+	command := exec.CommandContext(ctx, "python3", args...)
+	command.Env = append(os.Environ(), "AGENTBUS_URL="+x.base, "AGENTBUS_TOKEN="+x.tok)
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer command.Process.Kill()
+	reader := bufio.NewReader(stdout)
+	ready, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(ready, `"action": "listening"`) {
+		t.Fatalf("draft subscriber was not ready: %q %v; %s", ready, err, stderr.String())
+	}
+	// The real source turn begins only after the external subscriber is live.
+	code, turn := x.startTurnX(map[string]any{"session": session.Session, "agent": "claude", "prompt": "Write answer.txt containing 42"})
+	if code != 202 {
+		t.Fatalf("turn: %d %+v", code, turn)
+	}
+	result, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err != nil {
+		t.Fatalf("draft process: %v; %s; %s", err, result, stderr.String())
+	}
+	if !strings.Contains(string(result), `"action": "draft"`) {
+		t.Fatalf("no review draft: %s", result)
+	}
+	paths, _ := filepath.Glob(filepath.Join(output, "review-*.json"))
+	if len(paths) != 1 {
+		t.Fatalf("draft count = %d, want 1", len(paths))
+	}
+	first, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{turn.Turn, "Write answer.txt containing 42", "answer.txt", "+42"} {
+		if !bytes.Contains(first, []byte(want)) {
+			t.Errorf("draft lacks %q: %s", want, first)
+		}
+	}
+	if bytes.Contains(first, []byte("AUTHOR CLAIM")) || bytes.Contains(first, []byte(x.tok)) {
+		t.Fatal("draft includes the author's claim or the owner token")
+	}
+	// Simulate losing the cursor after writing the draft: replay from 0.
+	replay := exec.CommandContext(ctx, "python3", args...)
+	replay.Env = command.Env
+	replayed, err := replay.CombinedOutput()
+	if err != nil || !bytes.Contains(replayed, []byte(`"action": "existing"`)) {
+		t.Fatalf("replayed trigger: %v %s", err, replayed)
+	}
+	after, _ := os.ReadFile(paths[0])
+	paths, _ = filepath.Glob(filepath.Join(output, "review-*.json"))
+	if len(paths) != 1 || !bytes.Equal(first, after) {
+		t.Fatal("replay changed or duplicated the draft")
+	}
+	if text, err := os.ReadFile(filepath.Join(folder, "personal.txt")); err != nil || string(text) != "my handwritten note\n" {
+		t.Fatal("the person's handwritten edit changed")
+	}
+	if _, err := os.Stat(filepath.Join(folder, "answer.txt")); !os.IsNotExist(err) {
+		t.Fatal("the unapplied Copy edit reached the person's folder")
+	}
+	code, raw = x.get("/api/v0/turns?session=" + session.Session)
+	var turns struct {
+		Turns []json.RawMessage `json:"turns"`
+	}
+	if code != 200 || json.Unmarshal(raw, &turns) != nil || len(turns.Turns) != 1 {
+		t.Fatalf("review draft started another turn: %d %s", code, raw)
+	}
+	t.Log("Live turn.ended -> one review draft containing the task and actual Copy diff; replay kept exactly the same draft; no review turn or GitHub action; handwritten edit survived and Copy work stayed unapplied.")
+}
