@@ -50,10 +50,10 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..0c4b984
+index 0000000..5087f44
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,414 @@
 +//go:build integration
 +
 +package main
@@ -160,7 +160,14 @@ index 0000000..0c4b984
 +	two = append(two, map[string]any{"files": afterUpdate},
 +		map[string]any{"wait": permitFinish}, map[string]any{"write": "d.txt=second turn\n"})
 +	raw, err := json.Marshal(map[string][]map[string]any{
-+		"one": {{"write": "a.txt=first turn\n"}}, "two": two,
++		// Give own replay a model call to continue from. With no model
++		// history, AgentBus prefixes the next prompt with a transcript,
++		// which would no longer match the fake's exact "two" step key.
++		"one": {
++			{"call": json.RawMessage(claudeMain("@PROMPT@"))},
++			{"write": "a.txt=first turn\n"},
++		},
++		"two": two,
 +	})
 +	if err != nil {
 +		t.Fatal(err)
