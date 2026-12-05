@@ -2,7 +2,7 @@ name: Harness setup guidance Linux verification
 
 on:
   push:
-    branches: [codex/57-setup-guidance-ci]
+    branches: [codex/57-summary-gate]
     paths:
       - .github/workflows/setup-guidance-gate.yml
       - tools/setup-guidance-ci/**
@@ -21,8 +21,8 @@ jobs:
     timeout-minutes: 100
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      EXPECTED_TREE: 4b8def65afa20a8a8cae87ba9435fbc7614a95b3
-      PATCH_SHA256: 24b2747ed796d487bda541a363a3658ba34421022c98789f3c8656f49d7fede7
+      EXPECTED_TREE: 28f36687b3c300717dc47a3eaa7880843e65738b
+      PATCH_SHA256: 4cdf321ff38c475af212f746f85494b885c692a67c236e851fd20194f60cf34f
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       EVIDENCE: ${{ github.workspace }}/setup-guidance-evidence
@@ -90,7 +90,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -race -tags integration -timeout 10m -count=3 -v -run '^Test(HarnessesSetupWithoutRunners|HarnessSetupLogin|XProcHarnessSetup)$' ./api ./cmd/agentbus 2>&1 | tee "$EVIDENCE/focused.log"
+          go test -race -tags integration -timeout 10m -count=3 -v -run '^Test(HarnessesSetupWithoutRunners|HarnessSetupLogin|XProcHarnessSetup|OpenAPIOperationsNamedAndTagged)$' ./api ./cmd/agentbus 2>&1 | tee "$EVIDENCE/focused.log"
 
       - name: Read-only client unit checks
         working-directory: tools/setup-guidance-ci
@@ -134,6 +134,15 @@ jobs:
           git diff --exit-code
           test "$(git write-tree)" = "$EXPECTED_TREE"
           ./agentbus version | tee "$EVIDENCE/version.log"
+
+      - name: Preserve candidate failure before the baseline comparison
+        if: ${{ always() && steps.gate.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: setup-guidance-candidate-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Compare unchanged main after a gate failure
         if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}

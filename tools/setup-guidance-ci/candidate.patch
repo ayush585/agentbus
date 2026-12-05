@@ -165,7 +165,7 @@ index 88e8397..055d786 100644
  // turn, from the registry as data: a list on every harness, empty when it
  // turns nothing off, agy's saying it cannot, and codex's apps and plugins
 diff --git a/api/routes.go b/api/routes.go
-index 2be1f98..91501a7 100644
+index 2be1f98..9c9d925 100644
 --- a/api/routes.go
 +++ b/api/routes.go
 @@ -735,9 +735,11 @@ var routes = slices.Concat([]route{
@@ -173,7 +173,7 @@ index 2be1f98..91501a7 100644
  	{method: "GET", path: "/api/v0/harnesses", op: "listHarnesses", action: run.ActRead,
  		tag:     "Agents",
 -		summary: "List harnesses",
-+		summary: "List harnesses and their setup guidance",
++		summary: "List harnesses and setup guidance",
  		doc: "The harnesses an agent can run on: whether a runner finds each, its version, whether it is logged in there (yes, no or unknown), " +
 -			"and the access and models each offers, for a form that saves an agent. Each also lists what of its own AgentBus turns off on every turn, in every mode, " +
 +			"and the access and models each offers, for a form that saves an agent. Setup gives the registry's product, install command and own-login command once per harness; " +
