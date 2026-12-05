@@ -225,7 +225,7 @@ index 1b1434d6408381b4bc232f6b046af2ae72b4b94e..f5ef49439125149d6c561f5dc2c2d642
  				fakePost(p, b, st.Out)
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..af88e922f5420f36706f13e99677e80c4881444e
+index 0000000000000000000000000000000000000000..d6955e6090ef2a3a8fa0b230e339069670e581fd
 --- /dev/null
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 @@ -0,0 +1,505 @@
@@ -238,8 +238,8 @@ index 0000000000000000000000000000000000000000..af88e922f5420f36706f13e99677e80c
 +// Control and the runner are separate real processes. Only the agent and vendor
 +// are fake. AGENTBUS_UNRECORDED_BINARY optionally selects an installed release
 +// for the same before-and-after check, including that release's bundled tools.
-+// Both processes use -replay=false on every build: the fake harness resumes by
-+// its own session, so replay construction is outside this file-lifecycle check.
++// Both builds use the default own replay, as in Ahmed's original reproductions.
++// The fake harness has no native resume session.
 +
 +import (
 +	"bufio"
@@ -416,7 +416,7 @@ index 0000000000000000000000000000000000000000..af88e922f5420f36706f13e99677e80c
 +	if skewMS > 0 {
 +		env = append(env, fmt.Sprintf("AGENTBUS_TEST_CLOCK_SKEW_MS=%d", skewMS))
 +	}
-+	s.server = s.spawn("unrecorded-control", []string{"server", "-listen", s.addr, "-replay=false"}, env, reListening)
++	s.server = s.spawn("unrecorded-control", []string{"server", "-listen", s.addr}, env, reListening)
 +	s.x.base, s.x.tok = "http://"+s.addr, readToken(s.t, s.x.serverHome)
 +}
 +
@@ -430,7 +430,7 @@ index 0000000000000000000000000000000000000000..af88e922f5420f36706f13e99677e80c
 +		"PATH="+s.fake+string(os.PathListSeparator)+os.Getenv("PATH"),
 +		"AGENTBUS_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+s.t.TempDir())
 +	env = append(env, s.x.agentEnv...)
-+	s.runner = s.spawn("unrecorded-runner", []string{"runner", "-server", s.x.base, "-name", "far", "-folder", s.folder, "-replay=false"}, env, reRunnerReady)
++	s.runner = s.spawn("unrecorded-runner", []string{"runner", "-server", s.x.base, "-name", "far", "-folder", s.folder}, env, reRunnerReady)
 +	if s.external {
 +		// This start must select its installed bundle after the binary checks
 +		// its own lock and runs bundled git --version. An older line cannot
