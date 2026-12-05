@@ -1,0 +1,44 @@
+name: Review input demo portable quickstart
+
+on:
+  push:
+    branches: [codex/review-demo-quickstart]
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run the exact portable ZIP from a fresh directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip="$GITHUB_WORKSPACE/tools/review-demo-quickstart-ci/agentbus-review-demo.zip"
+          printf '%s  %s\n' '5d9826378337ea0f29f07b686ce8355695edcbd02fc441cd8afccc87b882bfd9' "$zip" | sha256sum --check
+          mkdir "$RUNNER_TEMP/review-demo-quickstart"
+          cd "$RUNNER_TEMP/review-demo-quickstart"
+          unzip -q "$zip"
+          bash agentbus-review-demo/run-demo.sh --repo "$GITHUB_WORKSPACE"
+      - name: Preserve only the retained demo JSON
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: review-demo-quickstart-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/review-demo-quickstart/agentbus-review-demo-result.*/provenance.json
+            ${{ runner.temp }}/review-demo-quickstart/agentbus-review-demo-result.*/test-events.json
+            ${{ runner.temp }}/review-demo-quickstart/agentbus-review-demo-result.*/outcome.json
+            ${{ runner.temp }}/review-demo-quickstart/agentbus-review-demo-result.*/result/*.json
+          if-no-files-found: error
