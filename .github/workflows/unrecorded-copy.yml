@@ -1,0 +1,59 @@
+name: Keep unrecorded Copy work and make Discard reset it
+
+on:
+  push:
+    branches: [codex/262-unrecorded-copy-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unrecorded-copy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  paired:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Compare the shipped package and exact patch with the same real-process tests
+        run: bash tools/unrecorded-copy/run.sh paired
+      - name: Keep original output on Actions
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unrecorded-copy-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: paired-evidence
+          if-no-files-found: error
+          retention-days: 14
+
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Run unchanged make gate on the exact candidate tree
+        run: bash tools/unrecorded-copy/run.sh gate
+      - name: Keep gate output on Actions
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unrecorded-copy-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gate-evidence
+          if-no-files-found: error
+          retention-days: 14

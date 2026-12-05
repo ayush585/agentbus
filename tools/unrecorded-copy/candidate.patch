@@ -1,0 +1,1159 @@
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f981de0e8ea71aa251bfdebb5f577e6001d7..80eaa70b1e99964b1585ade36a9048674a7bc0a9 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -462,7 +462,7 @@ var routes = slices.Concat([]route{
+ 		tag:     "Workspaces",
+ 		summary: "Discard a workspace's unapplied changes",
+ 		idDoc:   "A workspace id (ws_ and 16 hex digits). Another shape gets 404.",
+-		doc: "Drop a sandbox workspace's unapplied changes: reset its copy to the last applied state, or to the folder as it was first copied when nothing was applied. The person's folder is never touched, and the conversation stays so the agent can try another way. No body is read.\n\n" +
++		doc: "Drop a sandbox workspace's unapplied changes, including work whose end checkpoint or upload failed: reset its copy to the last applied state, or to the folder as it was first copied when nothing was applied. The person's folder is never touched, and the conversation stays so the agent can try another way. No body is read.\n\n" +
+ 			"One apply or discard runs per workspace, so a discard while an apply or discard of the workspace is still running or waiting is refused with 409. A running TURN does not refuse it: the discard waits behind the turn in the lane, and what it drops is worked out when it runs, so a turn that ran while it waited is dropped and marked too. Nothing unapplied answers 200 with already true.\n\n" +
+ 			"Otherwise the reply comes at once: 202 with state queued and event, the id the record gives the discard's outcome. Nothing waits for it to run. When it has, the record holds that event: workspace.discarded, with the turns it dropped (dropped_turns), or workspace.failed, with why nothing was dropped. GET /api/v0/workspaces/{id}/outcome?event= reads it.",
+ 		replies: []reply{ok(200, DiscardState{}, "Nothing to do: already true, nothing was unapplied."),
+@@ -480,7 +480,7 @@ var routes = slices.Concat([]route{
+ 		doc: "Remove a sandbox workspace's copy to reclaim its disk. The person's folder is never touched. Close is reversible: the record and the turns stay, and the next turn rebuilds a fresh copy from the folder. No body is read.\n\nA close is also how a workspace goes on when its copy is gone from its machine (removed by hand, or its disk lost). A turn then ends failed and says so, and no copy is made in its place: one made from the folder would undo work already applied. Turns not yet applied can still be applied, since their changes are kept on control. Apply what you want to keep, then close the workspace; it finishes with the copy already gone, and the next turn starts from a fresh copy.\n\n" +
+ 			"Like a discard, a close waits behind a running or queued turn in the workspace lane; changes not applied when it runs are dropped with the copy, so apply or discard them on the session first to keep them (the cockpit signals unapplied work). A finished close is a baseline reset: a later apply starts from the rebuilt copy's base, never the removed lineage. One apply, discard, update or close runs per workspace, so a close while one is still running or waiting is refused with 409. Every close joins the lane, even if an earlier close finished. It runs after preceding turns and succeeds if no copy remains.\n\n" +
+ 			"The reply comes at once: 202 with state queued and event, the id the record gives the close's outcome. Nothing waits for the close to run. When it has, the record holds that event: workspace.closed, and GET /api/v0/workspaces/{id} names the workspace closed until its next turn starts; or workspace.failed, with why, when the close did nothing and left the copy. Send it again then. GET /api/v0/workspaces/{id}/outcome?event= reads either. A copy is never left part removed for a turn to use: it is made unusable before any file of it goes. A close that cannot move the copy out of its place changes nothing: the copy stays whole with its record, the workspace stays open, and a close sent again tries again. Once the copy is moved, a close always finishes: what cannot be removed at once is removed when the runner starts. A copy a stopped Open or a stopped close left with no record is removed by the next close. A lock (Finder's Locked, chflags uchg) or a closed mode on the copy's files does not stop a close: they are cleared on the copy, never on the folder.\n\n" +
+-			"A person rarely needs it: AgentBus puts a copy away by itself once its work is all applied or discarded and the workspace has been quiet for [workspaces] put_away_after_minutes (30 by default, 0 is off). It does the same as a close, and records workspace.closed with put_away. A workspace made from another's copy (from on POST /api/v0/workspaces) is put away as soon as a turn of it ends, while putting copies away is on: its changes are never applied. Any other copy with work not applied is never put away; if anything happened in the workspace since, it does nothing and records workspace.kept with why.",
++			"A person rarely needs it: AgentBus puts a copy away by itself once its work is all applied or discarded and the workspace has been quiet for [workspaces] put_away_after_minutes (30 by default, 0 is off). It does the same as a close, and records workspace.closed with put_away. A workspace made from another's copy (from on POST /api/v0/workspaces) is put away as soon as a turn of it ends, while putting copies away is on: its changes are never applied. No copy is put away while it holds work whose checkpoint or upload failed; a later turn must record that work or a discard must reset the copy. Any other copy with work not applied is never put away; if anything happened in the workspace since, it does nothing and records workspace.kept with why.",
+ 		replies: []reply{ok(200, CloseState{}, "Nothing to do: already true, this workspace was permanently closed by an older build."),
+ 			ok(202, CloseState{}, "Queued: the close runs after what waits in the workspace lane; event names the outcome the record will hold once it has run."),
+ 			badRequest,
+diff --git a/applied/applied.go b/applied/applied.go
+index 83ff598ea8d10f67d26ed7843c78aebb6ab5cbe8..42a02ea0b113d775597586d6acf80aa4bd3228b3 100644
+--- a/applied/applied.go
++++ b/applied/applied.go
+@@ -20,6 +20,11 @@ type State struct {
+ 	// turn that recorded a changeset, other than one a discard dropped or an
+ 	// update folded into its merge.
+ 	Turns []AppliableTurn
++	// Unrecorded are turns whose copy could not be kept as a changeset. Their
++	// work is not appliable yet, but it still needs the copy: applying an
++	// earlier turn cannot settle it. A later full changeset or a successful
++	// discard resolves it.
++	Unrecorded []string
+ 	// Mark is the index in Turns of the furthest turn a successful apply went
+ 	// up to; -1 when none of them was applied.
+ 	Mark int
+@@ -127,9 +132,10 @@ func (s State) Head() string {
+ // Settled reports whether nothing in the workspace waits on the person: every
+ // appliable turn is at or before the mark of a successful apply (none at all,
+ // after a discard or with no changes), and no update or conflict markers wait
+-// for the next apply. A copy is put away only when its state is settled.
++// for the next apply, and no turn's work remains unrecorded in the copy.
++// A copy is put away only when its state is settled.
+ func (s State) Settled() bool {
+-	return s.Mark == len(s.Turns)-1 && s.Update == nil && !s.Markers
++	return s.Mark == len(s.Turns)-1 && s.Update == nil && !s.Markers && len(s.Unrecorded) == 0
+ }
+ 
+ // Index is turn's place in Turns, -1 when it is not appliable.
+@@ -180,18 +186,30 @@ func (f *Fold) init() {
+ 
+ // Changed is a turn that ended with changeset (its copy from base, "" when it
+ // could not be kept) at checkpoint. A turn without a changeset is not
+-// appliable. A turn given again is the same turn.
++// appliable. A turn given again is the same turn. A kept changeset is the
++// whole copy from its base, so it includes earlier unrecorded work.
+ func (f *Fold) Changed(turn, changeset, checkpoint string) {
+ 	f.init()
+ 	f.Opened()
+ 	if changeset == "" || f.s.changed[turn] {
+ 		return
+ 	}
++	f.s.Unrecorded = nil
+ 	f.turns = append(f.turns, AppliableTurn{Turn: turn, Changeset: changeset, Checkpoint: checkpoint})
+ 	f.s.turnCheckpoint[changeset] = checkpoint
+ 	f.s.changed[turn] = true
+ }
+ 
++// NotKept records work still in the copy but absent from any changeset. A
++// bare or Direct turn is not evidence of such work; the caller must have the
++// copy's failed outcome. Repeating the same outcome adds no second entry.
++func (f *Fold) NotKept(turn string) {
++	f.init()
++	if !f.s.changed[turn] && !slices.Contains(f.s.Unrecorded, turn) {
++		f.s.Unrecorded = append(slices.Clone(f.s.Unrecorded), turn)
++	}
++}
++
+ // Opened records a turn starting on the copy, including one with no changes.
+ func (f *Fold) Opened() {
+ 	f.s.ClosedAt = nil
+@@ -251,6 +269,7 @@ func (f *Fold) Discarded(when time.Time, dropped []string) {
+ 		f.gone[t] = true
+ 	}
+ 	f.s.Update, f.s.Left = nil, nil
++	f.s.Unrecorded = nil
+ 	f.markers(nil)
+ }
+ 
+@@ -313,6 +332,7 @@ func (f *Fold) State() State {
+ // of that time, replayed through this same fold.
+ type AppliedSnapshot struct {
+ 	Turns       []AppliableTurn `json:"turns" doc:"The appliable turns, in the order they ended."`
++	Unrecorded  []string        `json:"unrecorded,omitempty" doc:"Turns whose changes were not kept and whose work still needs the copy, until a later complete changeset or a successful discard."`
+ 	Mark        int             `json:"mark" doc:"The index in turns of the furthest turn a successful apply went up to; -1 when none was."`
+ 	AppliedTurn string          `json:"applied_turn,omitempty" doc:"The turn the latest successful apply went up to."`
+ 	AppliedTo   string          `json:"applied_to,omitempty" doc:"The changeset the latest successful apply wrote: what the folder holds."`
+@@ -334,7 +354,7 @@ type AppliedSnapshot struct {
+ func (s State) Snapshot() AppliedSnapshot {
+ 	sn := AppliedSnapshot{Turns: s.Turns, Mark: s.Mark, AppliedTurn: s.AppliedTurn, AppliedTo: s.AppliedTo, Applied: s.Applied,
+ 		Update: s.Update, Markers: s.Markers, MarkedBy: s.markedBy, Left: s.Left, DiscardedAt: s.DiscardedAt, ClosedAt: s.ClosedAt, Changed: []string{},
+-		TurnCheckpoints: s.turnCheckpoint, MergeCheckpoints: s.mergeCheckpoint}
++		TurnCheckpoints: s.turnCheckpoint, MergeCheckpoints: s.mergeCheckpoint, Unrecorded: slices.Clone(s.Unrecorded)}
+ 	if sn.Turns == nil {
+ 		sn.Turns = []AppliableTurn{}
+ 	}
+@@ -351,6 +371,7 @@ func (f *Fold) Restore(sn AppliedSnapshot) {
+ 	*f = Fold{}
+ 	f.init()
+ 	f.turns = append(f.turns, sn.Turns...)
++	f.s.Unrecorded = slices.Clone(sn.Unrecorded)
+ 	if sn.Mark >= 0 && sn.Mark < len(sn.Turns) {
+ 		f.applied = []string{sn.Turns[sn.Mark].Turn}
+ 	}
+diff --git a/applied/notkept_test.go b/applied/notkept_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4a2e5a0c48e7a366173a12f6f1ca6e69bd73585
+--- /dev/null
++++ b/applied/notkept_test.go
+@@ -0,0 +1,78 @@
++package applied
++
++import (
++	"encoding/json"
++	"reflect"
++	"testing"
++	"time"
++)
++
++// Ahmed El Nashar's #262 cases: applying t1 must not settle work from t2
++// that exists only in the copy, and Discard must reset that work.
++func TestUnrecordedWorkNeedsTheCopy(t *testing.T) {
++	var f Fold
++	f.Changed("t1", "cs1", "cp1")
++	f.NotKept("t2")
++	f.NotKept("t2")
++	f.Applied("t1", "cs1", true, nil)
++	check := func(f *Fold) {
++		t.Helper()
++		s := f.State()
++		if s.Settled() || !reflect.DeepEqual(s.Unrecorded, []string{"t2"}) ||
++			s.Head() != "t1" || s.Mark != 0 || s.Changed("t2") {
++			t.Fatalf("unrecorded work was treated as applied or appliable: %+v", s)
++		}
++	}
++	check(&f)
++	// A snapshot, including one persisted as JSON, keeps the same obligation.
++	raw, err := json.Marshal(f.State().Snapshot())
++	if err != nil {
++		t.Fatal(err)
++	}
++	var sn AppliedSnapshot
++	if err := json.Unmarshal(raw, &sn); err != nil {
++		t.Fatal(err)
++	}
++	var restored Fold
++	restored.Restore(sn)
++	check(&restored)
++	// Re-reading an earlier successful outcome, or a failed apply, cannot
++	// erase a newer unrecorded result.
++	restored.Changed("t1", "cs1", "cp1")
++	restored.Applied("t1", "cs1", false, nil)
++	check(&restored)
++
++	// A new complete changeset includes t2's work, but now t3 must be applied.
++	restored.Changed("t3", "cs3", "cp3")
++	if s := restored.State(); len(s.Unrecorded) != 0 || s.Settled() || s.Head() != "t3" {
++		t.Fatalf("later recorded work: %+v", s)
++	}
++	restored.Applied("t3", "cs3", true, nil)
++	if !restored.State().Settled() {
++		t.Fatal("recorded and applied work kept the copy forever")
++	}
++
++	// Discard and explicit Close resolve work actually removed from the copy.
++	f.Discarded(time.Unix(1, 0), []string{"t2"})
++	if s := f.State(); !s.Settled() || len(s.Unrecorded) != 0 {
++		t.Fatalf("successful discard left unrecorded work: %+v", s)
++	}
++	f.NotKept("t4")
++	f.Closed(time.Unix(2, 0))
++	if s := f.State(); !s.Settled() || len(s.Unrecorded) != 0 {
++		t.Fatalf("closed copy retained its old work: %+v", s)
++	}
++}
++
++func TestOldSnapshotHasNoUnrecordedWork(t *testing.T) {
++	var f Fold
++	f.NotKept("old-inline-turn")
++	var sn AppliedSnapshot
++	if err := json.Unmarshal([]byte(`{"turns":[{"turn":"t1","changeset":"cs1","checkpoint":"cp1"}],"mark":0,"applied":true,"applied_turn":"t1","applied_to":"cs1"}`), &sn); err != nil {
++		t.Fatal(err)
++	}
++	f.Restore(sn)
++	if s := f.State(); !s.Settled() || len(s.Unrecorded) != 0 {
++		t.Fatalf("old snapshot did not replace the preceding record: %+v", s)
++	}
++}
+diff --git a/cmd/agentbus/fake_integration_test.go b/cmd/agentbus/fake_integration_test.go
+index 1b1434d6408381b4bc232f6b046af2ae72b4b94e..f5ef49439125149d6c561f5dc2c2d6423efd8b8a 100644
+--- a/cmd/agentbus/fake_integration_test.go
++++ b/cmd/agentbus/fake_integration_test.go
+@@ -474,6 +474,7 @@ func fakeAgent() {
+ 		var byPrompt map[string][]struct {
+ 			Call                                 json.RawMessage
+ 			Post, Out, Write, Wait, Files, Until string
++			Sh                                   string // Shell work inside the fake agent's turn folder (#262).
+ 		}
+ 		json.Unmarshal([]byte(v), &byPrompt)
+ 		for _, st := range byPrompt[os.Args[len(os.Args)-1]] {
+@@ -485,6 +486,12 @@ func fakeAgent() {
+ 				} else {
+ 					testwait.RepeatUntilFile(st.Until, 100*time.Millisecond, call)
+ 				}
++			case st.Sh != "":
++				c := exec.Command("/bin/sh", "-c", st.Sh)
++				out, err := c.CombinedOutput()
++				if st.Out != "" {
++					os.WriteFile(st.Out, []byte(fmt.Sprintf("%v\n%s", err, out)), 0o600)
++				}
+ 			case st.Post != "":
+ 				p, b, _ := strings.Cut(st.Post, " ")
+ 				fakePost(p, b, st.Out)
+diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..af88e922f5420f36706f13e99677e80c4881444e
+--- /dev/null
++++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
+@@ -0,0 +1,505 @@
++//go:build integration
++
++package main
++
++// Adapted from Ahmed Elnashar's #262 reproductions:
++// https://gist.github.com/ahmed-elnashar/6dfd04eb669ede04ad103dd44f45631d
++// Control and the runner are separate real processes. Only the agent and vendor
++// are fake. AGENTBUS_UNRECORDED_BINARY optionally selects an installed release
++// for the same before-and-after check, including that release's bundled tools.
++// Both processes use -replay=false on every build: the fake harness resumes by
++// its own session, so replay construction is outside this file-lifecycle check.
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"slices"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/queue"
++)
++
++type unrecordedProcess struct {
++	cmd  *exec.Cmd
++	done chan struct{}
++	once sync.Once
++}
++
++func (p *unrecordedProcess) stop() {
++	p.once.Do(func() {
++		_ = p.cmd.Process.Signal(syscall.SIGTERM)
++		<-p.done
++	})
++}
++
++type unrecordedCopy struct {
++	t                        *testing.T
++	x                        *xproc
++	folder, runnerHome, fake string
++	upstream, addr, shellOut string
++	server, runner           *unrecordedProcess
++	external                 bool
++	ref                      xFolder
++	session, workspace       string
++}
++
++func newUnrecordedCopy(t *testing.T, putAway bool) *unrecordedCopy {
++	t.Helper()
++	if os.Geteuid() == 0 {
++		t.Skip("requires a user whose chmod 000 directory cannot be read")
++	}
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.Copy(io.Discard, r.Body)
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = io.WriteString(w, streamedReply)
++	}))
++	t.Cleanup(upstream.Close)
++	bin := os.Getenv("AGENTBUS_UNRECORDED_BINARY")
++	external := bin != ""
++	if !external {
++		bin = agentbusBinary(t)
++	}
++	version, err := exec.Command(bin, "version").CombinedOutput()
++	if err != nil {
++		t.Fatalf("selected binary version: %v %s", err, version)
++	}
++	fake := fakeAgentOnlyDir(t, "claude")
++	if !external {
++		fake = fakeAgentDir(t, "claude")
++	}
++	s := &unrecordedCopy{t: t, folder: t.TempDir(), runnerHome: t.TempDir(),
++		fake: fake, upstream: upstream.URL, addr: freeAddr(t), shellOut: filepath.Join(t.TempDir(), "shell"), external: external}
++	s.folder, err = filepath.EvalSymlinks(s.folder)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.x = &xproc{t: t, bin: bin, serverHome: t.TempDir(), agentEnv: fakeLoginVars(t)}
++	for path, content := range map[string]string{"a.txt": "base\n", "data/seed.sql": "insert\n", "inner": "base inner\n"} {
++		unrecordedWrite(t, s.folder, path, content)
++	}
++	minutes := 0 // Discard cases isolate the person's action from automatic cleanup.
++	if putAway {
++		minutes = 1
++	}
++	unrecordedWrite(t, s.x.serverHome, "permissions.toml", fmt.Sprintf("[workspaces]\nput_away_after_minutes = %d\n", minutes))
++	steps := map[string][]map[string]any{
++		"t1": {{"write": "a.txt=ours\n"}},
++		"t2": {{"write": "b.txt=t2 work\n"}, {"sh": "chmod 0 data", "out": s.shellOut}},
++		"t3": {{"sh": "chmod 755 data", "out": s.shellOut}, {"write": "c.txt=t3\n"}},
++	}
++	for prompt, list := range steps {
++		steps[prompt] = append(append([]map[string]any{{"call": json.RawMessage(claudeMain("@PROMPT@"))}}, list...),
++			map[string]any{"call": json.RawMessage(claudeMain(prompt, "s1"))})
++	}
++	raw, err := json.Marshal(steps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.x.setAgentEnv("AGENTBUS_TEST_UPSTREAM="+upstream.URL, "AGENTBUS_FAKE_STEPS="+string(raw))
++	s.startServer(0)
++	code, raw := s.x.do("PUT", "/api/v0/settings/permissions", map[string]any{
++		"isolation": "copy", "workspaces": map[string]any{"put_away_after_minutes": minutes},
++	})
++	if code != http.StatusOK {
++		t.Fatalf("select full Copy: %d %s", code, raw)
++	}
++	code, raw = s.x.get("/api/v0/settings/permissions")
++	var policy struct {
++		Isolation  string `json:"isolation"`
++		Workspaces struct {
++			Minutes int `json:"put_away_after_minutes"`
++		} `json:"workspaces"`
++	}
++	if code != http.StatusOK || json.Unmarshal(raw, &policy) != nil || policy.Isolation != "copy" || policy.Workspaces.Minutes != minutes {
++		t.Fatalf("Copy/put-away settings: %d %s", code, raw)
++	}
++	s.evidence("settings", policy)
++	signInRunner(t, s.x.base, s.x.tok, s.runnerHome, "far")
++	s.startRunner()
++	s.ref = s.x.folders()[0]
++	s.evidence("build", map[string]any{"binary": bin, "version": strings.TrimSpace(string(version)), "release_bundle": external})
++	// A failed assertion must not leave a mode-000 copy or a live process.
++	t.Cleanup(func() {
++		s.runner.stop()
++		s.server.stop()
++		if s.workspace != "" {
++			_ = os.Chmod(filepath.Join(s.copyDir(), "data"), 0o755)
++		}
++	})
++	return s
++}
++
++func (s *unrecordedCopy) spawn(tag string, args, env []string, ready *regexp.Regexp) *unrecordedProcess {
++	s.t.Helper()
++	cmd := exec.Command(s.x.bin, args...)
++	cmd.Env = env
++	stderr, err := cmd.StderrPipe()
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		s.t.Fatal(err)
++	}
++	p := &unrecordedProcess{cmd: cmd, done: make(chan struct{})}
++	got := make(chan struct{}, 1)
++	go func() {
++		sc := bufio.NewScanner(stderr)
++		sc.Buffer(make([]byte, 64<<10), 1<<20)
++		for sc.Scan() {
++			s.t.Logf("[%s] %s", tag, sc.Text())
++			if ready.MatchString(sc.Text()) {
++				select {
++				case got <- struct{}{}:
++				default:
++				}
++			}
++		}
++		_ = cmd.Wait()
++		close(p.done)
++	}()
++	s.t.Cleanup(p.stop)
++	select {
++	case <-got:
++	case <-p.done:
++		s.t.Fatalf("%s exited before ready", tag)
++	}
++	return p
++}
++
++func (s *unrecordedCopy) startServer(skewMS int) {
++	env := append(os.Environ(), "AGENTBUS_HOME="+s.x.serverHome, "AGENTBUS_TEST_UPSTREAM="+s.upstream)
++	if skewMS > 0 {
++		env = append(env, fmt.Sprintf("AGENTBUS_TEST_CLOCK_SKEW_MS=%d", skewMS))
++	}
++	s.server = s.spawn("unrecorded-control", []string{"server", "-listen", s.addr, "-replay=false"}, env, reListening)
++	s.x.base, s.x.tok = "http://"+s.addr, readToken(s.t, s.x.serverHome)
++}
++
++func (s *unrecordedCopy) startRunner() {
++	logPath := filepath.Join(s.runnerHome, "logs", "service.log")
++	before, err := os.ReadFile(logPath)
++	if err != nil && !os.IsNotExist(err) {
++		s.t.Fatal(err)
++	}
++	env := append(os.Environ(), "AGENTBUS_HOME="+s.runnerHome,
++		"PATH="+s.fake+string(os.PathListSeparator)+os.Getenv("PATH"),
++		"AGENTBUS_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+s.t.TempDir())
++	env = append(env, s.x.agentEnv...)
++	s.runner = s.spawn("unrecorded-runner", []string{"runner", "-server", s.x.base, "-name", "far", "-folder", s.folder, "-replay=false"}, env, reRunnerReady)
++	if s.external {
++		// This start must select its installed bundle after the binary checks
++		// its own lock and runs bundled git --version. An older line cannot
++		// vouch for a restarted runner or a different selected build.
++		after, err := os.ReadFile(logPath)
++		if err != nil || !bytes.HasPrefix(after, before) {
++			s.t.Fatalf("runner's fresh bundle log: %v", err)
++		}
++		bundled := false
++		for _, line := range strings.SplitAfter(string(after[len(before):]), "\n") {
++			if strings.HasSuffix(line, " runner.tools git=bundle\n") {
++				bundled = true
++			}
++		}
++		if !bundled {
++			s.t.Fatal("selected runner did not use its checked tools bundle")
++		}
++		s.evidence("runner_bundle", map[string]any{"git": "bundle", "pid": s.runner.cmd.Process.Pid})
++	}
++	s.x.waitFolders(1)
++}
++
++func (s *unrecordedCopy) restart(skewMS int) {
++	s.runner.stop()
++	s.server.stop()
++	s.startServer(skewMS)
++	s.startRunner()
++	s.evidence("restarted", map[string]any{"control_pid": s.server.cmd.Process.Pid, "runner_pid": s.runner.cmd.Process.Pid, "clock_skew_ms": skewMS})
++}
++
++func unrecordedWrite(t *testing.T, root, path, content string) {
++	t.Helper()
++	p := filepath.Join(root, filepath.FromSlash(path))
++	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (s *unrecordedCopy) file(root, path string) string {
++	s.t.Helper()
++	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
++	if os.IsNotExist(err) {
++		return "<absent>"
++	}
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	return string(raw)
++}
++
++func (s *unrecordedCopy) copyDir() string {
++	return filepath.Join(newCopies(s.runnerHome), s.workspace)
++}
++
++func (s *unrecordedCopy) evidence(phase string, value any) {
++	s.t.Helper()
++	raw, err := json.Marshal(map[string]any{"phase": phase, "value": value})
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	s.t.Logf("UNRECORDED_EVIDENCE %s", raw)
++}
++
++func (s *unrecordedCopy) turn(prompt, want string) string {
++	s.t.Helper()
++	body := map[string]any{"agent": "claude", "prompt": prompt, "session": s.session}
++	if s.session == "" {
++		delete(body, "session")
++		body["folder_ref"], body["machine"], body["isolate"] = s.ref.Ref, s.ref.Machine, true
++	}
++	code, st := s.x.startTurnX(body)
++	if code/100 != 2 || st.Turn == "" {
++		s.t.Fatalf("start %s: %d %+v", prompt, code, st)
++	}
++	waitFor(s.t, prompt+" ends on control", func() bool {
++		state := s.x.turnState(st.Turn)
++		return state == "finished" || state == "failed" || state == "stopped"
++	})
++	code, raw := s.x.get("/api/v0/turns/" + st.Turn)
++	s.evidence(prompt, json.RawMessage(raw))
++	if code != 200 || s.x.turnState(st.Turn) != want {
++		s.t.Fatalf("%s: %d %s, want %s", prompt, code, raw, want)
++	}
++	if prompt == "t2" {
++		var detail struct {
++			Turn struct {
++				Error string `json:"error"`
++			} `json:"turn"`
++		}
++		if json.Unmarshal(raw, &detail) != nil || !strings.Contains(detail.Turn.Error, "do not close it") {
++			s.t.Fatalf("missing failed-checkpoint reason: %s", raw)
++		}
++		if got := s.file(filepath.Dir(s.shellOut), filepath.Base(s.shellOut)); got != "<nil>\n" {
++			s.t.Fatalf("agent chmod did not succeed: %q", got)
++		}
++	}
++	s.session = st.Session
++	code, raw = s.x.get("/api/v0/sessions/" + s.session)
++	var one struct {
++		Session struct {
++			Workspace string `json:"workspace"`
++		} `json:"session"`
++	}
++	if code != 200 || json.Unmarshal(raw, &one) != nil || one.Session.Workspace == "" {
++		s.t.Fatalf("session: %d %s", code, raw)
++	}
++	s.workspace = one.Session.Workspace
++	return st.Turn
++}
++
++func (s *unrecordedCopy) apply(turn string) event.Event {
++	s.t.Helper()
++	e := s.x.act(s.workspace, "apply", map[string]any{"turn": turn})
++	s.evidence("apply", e)
++	if e.Applied == nil || e.Applied.Result != "applied" {
++		s.t.Fatalf("apply: %+v", e)
++	}
++	return e
++}
++
++// Read the actual put-away decision from the public event stream. A kept
++// workspace has no closing event, so waiting for a timeout proves nothing.
++func (s *unrecordedCopy) putAway(after event.Event) event.Event {
++	s.t.Helper()
++	code, raw := s.x.get("/api/v0/sessions/" + s.session + "/events")
++	var page struct {
++		Store string `json:"store"`
++	}
++	if code != 200 || json.Unmarshal(raw, &page) != nil || page.Store == "" {
++		s.t.Fatalf("event store: %d %s", code, raw)
++	}
++	req, err := http.NewRequest("GET", s.x.base+"/api/v0/events?store="+page.Store+"&after=0", nil)
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+s.x.tok)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != 200 {
++		s.t.Fatalf("event stream: %d", resp.StatusCode)
++	}
++	sc := bufio.NewScanner(resp.Body)
++	sc.Buffer(make([]byte, 64<<10), 16<<20)
++	for sc.Scan() {
++		line := sc.Text()
++		if !strings.HasPrefix(line, "data: ") {
++			continue
++		}
++		var e event.Event
++		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &e); err != nil {
++			s.t.Fatal(err)
++		}
++		if e.Workspace == s.workspace && e.PutAway != nil && e.PutAway.Event == after.ID &&
++			(e.Kind == event.WorkspaceKept || e.Kind == event.WorkspaceClosed) {
++			s.evidence("put_away", e)
++			return e
++		}
++	}
++	s.t.Fatalf("stream ended without the put-away decision: %v", sc.Err())
++	return event.Event{}
++}
++
++func (s *unrecordedCopy) closed() bool {
++	s.t.Helper()
++	code, raw := s.x.get("/api/v0/workspaces/" + s.workspace)
++	var w struct {
++		Closed *time.Time `json:"closed"`
++	}
++	if code != 200 || json.Unmarshal(raw, &w) != nil {
++		s.t.Fatalf("workspace: %d %s", code, raw)
++	}
++	return w.Closed != nil
++}
++
++func TestUnrecordedCopySurvivesPutAwayAndRestart(t *testing.T) {
++	s := newUnrecordedCopy(t, true)
++	first := s.turn("t1", "finished")
++	s.turn("t2", "failed")
++	applied := s.apply(first)
++	if s.file(s.copyDir(), "b.txt") != "t2 work\n" || s.closed() {
++		t.Fatal("failed turn's work was not in the open copy before restart")
++	}
++	s.restart(120000) // queue clock, not a wall-clock sleep
++	e := s.putAway(applied)
++	if e.Kind != event.WorkspaceKept || e.PutAway.Kept != queue.KeptUnapplied || s.closed() {
++		t.Errorf("UNRECORDED_PUT_AWAY_LOSS: automatic cleanup did not keep unrecorded work: %+v", e)
++	}
++	s.evidence("copy_after_put_away", map[string]string{"b.txt": s.file(s.copyDir(), "b.txt")})
++	third := s.turn("t3", "finished")
++	s.apply(third)
++	got := map[string]string{"a.txt": s.file(s.folder, "a.txt"), "b.txt": s.file(s.folder, "b.txt"), "c.txt": s.file(s.folder, "c.txt")}
++	s.evidence("folder_after_recovery", got)
++	if got["a.txt"] != "ours\n" || got["c.txt"] != "t3\n" {
++		t.Fatalf("recovery did not apply intended work: %v", got)
++	}
++	if got["b.txt"] != "t2 work\n" {
++		t.Errorf("UNRECORDED_RECOVERY_LOSS: b.txt was lost before recovery: %v", got)
++	}
++}
++
++func TestUnrecordedCopyCleanPutAway(t *testing.T) {
++	s := newUnrecordedCopy(t, true)
++	first := s.turn("t1", "finished")
++	applied := s.apply(first)
++	s.restart(120000)
++	e := s.putAway(applied)
++	if e.Kind != event.WorkspaceClosed || !s.closed() {
++		t.Fatalf("clean applied copy was not put away: %+v", e)
++	}
++	if _, err := os.Stat(s.copyDir()); !os.IsNotExist(err) {
++		t.Fatalf("closed copy remains on disk: %v", err)
++	}
++	if s.file(s.folder, "a.txt") != "ours\n" {
++		t.Fatal("put-away changed the person's applied file")
++	}
++	s.evidence("clean_control", map[string]any{"closed": true, "copy_absent": true, "a.txt": "ours\n"})
++}
++
++func TestUnrecordedCopyDiscardSurvivesRestart(t *testing.T) {
++	unrecordedDiscard(t, false)
++}
++
++func TestUnrecordedCopyFailedDiscardRetainsWork(t *testing.T) {
++	unrecordedDiscard(t, true)
++}
++
++func unrecordedDiscard(t *testing.T, obstruct bool) {
++	s := newUnrecordedCopy(t, false)
++	first := s.turn("t1", "finished")
++	s.apply(first)
++	second := s.turn("t2", "failed")
++	s.restart(0)
++	if s.file(s.copyDir(), "b.txt") != "t2 work\n" {
++		t.Fatal("restart lost the failed turn's work")
++	}
++	if obstruct {
++		// Fixture instrumentation: a real nested repository occupies a path the
++		// reset must restore to a file. The existing repository guard refuses
++		// this before removing work; chmod alone is repaired by Discard.
++		inner := filepath.Join(s.copyDir(), "inner")
++		if err := os.Remove(inner); err != nil {
++			t.Fatal(err)
++		}
++		if out, err := exec.Command("git", "init", "-q", inner).CombinedOutput(); err != nil {
++			t.Fatalf("fixture nested repository: %v %s", err, out)
++		}
++		code, raw := s.x.post("/api/v0/workspaces/"+s.workspace+"/discard", nil)
++		s.evidence("failed_discard_response", map[string]any{"status": code, "body": json.RawMessage(raw)})
++		if code == 200 {
++			t.Errorf("UNRECORDED_FAILED_DISCARD_NOOP: Discard answered already despite unrecorded work")
++		} else {
++			e := awaitAction(t, s.x.get, s.workspace, code, raw)
++			s.evidence("failed_discard_outcome", e)
++			if e.Kind != event.WorkspaceFailed || e.Failed == nil || e.Failed.Action != "discard" || e.Failed.Error == "" {
++				t.Fatalf("failed Discard must explain the refusal: %+v", e)
++			}
++		}
++		if s.file(s.copyDir(), "b.txt") != "t2 work\n" {
++			t.Fatal("failed Discard removed the work")
++		}
++		if _, err := os.Stat(filepath.Join(inner, ".git", "HEAD")); err != nil {
++			t.Fatalf("failed Discard removed the obstructing repository: %v", err)
++		}
++		s.evidence("failed_discard_kept", map[string]any{"b.txt": "t2 work\n", "repository_retained": true})
++		// Remove only the throwaway obstruction introduced above, without a turn
++		// or a checkpoint that could hide whether the failed outcome survived.
++		if err := os.RemoveAll(inner); err != nil {
++			t.Fatal(err)
++		}
++		unrecordedWrite(t, s.copyDir(), "inner", "base inner\n")
++	}
++	code, raw := s.x.post("/api/v0/workspaces/"+s.workspace+"/discard", nil)
++	s.evidence("discard_response", map[string]any{"status": code, "body": json.RawMessage(raw)})
++	if code == 200 {
++		t.Errorf("UNRECORDED_DISCARD_NOOP: Discard answered already despite unrecorded work")
++	} else {
++		e := awaitAction(t, s.x.get, s.workspace, code, raw)
++		s.evidence("discard_outcome", e)
++		if e.Kind != event.WorkspaceDiscarded || e.Discarded == nil || !slices.Contains(e.Discarded.DroppedTurns, second) {
++			t.Fatalf("Discard must physically reset and name the failed turn: %+v", e)
++		}
++		if got := s.file(s.copyDir(), "b.txt"); got != "<absent>" {
++			t.Fatalf("successful Discard left b.txt: %q", got)
++		}
++	}
++	s.restart(0)
++	third := s.turn("t3", "finished")
++	s.apply(third)
++	got := map[string]string{"a.txt": s.file(s.folder, "a.txt"), "b.txt": s.file(s.folder, "b.txt"), "c.txt": s.file(s.folder, "c.txt"), "inner": s.file(s.folder, "inner")}
++	s.evidence("folder_after_discard_restart_apply", got)
++	if got["a.txt"] != "ours\n" || got["c.txt"] != "t3\n" || got["inner"] != "base inner\n" {
++		t.Fatalf("later Apply changed the wrong content: %v", got)
++	}
++	if got["b.txt"] != "<absent>" {
++		t.Errorf("UNRECORDED_DISCARD_RESURRECTION: later Apply restored discarded b.txt: %v", got)
++	}
++}
+diff --git a/jobs/migrate.go b/jobs/migrate.go
+index ec8dab1d4c74c636ad2200b79ba9776c8573d67b..54903f4d99b2c8751ce9a78c790d16608539c346 100644
+--- a/jobs/migrate.go
++++ b/jobs/migrate.go
+@@ -68,7 +68,11 @@ func MigrateApplied(rec Recorder, q *queue.Queue) (int, error) {
+ 		if !short {
+ 			continue
+ 		}
+-		sn := replay(byWS[ws]).Snapshot()
++		state, err := replay(rec, byWS[ws])
++		if err != nil {
++			return n, err
++		}
++		sn := state.Snapshot()
+ 		stored, err := rec.AppendOnce(event.Event{ID: snapshotID(ws), Kind: event.WorkspaceSnapshot, Time: time.Now().UTC(),
+ 			Workspace: string(ws), Snapshot: &sn})
+ 		if err != nil {
+@@ -183,7 +187,7 @@ func recordShort(rec Recorder, jobs []queue.Job) (bool, error) {
+ // wrote its spec's apply_to; a finished
+ // discard dropped its links' turns; a finished clean update folded its links'
+ // turns, its head its links' turn.
+-func replay(jobs []queue.Job) applied.State {
++func replay(rec Finder, jobs []queue.Job) (applied.State, error) {
+ 	var f applied.Fold
+ 	for _, j := range jobs {
+ 		res, _ := queue.ReadResult(j.Result)
+@@ -197,6 +201,15 @@ func replay(jobs []queue.Job) applied.State {
+ 				cp = res.Changes.To
+ 			}
+ 			f.Changed(j.Turn, res.Changeset, cp)
++			if res.Changeset == "" {
++				c, err := Changes(rec, j)
++				if err != nil {
++					return applied.State{}, err
++				}
++				if c != nil && (c.Error != "" || (c.From != "" && c.To != "")) {
++					f.NotKept(j.Turn)
++				}
++			}
+ 		case queue.KindApply:
+ 			if j.Attempt != "" && j.Links.AppliesTurn != "" { // one that never ran has no outcome
+ 				f.Applied(j.Links.AppliesTurn, j.Spec.ApplyTo, j.State == queue.Finished, j.Spec.Against)
+@@ -217,5 +230,5 @@ func replay(jobs []queue.Job) applied.State {
+ 			}
+ 		}
+ 	}
+-	return f.State()
++	return f.State(), nil
+ }
+diff --git a/jobs/migrate_test.go b/jobs/migrate_test.go
+index 112c95a188b8a67d29c29dcac48ea6926efdc52c..f9b04d7c40f4eb7e7c01759bb8f0ab97ee4ba2be 100644
+--- a/jobs/migrate_test.go
++++ b/jobs/migrate_test.go
+@@ -289,8 +289,58 @@ func TestReplayKeepsWhatAnUpdateLeft(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	got := replay([]queue.Job{{Kind: queue.KindUpdate, State: queue.Finished, Result: res}}).Left
++	state, err := replay(nil, []queue.Job{{Kind: queue.KindUpdate, State: queue.Finished, Result: res}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := state.Left
+ 	if len(got) != 1 || got[0].Path != "a.txt" || got[0].Hash != cs('h') || got[0].Update != "merged1" {
+ 		t.Fatalf("left %+v, want a.txt left by merged1", got)
+ 	}
+ }
++
++// A legacy snapshot must not erase a newer failure already in the record.
++// Its older inline changes are backed by their job's changeset; the failed
++// turn's work is not. This is Ahmed El Nashar's #262 case across migration.
++func TestMigrateAppliedKeepsUnrecordedWork(t *testing.T) {
++	for name, changes := range map[string]*workspace.Changes{
++		"unreadable checkpoint": {Kind: workspace.KindSnapshot, Error: "the workspace could not be read at the end"},
++		"refused upload":        {Kind: workspace.KindSnapshot, From: "cp1", To: "cp2", Count: 1},
++	} {
++		t.Run(name, func(t *testing.T) {
++			e := newMigEnv(t)
++			t1 := e.oldTurn("", cs('1'), "cp1", false)
++			ws := ids.WorkspaceID(t1.Session)
++			// The old inline file list does not mean its work was lost:
++			// startup migration recovers the complete changeset from its job.
++			if _, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "",
++				queue.Spec{Session: ids.SessionID(t1.Session), Prompt: "next"}, queue.Links{}); err != nil {
++				t.Fatal(err)
++			}
++			j, a := e.take(false)
++			e.append(event.Event{ID: "s2", Kind: event.TurnStarted, Session: j.Session, Turn: j.Turn})
++			raw, err := json.Marshal(queue.Result{Session: j.Session, State: "failed", Changes: changes})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err := EndAs(e.st, e.q, e.r.ID, a.ID, a.Number, j,
++				queue.Finish{Status: queue.Failed, Reason: "changes_not_kept", Result: raw}); err != nil {
++				t.Fatal(err)
++			}
++			if n, err := MigrateApplied(e.st, e.q); err != nil || n != 1 {
++				t.Fatalf("migrate: %d, %v", n, err)
++			}
++			st, err := e.st.Applied(ws)
++			if err != nil || len(st.Unrecorded) != 1 || st.Unrecorded[0] != j.Turn ||
++				st.Head() != t1.Turn || st.Settled() {
++				t.Fatalf("migration forgot the copy's work: %+v, %v", st, err)
++			}
++			// Applying the backed-up older turn still cannot settle the failure.
++			e.append(event.Event{ID: "apply_t1", Kind: event.WorkspaceApplied, Workspace: string(ws),
++				Turn: t1.Turn, Applied: &event.Applied{Result: "applied", To: cs('1')}})
++			if st, err := e.st.Applied(ws); err != nil || st.Settled() || st.Mark != 0 {
++				t.Fatalf("older apply settled unrecorded work: %+v, %v", st, err)
++			}
++		})
++	}
++}
+diff --git a/queue/apply.go b/queue/apply.go
+index 4108801914988ae4fd5ea4c0976c4587461a5ea6..99df78799fc4522132dea08635a6cb5cdece581c 100644
+--- a/queue/apply.go
++++ b/queue/apply.go
+@@ -485,8 +485,8 @@ func (q *Queue) Discard(team string, ws ids.WorkspaceID, machine string, by *By)
+ 	if err != nil {
+ 		return Job{}, false, err
+ 	}
+-	if rec.Mark == len(rec.Turns)-1 {
+-		// No ended unapplied turn. But a turn in flight will leave unapplied
++	if rec.Mark == len(rec.Turns)-1 && len(rec.Unrecorded) == 0 {
++		// No ended unapplied or unrecorded turn. But a turn in flight will leave unapplied
+ 		// changes in the copy, so the discard is not "nothing to do": it queues,
+ 		// waits for the turn in the lane, and drops it at the finish. Only with no
+ 		// turn in flight either is there truly nothing to discard.
+@@ -551,10 +551,11 @@ func (q *Queue) DroppedTurns(team string, ws ids.WorkspaceID) ([]string, error)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	out := make([]string, 0, len(rec.Turns)-rec.Mark-1)
++	out := make([]string, 0, len(rec.Turns)-rec.Mark-1+len(rec.Unrecorded))
+ 	for _, t := range rec.Turns[rec.Mark+1:] {
+ 		out = append(out, t.Turn)
+ 	}
++	out = append(out, rec.Unrecorded...)
+ 	return out, nil
+ }
+ 
+diff --git a/queue/notkept_test.go b/queue/notkept_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd10e362a99114a46166b0b95f06cf67ebb7e636
+--- /dev/null
++++ b/queue/notkept_test.go
+@@ -0,0 +1,119 @@
++package queue
++
++import (
++	"errors"
++	"reflect"
++	"testing"
++
++	"github.com/staysup/agentbus/event"
++)
++
++// Adapted from Ahmed El Nashar's two reported cases in #262. These queue
++// checks use the real record and a controlled clock; the process-level
++// reproduction verifies the files a runner preserves or resets.
++func TestUnrecordedWorkPreventsPutAwayAndNeedsDiscard(t *testing.T) {
++	for name, changes := range map[string]*event.TurnChanges{
++		"unreadable checkpoint": {Error: "the workspace could not be read at the end"},
++		"refused upload":        {Isolated: true, From: "cp1", To: "cp2", Count: 1},
++	} {
++		t.Run(name, func(t *testing.T) {
++			r := newPutAwayRig(t, Result{Changeset: hexOf('1'), Checkpoint: "cp1"})
++			st, err := r.st.Applied(r.ws)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err := r.q.RegisterRecordOn(DefaultTeam, "workspace.applied", Action{Queue: KindPutAway}, "test/applied", 0); err != nil {
++				t.Fatal(err)
++			}
++			for _, e := range []event.Event{
++				{ID: "start_t2", Kind: event.TurnStarted, Session: string(r.ws), Workspace: string(r.ws), Turn: "t2"},
++				{ID: "changed_t2", Kind: event.TurnChanged, Session: string(r.ws), Turn: "t2", Changes: changes},
++				{ID: "apply_t1", Kind: event.WorkspaceApplied, Workspace: string(r.ws), Turn: st.Head(),
++					Applied: &event.Applied{Result: "applied", To: hexOf('1'), Turns: []string{st.Head()}}},
++			} {
++				e.Time = r.c.now()
++				if _, _, err := r.st.Append(e); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if n, err := r.fire(); err != nil || n != 1 {
++				t.Fatalf("put-away queued: %d, %v", n, err)
++			}
++			var id string
++			if err := r.q.db.QueryRow(`SELECT id FROM jobs WHERE kind = 'put_away'`).Scan(&id); err != nil {
++				t.Fatal(err)
++			}
++			r.c.add(quiet)
++			r.takeNone(t)
++			kept(t, r.q, id, KeptUnapplied)
++
++			// Discard now queues the real reset to the last applied checkpoint.
++			// Refresh the runner's presence after advancing the quiet clock.
++			if _, err := r.q.RunnerBeat(r.rn.ID, Beat{}); err != nil {
++				t.Fatal(err)
++			}
++			d, created, err := r.q.Discard(DefaultTeam, r.ws, conA, nil)
++			if err != nil || !created || d.Spec.Restore != "cp1" {
++				t.Fatalf("discard was not a real reset: %+v, created %v, %v", d.Spec, created, err)
++			}
++			if dropped, err := r.q.DroppedTurns(DefaultTeam, r.ws); err != nil || !reflect.DeepEqual(dropped, []string{"t2"}) {
++				t.Fatalf("dropped turns %v, %v", dropped, err)
++			}
++			j, a := take(t, r.q, r.rn)
++			if j.ID != d.ID {
++				t.Fatalf("took %s, want discard %s", j.ID, d.ID)
++			}
++			if _, _, err := r.q.Start(r.rn.ID, a.ID, a.Number, lease); err != nil {
++				t.Fatal(err)
++			}
++			if err := r.q.MarkDiscarded(DefaultTeam, d.ID, []string{"t2"}); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := r.q.End(r.rn.ID, a.ID, a.Number, Finish{Status: Finished}); err != nil {
++				t.Fatal(err)
++			}
++			r.record(t)
++			if _, _, err := r.q.Discard(DefaultTeam, r.ws, conA, nil); !errors.Is(err, ErrAllApplied) {
++				t.Fatalf("after the real reset, another discard: %v", err)
++			}
++			if n, err := r.fire(); err != nil || n != 1 {
++				t.Fatalf("discard did not queue cleanup: %d, %v", n, err)
++			}
++			r.c.add(quiet)
++			if j, _ := take(t, r.q, r.rn); j.Kind != KindPutAway {
++				t.Fatalf("settled copy was not put away: %s", j.Kind)
++			}
++		})
++	}
++}
++
++func TestForkPutAwayNeedsItsWorkRecorded(t *testing.T) {
++	r := newPutAwayRig(t, Result{Changeset: hexOf('1'), Checkpoint: "cp1"})
++	check := func(want string) {
++		t.Helper()
++		tx, err := r.q.db.Begin()
++		if err != nil {
++			t.Fatal(err)
++		}
++		why, err := r.q.putAwayWhy(tx, DefaultTeam, "put-away", r.ws, true, &Because{Seq: r.st.Last()})
++		if rollback := tx.Rollback(); rollback != nil {
++			t.Fatal(rollback)
++		}
++		if err != nil || why != want {
++			t.Fatalf("fork cleanup: %q, %v; want %q", why, err, want)
++		}
++	}
++	// A fork's recorded work need not be applied, as before.
++	check("")
++	for _, e := range []event.Event{
++		{ID: "s2", Kind: event.TurnStarted, Session: string(r.ws), Workspace: string(r.ws), Turn: "t2"},
++		{ID: "c2", Kind: event.TurnChanged, Session: string(r.ws), Turn: "t2",
++			Changes: &event.TurnChanges{Error: "the workspace could not be read at the end"}},
++	} {
++		e.Time = r.c.now()
++		if _, _, err := r.st.Append(e); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check(KeptUnapplied)
++}
+diff --git a/queue/putaway.go b/queue/putaway.go
+index 95735b0dedd51b334690d43fd9e348370709f146..fbce62ee8beffe4f8f4f561d15dcfa773aadd437 100644
+--- a/queue/putaway.go
++++ b/queue/putaway.go
+@@ -166,15 +166,18 @@ func (q *Queue) putAwayWhy(tx *sql.Tx, team, id string, ws ids.WorkspaceID, fork
+ 	if used {
+ 		return KeptUsed, nil
+ 	}
++	st, err := q.applied(ws)
++	if err != nil {
++		return KeptNoRecord, nil
++	}
++	if len(st.Unrecorded) > 0 {
++		return KeptUnapplied, nil
++	}
+ 	if fork {
+ 		// A workspace made from another's copy is never applied: its changes
+ 		// are in the record, so its copy holds nothing it must keep.
+ 		return "", nil
+ 	}
+-	st, err := q.applied(ws)
+-	if err != nil {
+-		return KeptNoRecord, nil
+-	}
+ 	if !st.Settled() {
+ 		return KeptUnapplied, nil
+ 	}
+diff --git a/settings/policy.go b/settings/policy.go
+index 7726b147d30a38e1babb04a5e8c336dccfb46e36..1f7a0a9db7e77a9d878a9599fa40c4f703734544 100644
+--- a/settings/policy.go
++++ b/settings/policy.go
+@@ -124,7 +124,7 @@ type AgentAPI struct {
+ // ([workspaces]). A pointer is a key left out; once read from a store each is
+ // set.
+ type Workspaces struct {
+-	PutAwayAfterMinutes *int `toml:"put_away_after_minutes" json:"put_away_after_minutes,omitempty" doc:"Minutes a copy whose work is all applied or discarded stays quiet before AgentBus puts it away by itself, in Copy and Sandbox alike. A copy with work not applied is never touched; the next turn makes a fresh copy. 0 is off. Absent in a PUT: 30."`
++	PutAwayAfterMinutes *int `toml:"put_away_after_minutes" json:"put_away_after_minutes,omitempty" doc:"Minutes a copy whose work is all applied or discarded stays quiet before AgentBus puts it away by itself, in Copy and Sandbox alike. A copy with work not applied, including work whose checkpoint or upload failed, is never touched; the next turn makes a fresh copy. 0 is off. Absent in a PUT: 30."`
+ }
+ 
+ // HistoryBudget is the share of the model's window own replay keeps a turn's
+diff --git a/store/applied.go b/store/applied.go
+index fe437616350ff32d44ff528c9d7bee1777980be3..32f2dfde1381e3f30aac369ffd9a95f39163a8ea 100644
+--- a/store/applied.go
++++ b/store/applied.go
+@@ -13,7 +13,7 @@ import (
+ // appliedSQL reads a workspace's events for Applied, oldest first: one read
+ // per kind, each through its index. A turn.changed belongs to the workspace
+ // its turn's turn.started names (resolvedWorkspace). Applied needs only that
+-// a turn.started is there, and four short fields of a turn.changed, so the
++// a turn.started is there, and a few short fields of a turn.changed, so the
+ // first is read without its data and the second reduced to those fields in
+ // SQLite. A turn.changed carries the turn's whole file list with diffs (up
+ // to 830 KiB each, 2026-11-28), and decoding it for every workspace on every
+@@ -23,7 +23,8 @@ const appliedSQL = `SELECT kind, time, data FROM (
+ 		WHERE e.kind = 'turn.started' AND COALESCE(NULLIF(json_extract(e.data, '$.workspace'), ''), e.session) = ?1
+ 	UNION ALL
+ 	SELECT c.seq, c.kind, c.time, json_object('turn', c.turn, 'changeset', json_extract(c.data, '$.changeset'),
+-			'checkpoint', json_extract(c.data, '$.checkpoint'), 'changes', json_object('to', json_extract(c.data, '$.changes.to')))
++			'checkpoint', json_extract(c.data, '$.checkpoint'), 'changes', json_object('to', json_extract(c.data, '$.changes.to'),
++				'from', json_extract(c.data, '$.changes.from'), 'error', json_extract(c.data, '$.changes.error')))
+ 		FROM (SELECT DISTINCT ts.session, ts.turn FROM events ts
+ 			WHERE ts.kind = 'turn.started' AND ` + resolvedWorkspace + ` = ?1) t
+ 		JOIN events c ON c.kind = 'turn.changed' AND c.session = t.session AND c.turn = t.turn
+@@ -70,6 +71,13 @@ func (s *Store) Applied(ws ids.WorkspaceID) (applied.State, error) {
+ 				cp = e.Changes.To
+ 			}
+ 			f.Changed(e.Turn, e.Changeset, cp)
++			if e.Changeset == "" && e.Changes != nil &&
++				(e.Changes.Error != "" || (e.Changes.From != "" && e.Changes.To != "")) {
++				// Unreadable end checkpoints and refused uploads both leave
++				// work only in the copy. Legacy Direct and bare change records
++				// have neither a copy checkpoint pair nor a read error.
++				f.NotKept(e.Turn)
++			}
+ 		case event.WorkspaceSnapshot:
+ 			if e.Snapshot != nil {
+ 				f.Restore(*e.Snapshot)
+diff --git a/store/notkept_test.go b/store/notkept_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b94d35ffa115bd063048e9cee679631d62770b1
+--- /dev/null
++++ b/store/notkept_test.go
+@@ -0,0 +1,74 @@
++package store
++
++import (
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++)
++
++// Both failures leave work only in the copy. This reads the actual record
++// shapes, including after control closes and reopens its database.
++func TestUnrecordedCopySurvivesRecordRestart(t *testing.T) {
++	for name, changes := range map[string]*event.TurnChanges{
++		"unreadable checkpoint": {Error: "the workspace could not be read at the end"},
++		"refused upload":        {Isolated: true, From: "cp1", To: "cp2", Count: 1},
++	} {
++		t.Run(name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "events.db")
++			s := open(t, path)
++			for _, e := range []event.Event{
++				{ID: "s1", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t1"},
++				{ID: "c1", Kind: event.TurnChanged, Session: "s1", Turn: "t1", Changeset: "cs1", Checkpoint: "cp1"},
++				{ID: "s2", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t2"},
++				{ID: "c2", Kind: event.TurnChanged, Session: "s1", Turn: "t2", Changes: changes},
++				{ID: "a1", Kind: event.WorkspaceApplied, Workspace: "ws1", Turn: "t1",
++					Applied: &event.Applied{Result: "applied", To: "cs1", Turns: []string{"t1"}}},
++			} {
++				e.Time = time.Now().UTC()
++				mustAppend(t, s, e)
++			}
++			if err := s.Close(); err != nil {
++				t.Fatal(err)
++			}
++			s = open(t, path)
++			check := func() {
++				t.Helper()
++				st, err := s.Applied("ws1")
++				if err != nil || st.Settled() || !reflect.DeepEqual(st.Unrecorded, []string{"t2"}) ||
++					st.Head() != "t1" || st.Mark != 0 {
++					t.Fatalf("copy after restart: %+v, %v", st, err)
++				}
++			}
++			check()
++			// A failed reset cannot claim that the copy was discarded.
++			mustAppend(t, s, event.Event{ID: "failed", Kind: event.WorkspaceFailed, Workspace: "ws1",
++				Failed: &event.Failed{Action: "discard", Error: "the copy could not be reset"}, Time: time.Now().UTC()})
++			check()
++			mustAppend(t, s, event.Event{ID: "discarded", Kind: event.WorkspaceDiscarded, Workspace: "ws1",
++				Discarded: &event.Discarded{ResetTo: "cp1", DroppedTurns: []string{"t2"}}, Time: time.Now().UTC()})
++			if st, err := s.Applied("ws1"); err != nil || !st.Settled() || len(st.Unrecorded) != 0 {
++				t.Fatalf("successful reset: %+v, %v", st, err)
++			}
++		})
++	}
++}
++
++func TestBareAndDirectChangesDoNotPinACopy(t *testing.T) {
++	for name, changes := range map[string]*event.TurnChanges{
++		"no change list": nil,
++		"direct":         {Count: 1, Files: []event.ChangedFile{{Path: "direct.txt", Change: "added"}}},
++		"empty":          {},
++	} {
++		t.Run(name, func(t *testing.T) {
++			s := newStore(t)
++			mustAppend(t, s, event.Event{ID: "s", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t1", Time: t0})
++			mustAppend(t, s, event.Event{ID: "c", Kind: event.TurnChanged, Session: "s1", Turn: "t1", Changes: changes, Time: t0})
++			if st, err := s.Applied("ws1"); err != nil || !st.Settled() || len(st.Unrecorded) != 0 {
++				t.Fatalf("non-copy change: %+v, %v", st, err)
++			}
++		})
++	}
++}
