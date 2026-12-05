@@ -1,0 +1,255 @@
+diff --git a/api/harnesses.go b/api/harnesses.go
+index bbe0085..31c55fd 100644
+--- a/api/harnesses.go
++++ b/api/harnesses.go
+@@ -23,13 +23,14 @@ const HarnessReportWait = 15 * time.Second
+ 
+ // Harness is one harness in GET /api/v0/harnesses.
+ type Harness struct {
+-	Name     string `json:"name" doc:"The harness, as an agent names it, such as claude or codex. Planned harnesses are listed too, with disabled set."`
+-	Label    string `json:"label" doc:"Its name for a screen, such as Claude Code."`
+-	Disabled bool   `json:"disabled,omitempty" doc:"True when no agent can be saved on it yet, as for a planned harness. It is not probed."`
+-	Found    bool   `json:"found" doc:"The binary is on the PATH of a runner seen in the last minute."`
+-	Version  string `json:"version,omitempty" doc:"From <bin> --version, on the first runner that found it (the newest seen). Absent when not found or not shaped like a version."`
+-	SignedIn *bool  `json:"signed_in,omitempty" doc:"Login on the same runner as a yes or no: true for yes, false for no, absent for unknown. Kept beside login through 0.6.x; it goes in 0.7.0."`
+-	Login    string `json:"login,omitempty" doc:"yes, no or unknown, on the same runner: runners[] says each runner's, with since and reason. Absent when not found."`
++	Name     string       `json:"name" doc:"The harness, as an agent names it, such as claude or codex. Planned harnesses are listed too, with disabled set."`
++	Label    string       `json:"label" doc:"Its name for a screen, such as Claude Code."`
++	Disabled bool         `json:"disabled,omitempty" doc:"True when no agent can be saved on it yet, as for a planned harness. It is not probed."`
++	Found    bool         `json:"found" doc:"The binary is on the PATH of a runner seen in the last minute."`
++	Version  string       `json:"version,omitempty" doc:"From <bin> --version, on the first runner that found it (the newest seen). Absent when not found or not shaped like a version."`
++	SignedIn *bool        `json:"signed_in,omitempty" doc:"Login on the same runner as a yes or no: true for yes, false for no, absent for unknown. Kept beside login through 0.6.x; it goes in 0.7.0."`
++	Login    string       `json:"login,omitempty" doc:"yes, no or unknown, on the same runner: runners[] says each runner's, with since and reason. Absent when not found."`
++	Setup    HarnessSetup `json:"setup" doc:"Setup guidance from the harness registry, shared by all machines. Read runners[] to learn which machine needs it; found on one machine says nothing about another. AgentBus does not run these commands."`
+ 	// Runners: what each runner reported of it.
+ 	Runners []RunnerHarness `json:"runners" doc:"What each runner seen in the last minute reported of this harness, newest seen first. Empty when none did."`
+ 	// Access lists every kind of access, in the order a form shows them.
+@@ -38,6 +39,24 @@ type Harness struct {
+ 	AlwaysOff []AlwaysOff `json:"always_off" doc:"What of the harness's own AgentBus turns off on every turn, in Direct, Copy and Sandbox alike. No setting changes it. Empty when it turns nothing off."`
+ }
+ 
++// HarnessSetup is registry guidance, not a machine's installed or login state.
++type HarnessSetup struct {
++	Product        string `json:"product" doc:"The product to install, from the harness registry."`
++	InstallCommand string `json:"install_command,omitempty" doc:"The vendor's install command, to run on the machine that needs the program. Absent when the registry supplies none."`
++	LoginCommand   string `json:"login_command,omitempty" doc:"The vendor's login command, to run on the machine that needs its own login. When the tool has no separate command, this runs the tool itself; follow its prompts. Present only when the harness offers enabled subscription access. An unknown login reading does not mean signed out."`
++}
++
++func harnessSetup(info harness.Info) HarnessSetup {
++	out := HarnessSetup{Product: info.Product, InstallCommand: info.Install}
++	if harness.Offers(info, harness.Subscription) {
++		out.LoginCommand = info.LoginCommand
++		if out.LoginCommand == "" {
++			out.LoginCommand = info.Name
++		}
++	}
++	return out
++}
++
+ // AlwaysOff is one thing of a harness's own that every turn has off.
+ type AlwaysOff struct {
+ 	What string `json:"what" doc:"What is off, in a few plain words, such as subagents."`
+@@ -92,7 +111,7 @@ func (a *API) listHarnesses(w http.ResponseWriter, r *http.Request) {
+ 	list := make([]Harness, 0, len(harness.All())+len(harness.Planned()))
+ 	for _, h := range harness.All() {
+ 		info := h.Info()
+-		ag := Harness{Name: info.Name, Label: info.Label, Access: accessOptions(info), Runners: []RunnerHarness{}, AlwaysOff: alwaysOff(info)}
++		ag := Harness{Name: info.Name, Label: info.Label, Setup: harnessSetup(info), Access: accessOptions(info), Runners: []RunnerHarness{}, AlwaysOff: alwaysOff(info)}
+ 		now := a.cfg.Now()
+ 		for _, rn := range runners {
+ 			for _, row := range rn.Caps.CLIs {
+@@ -114,7 +133,7 @@ func (a *API) listHarnesses(w http.ResponseWriter, r *http.Request) {
+ 		list = append(list, ag)
+ 	}
+ 	for _, p := range harness.Planned() {
+-		list = append(list, Harness{Name: p.Name, Label: p.Label, Disabled: true, Access: []AccessOption{}, Runners: []RunnerHarness{}, AlwaysOff: alwaysOff(p)})
++		list = append(list, Harness{Name: p.Name, Label: p.Label, Setup: harnessSetup(p), Disabled: true, Access: []AccessOption{}, Runners: []RunnerHarness{}, AlwaysOff: alwaysOff(p)})
+ 	}
+ 	writeJSON(w, http.StatusOK, HarnessList{list})
+ }
+diff --git a/api/harnesses_test.go b/api/harnesses_test.go
+index 88e8397..7045ad4 100644
+--- a/api/harnesses_test.go
++++ b/api/harnesses_test.go
+@@ -8,6 +8,51 @@ import (
+ 	"github.com/staysup/agentbus/harness"
+ )
+ 
++// Setup exists before any runner enrolls: it describes the product, never
++// guesses which machine has installed or logged into it.
++func TestHarnessesSetupWithoutRunners(t *testing.T) {
++	e := newEnv(t)
++	raw := check(t, loadSpec(t), e, "GET", "/api/v0/harnesses", "", true, 200)
++	var list HarnessList
++	if err := json.Unmarshal(raw, &list); err != nil {
++		t.Fatal(err)
++	}
++	for _, got := range list.Harnesses {
++		h, ok := harness.Get(got.Name)
++		if !ok {
++			continue // Planned harnesses need no runnable registry entry.
++		}
++		info := h.Info()
++		if got.Setup.Product != info.Product || got.Setup.InstallCommand != info.Install {
++			t.Errorf("%s setup %+v does not describe the registry's product and install", got.Name, got.Setup)
++		}
++		if got.Found || got.Login != "" || got.SignedIn != nil || len(got.Runners) != 0 {
++			t.Errorf("%s invented a machine reading: %+v", got.Name, got)
++		}
++	}
++}
++
++func TestHarnessSetupLogin(t *testing.T) {
++	for _, tt := range []struct {
++		name    string
++		access  []harness.Access
++		command string
++		want    string
++	}{
++		{"explicit command", []harness.Access{{Kind: harness.Subscription}}, "tool auth login", "tool auth login"},
++		{"tool prompts", []harness.Access{{Kind: harness.Subscription}}, "", "tool"},
++		{"disabled own login", []harness.Access{{Kind: harness.Subscription, Disabled: true}}, "tool auth login", ""},
++		{"no own login", []harness.Access{{Kind: harness.None}}, "", ""},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			got := harnessSetup(harness.Info{Name: "tool", Access: tt.access, LoginCommand: tt.command})
++			if got.LoginCommand != tt.want {
++				t.Errorf("login_command %q, want %q", got.LoginCommand, tt.want)
++			}
++		})
++	}
++}
++
+ // GET /api/v0/harnesses lists, for each harness, what it turns off on every
+ // turn, from the registry as data: a list on every harness, empty when it
+ // turns nothing off, agy's saying it cannot, and codex's apps and plugins
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..91501a7 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -735,9 +735,11 @@ var routes = slices.Concat([]route{
+ 		serve:   (*API).removeTool},
+ 	{method: "GET", path: "/api/v0/harnesses", op: "listHarnesses", action: run.ActRead,
+ 		tag:     "Agents",
+-		summary: "List harnesses",
++		summary: "List harnesses and their setup guidance",
+ 		doc: "The harnesses an agent can run on: whether a runner finds each, its version, whether it is logged in there (yes, no or unknown), " +
+-			"and the access and models each offers, for a form that saves an agent. Each also lists what of its own AgentBus turns off on every turn, in every mode, " +
++			"and the access and models each offers, for a form that saves an agent. Setup gives the registry's product, install command and own-login command once per harness; " +
++			"these are guidance to use on the machine that needs them, never executed by this API. Read runners[] for each machine: a healthy one does not make another ready, " +
++			"and unknown login does not mean signed out. Each also lists what of its own AgentBus turns off on every turn, in every mode, " +
+ 			"and says which of those it cannot turn off. Each runner probes its own machine when it starts " +
+ 			"and once a minute after, and reports it; this service never runs an agent's program to answer. " +
+ 			"Just after a runner starts, the answer waits for its first report, up to 15 seconds.",
+diff --git a/cmd/agentbus/setup_xprocess_integration_test.go b/cmd/agentbus/setup_xprocess_integration_test.go
+new file mode 100644
+index 0000000..4e790a9
+--- /dev/null
++++ b/cmd/agentbus/setup_xprocess_integration_test.go
+@@ -0,0 +1,106 @@
++//go:build integration
++
++package main
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/api"
++	"github.com/staysup/agentbus/queue"
++)
++
++// A healthy machine must not hide a missing program on another machine.
++// Both reports come from separate runner processes probing actual fake CLIs;
++// setup is shared registry guidance, never a replacement for those reports.
++func TestXProcHarnessSetup(t *testing.T) {
++	_, list := startSetupRunners(t)
++	got := make(map[string]api.Harness)
++	for _, h := range list.Harnesses {
++		got[h.Name] = h
++	}
++	for _, name := range []string{"claude", "codex", "agy"} {
++		if len(got[name].Runners) != 2 {
++			t.Fatalf("%s: want both machine reports, got %+v", name, got[name].Runners)
++		}
++		names := make(map[string]bool)
++		for _, r := range got[name].Runners {
++			names[r.Name] = true
++		}
++		if !names["setup-healthy"] || !names["setup-missing"] {
++			t.Fatalf("%s: missing a named machine report: %+v", name, got[name].Runners)
++		}
++	}
++	claude := got["claude"]
++	if !claude.Found || claude.Setup.Product != "Claude Code" || claude.Setup.InstallCommand == "" || claude.Setup.LoginCommand != "claude auth login" {
++		t.Fatalf("claude setup or aggregate found: %+v", claude)
++	}
++	machines := make(map[string]api.RunnerHarness)
++	for _, r := range claude.Runners {
++		machines[r.Name] = r
++	}
++	healthy := machines["setup-healthy"]
++	if !healthy.Found || healthy.Login != "yes" || healthy.SignedIn == nil || !*healthy.SignedIn {
++		t.Errorf("healthy machine: %+v", healthy)
++	}
++	missing := machines["setup-missing"]
++	if missing.Found || missing.Login != "unknown" || missing.Reason != queue.ReasonNotInstalled || missing.SignedIn != nil {
++		t.Errorf("missing machine hidden by healthy one: %+v", missing)
++	}
++	for _, r := range got["codex"].Runners {
++		if r.Name == "setup-healthy" && (!r.Found || r.Login != "no" || r.SignedIn == nil || *r.SignedIn) {
++			t.Errorf("signed-out machine: %+v", r)
++		}
++	}
++	agy := got["agy"]
++	if agy.Setup.LoginCommand != "agy" {
++		t.Errorf("default login must run the tool and follow its prompts: %+v", agy.Setup)
++	}
++	for _, r := range agy.Runners {
++		if !r.Found || r.Login != "unknown" || r.Reason != queue.ReasonNoStatusCommand || r.SignedIn != nil {
++			t.Errorf("unknown login must stay unknown: %+v", r)
++		}
++	}
++	if got["opencode"].Setup.LoginCommand != "" {
++		t.Error("disabled subscription access offered a login command")
++	}
++	if s := got["shell"].Setup; s.InstallCommand != "" || s.LoginCommand != "" {
++		t.Errorf("shell must not invent installation or login commands: %+v", s)
++	}
++}
++
++func startSetupRunners(t *testing.T) (*xproc, api.HarnessList) {
++	t.Helper()
++	x := startServer(t)
++	// Replace, rather than extend, PATH: the person's installed tools must
++	// not make the missing-machine case pass or run real login probes.
++	x.setAgentEnv("PATH="+fakeAgentOnlyDir(t, "claude", "codex", "agy"),
++		"AGENTBUS_FAKE_AUTH_EXIT=0", "AGENTBUS_FAKE_LOGIN_EXIT=1", "AGENTBUS_FAKE_VERSION=2.1.333")
++	x.startRunner(x.base, "setup-healthy")
++	x.setAgentEnv("PATH=" + fakeAgentOnlyDir(t, "agy"))
++	x.startRunner(x.base, "setup-missing")
++	waitForN(t, "both setup reports on control", 45*time.Second, func() bool {
++		for _, name := range []string{"setup-healthy", "setup-missing"} {
++			r, ok := x.runnerNamed(name)
++			if !ok || r.ReportedAt == nil || len(r.Harnesses) == 0 {
++				return false
++			}
++		}
++		return true
++	})
++	code, raw := x.get("/api/v0/harnesses")
++	if code != 200 {
++		t.Fatalf("GET harnesses: %d %s", code, raw)
++	}
++	// The status probe prints account fields; only the reading may escape.
++	if strings.Contains(string(raw), "someone@example.com") || strings.Contains(string(raw), fakeSubscription) {
++		t.Fatal("harness setup exposed a credential or account")
++	}
++	var list api.HarnessList
++	if err := json.Unmarshal(raw, &list); err != nil {
++		t.Fatal(err)
++	}
++	return x, list
++}

@@ -1,0 +1,87 @@
+//go:build integration
+
+package main
+
+// Private diagnostic payload, injected into cmd/agentbus only by the CI
+// carrier. Python and this external client are not AgentBus dependencies.
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestXProcHarnessSetupDemo(t *testing.T) {
+	script := os.Getenv("AGENTBUS_SETUP_DEMO")
+	if script == "" {
+		t.Fatal("AGENTBUS_SETUP_DEMO must name the external read-only demo")
+	}
+	x, _ := startSetupRunners(t)
+	cmd := exec.Command("python3", script, "--server", x.base)
+	cmd.Env = append(os.Environ(), "AGENTBUS_TOKEN="+x.tok)
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("setup demo failed: %v", err)
+	}
+	if strings.Contains(string(raw), x.tok) || strings.Contains(string(raw), fakeSubscription) || strings.Contains(string(raw), "someone@example.com") {
+		t.Fatal("setup demo exposed a credential or account")
+	}
+	var out struct {
+		Harnesses []struct {
+			Name  string
+			Found bool
+			Setup struct {
+				Product string
+				Install string `json:"install_command"`
+				Login   string `json:"login_command"`
+			}
+			Runners []struct {
+				Name     string
+				Found    bool
+				Login    string
+				Reason   string
+				Guidance *struct {
+					Action  string
+					Command string
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal("demo did not return JSON")
+	}
+	var healthy, missing, signedOut, unknown int
+	for _, h := range out.Harnesses {
+		for _, r := range h.Runners {
+			switch {
+			case h.Name == "claude" && r.Name == "setup-healthy":
+				if !h.Found || !r.Found || r.Login != "yes" || r.Guidance != nil {
+					t.Fatal("healthy machine has incorrect setup guidance")
+				}
+				healthy++
+			case h.Name == "claude" && r.Name == "setup-missing":
+				if !h.Found || r.Found || r.Login != "unknown" || r.Reason != "not_installed" || r.Guidance == nil ||
+					r.Guidance.Action != "install" || r.Guidance.Command == "" || r.Guidance.Command != h.Setup.Install {
+					t.Fatal("healthy aggregate hid the missing machine")
+				}
+				missing++
+			case h.Name == "codex" && r.Name == "setup-healthy":
+				if r.Login != "no" || r.Guidance == nil || r.Guidance.Action != "login" || r.Guidance.Command != "codex login" {
+					t.Fatal("signed-out machine lacks registry login guidance")
+				}
+				signedOut++
+			case h.Name == "agy":
+				if !r.Found || r.Login != "unknown" || r.Reason != "no_status_command" || h.Setup.Login != "agy" ||
+					r.Guidance == nil || r.Guidance.Action != "check" || r.Guidance.Command != "" {
+					t.Fatal("unknown login was changed into signed-out guidance")
+				}
+				unknown++
+			}
+		}
+	}
+	if healthy != 1 || missing != 1 || signedOut != 1 || unknown != 2 {
+		t.Fatalf("missing cases: healthy=%d missing=%d signedOut=%d unknown=%d", healthy, missing, signedOut, unknown)
+	}
+	t.Logf("read-only client against control and two runner processes:\n%s", raw)
+}

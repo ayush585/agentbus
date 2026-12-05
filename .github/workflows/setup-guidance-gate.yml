@@ -1,0 +1,165 @@
+name: Harness setup guidance Linux verification
+
+on:
+  push:
+    branches: [codex/57-setup-guidance-ci]
+    paths:
+      - .github/workflows/setup-guidance-gate.yml
+      - tools/setup-guidance-ci/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-guidance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      EXPECTED_TREE: 05bc9348dcd10dac0b718f240b52fefe522343f9
+      PATCH_SHA256: fdc6b11f1fac30d33d159ac56b9eb6c9dda13965386bc0b719c2c4db15782bbe
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      EVIDENCE: ${{ github.workspace }}/setup-guidance-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Reconstruct exact core and separate diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          payload="$GITHUB_WORKSPACE/tools/setup-guidance-ci"
+          printf '%s  %s\n' "$PATCH_SHA256" "$payload/candidate.patch" | sha256sum --check
+          candidate="$RUNNER_TEMP/setup-candidate"
+          baseline="$RUNNER_TEMP/setup-baseline"
+          demo="$RUNNER_TEMP/setup-demo"
+          for checkout in "$candidate" "$baseline" "$demo"; do
+            git -c core.autocrlf=false worktree add --detach "$checkout" "$BASE_SHA"
+          done
+          for checkout in "$candidate" "$demo"; do
+            git -C "$checkout" apply --index "$payload/candidate.patch"
+            test "$(git -C "$checkout" write-tree)" = "$EXPECTED_TREE"
+            git -C "$checkout" diff --exit-code
+          done
+          cp "$payload/setup_contract_baseline_test.go.txt" "$baseline/api/setup_contract_baseline_test.go"
+          cp "$payload/setup_contract_baseline_test.go.txt" "$demo/api/setup_contract_baseline_test.go"
+          cp "$payload/setup_demo_integration_test.go.txt" "$demo/cmd/agentbus/setup_demo_integration_test.go"
+          test -z "$(gofmt -l "$baseline/api/setup_contract_baseline_test.go" "$demo/cmd/agentbus/setup_demo_integration_test.go")"
+          {
+            printf 'carrier=%s\nbase=%s\ncore_tree=%s\npatch_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$EXPECTED_TREE" "$PATCH_SHA256"
+            printf 'Demo and baseline tests injected in separate diagnostic worktrees; core gate has no injected payload.\n'
+            sha256sum "$payload"/*
+            go version
+            go env GOOS GOARCH CGO_ENABLED GOTOOLCHAIN
+            uname -a
+          } | tee "$EVIDENCE/provenance.log"
+
+      - name: Confirm main omits setup guidance
+        working-directory: ${{ runner.temp }}/setup-baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -tags integration -timeout 3m -count=1 -v -run '^TestHarnessSetupPublicContract$' ./api 2>&1 | tee "$EVIDENCE/baseline.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/baseline-exit-code.txt"
+          test "$status" -eq 1
+          grep -q 'SETUP_METADATA_MISSING: claude' "$EVIDENCE/baseline.log"
+          if grep -q 'WARNING: DATA RACE' "$EVIDENCE/baseline.log"; then exit 1; fi
+
+      - name: Focused core and separate runner checks three times
+        id: focused
+        working-directory: ${{ runner.temp }}/setup-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -tags integration -timeout 10m -count=3 -v -run '^Test(HarnessesSetupWithoutRunners|HarnessSetupLogin|XProcHarnessSetup)$' ./api ./cmd/agentbus 2>&1 | tee "$EVIDENCE/focused.log"
+
+      - name: Read-only client unit checks
+        working-directory: tools/setup-guidance-ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v test_setup_guidance 2>&1 | tee "$EVIDENCE/python-tests.log"
+
+      - name: Read-only client against real control and two runners
+        working-directory: ${{ runner.temp }}/setup-demo
+        env:
+          AGENTBUS_SETUP_DEMO: ${{ github.workspace }}/tools/setup-guidance-ci/setup_guidance.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -tags integration -timeout 5m -count=1 -v -run '^Test(HarnessSetupPublicContract|XProcHarnessSetupDemo)$' ./api ./cmd/agentbus 2>&1 | tee "$EVIDENCE/demo.log"
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+
+      - name: Full exact core make gate
+        id: gate
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/setup-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/candidate-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/candidate-exit-code.txt"
+          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Confirm source unchanged and run binary
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/setup-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          ./agentbus version | tee "$EVIDENCE/version.log"
+
+      - name: Compare unchanged main after a gate failure
+        if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/setup-gate-baseline"
+          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
+          cd "$baseline"
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/baseline-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/baseline-gate-exit-code.txt"
+          exit "$status"
+
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: setup-guidance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Require passing core gate
+        if: ${{ always() && !cancelled() }}
+        env:
+          CANDIDATE_EXIT: ${{ steps.gate.outputs.exit_code }}
+        shell: bash
+        run: test "$CANDIDATE_EXIT" = 0
