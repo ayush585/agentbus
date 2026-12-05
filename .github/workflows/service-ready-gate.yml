@@ -1,0 +1,78 @@
+name: Service readiness shutdown Linux gate
+
+on:
+  push:
+    branches: [codex/service-ready-gate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: service-ready-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      SOURCE_REVISION: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      SOURCE_TREE: a537652960c5c3c78ac2a68af569c127b3bdcd17
+      PATCH_SHA256: be76ee49424a4fbf87fb8ab64861c781b4e0b9c388e2c1693abbbddc9a2c6e7c
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/service-ready-gate-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct the exact reviewed source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/service-ready-gate-ci/source.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$SOURCE_REVISION"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/service-ready-gate" "$SOURCE_REVISION"
+          git -C "$RUNNER_TEMP/service-ready-gate" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/service-ready-gate" write-tree)" = "$SOURCE_TREE"
+          git -C "$RUNNER_TEMP/service-ready-gate" diff --exit-code
+          {
+            printf 'carrier=%s\nsource=%s\nsource_tree=%s\npatch_sha256=%s\n' \
+              "$GITHUB_SHA" "$SOURCE_REVISION" "$SOURCE_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Run the ordinary full make gate on the same tree
+        working-directory: ${{ runner.temp }}/service-ready-gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-started.txt"
+          set +e
+          make gate > "$LOGS/gate.log" 2>&1
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/gate.exit"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-ended.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$SOURCE_TREE"
+          printf '%s\n' "$(git write-tree)" > "$LOGS/post-gate-tree.txt"
+          test "$code" -eq 0
+          ./agentbus version > "$LOGS/built-version.txt"
+          sha256sum ./agentbus > "$LOGS/built-binary.sha256"
+      - name: Preserve final evidence including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: service-ready-gate-final-${{ github.run_id }}
+          path: service-ready-gate-logs
+          if-no-files-found: error
