@@ -33,6 +33,7 @@ mkdir -p "$OUT/client"
 git -C "$WORK/cockpit" write-tree > "$OUT/client/tree.txt"
 # The CLI drives the real browser. The client never receives synthetic API data.
 npx --yes --package @playwright/cli@0.1.25 playwright-cli --version > "$OUT/client/playwright-version.txt"
+npx --yes --package playwright@1.66.0-alpha-2026-11-18 playwright install ffmpeg > "$OUT/client/video-setup.log" 2>&1
 mkdir -p "$WORK/bin"
 for build in main patched; do
   source="$WORK/$build"

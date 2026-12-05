@@ -59,7 +59,7 @@ for build in ("main", "patched"):
     with tempfile.TemporaryDirectory(prefix="retry-client-private-") as temp:
         private = Path(temp)
         cfg = private / "browser.json"
-        cfg.write_text(json.dumps({"browser": {"launchOptions": {"headless": True},
+        cfg.write_text(json.dumps({"browser": {"launchOptions": {"headless": os.getenv("RETRY_DEMO_HEADED") != "1"},
             "contextOptions": {"viewport": {"width": 1440, "height": 900}, "timezoneId": "Asia/Kolkata"}}}))
 
         def pw(*args, save=None, timeout=60):
@@ -69,6 +69,8 @@ for build in ("main", "patched"):
             if save:
                 (evidence / save).write_text(result.stdout)
             if result.returncode or "### Error" in result.stdout:
+                safe = result.stdout.replace(connection["token"], "[redacted]")
+                (evidence / ("browser-" + args[0] + "-error.txt")).write_text(safe)
                 # Do not echo command arguments: a sign-in command contains the
                 # throwaway control credential.
                 raise RuntimeError(f"browser command {args[0]} failed (see saved evidence if available)")
@@ -101,7 +103,13 @@ for build in ("main", "patched"):
                         document.body.append(b); document.body.style.paddingTop='48px';
                     }, """ + json.dumps(caption) + """);
                 }""")
-                pw("video-start", str(evidence / "demo.webm"), "--size=1440x900")
+                recording = False
+                try:
+                    pw("video-start", str(evidence / "demo.webm"), "--size=1440x900")
+                    recording = True
+                except RuntimeError:
+                    # Screenshots and actual API evidence remain required.
+                    (evidence / "VIDEO-UNAVAILABLE.txt").write_text("See browser-video-start-error.txt. Paired screenshots are the capture fallback.\n")
                 (private / "ready").write_text("ready")
                 waiting = wait_file(evidence / "waiting.json", proc)
                 for phase in ("waiting", "running", "finished"):
@@ -124,13 +132,27 @@ for build in ("main", "patched"):
                         return await row.innerText();
                     }""".replace("SELECTOR", json.dumps(selector))
                     pw("run-code", code, save=phase + "-visible.txt")
+                    if build == "patched":
+                        expected = [observation["turn"]["retry"]["not_before"]]
+                        if phase != "waiting":
+                            expected.insert(0, observation["turn"]["started" if phase == "running" else "ended"])
+                        pw("run-code", """async page => {
+                            const row=page.locator(SELECTOR).last();
+                            const got=await row.locator('time').evaluateAll(nodes => nodes.map(n=>n.getAttribute('datetime')));
+                            if(JSON.stringify(got)!==JSON.stringify(EXPECTED)) throw new Error('Rendered times differ from actual API response');
+                            return got;
+                        }""".replace("SELECTOR", json.dumps(selector)).replace("EXPECTED", json.dumps(expected)),
+                            save=phase + "-rendered-times.txt")
                     pw("snapshot", save=phase + ".snapshot.txt")
                     pw("screenshot", "--filename=" + str(evidence / (phase + ".png")))
                     time.sleep(3)
                     if phase == "running":
                         (private / "finish").write_text("finish")
-                pw("console", "error", save="console-errors.txt")
-                pw("video-stop", save="video.txt")
+                console = pw("console", "error", save="console-errors.txt")
+                if not re.search(r"Errors: 0\b", console):
+                    raise RuntimeError("browser console contains errors; inspect console-errors.txt")
+                if recording:
+                    pw("video-stop", save="video.txt")
                 (private / "done").write_text("done")
                 if proc.wait(timeout=30) != 0:
                     raise RuntimeError(f"{build} real-process assertions failed")
@@ -191,7 +213,10 @@ for phase in ("waiting", "running", "finished"):
     parts += ['</section>']
 parts += ['<h2>Uncut browser recordings</h2><section>']
 for build in ("main", "patched"):
-    parts += [f'<div><h3>{build}</h3><video controls src="{build}/demo.webm"></video></div>']
+    parts += [f'<div><h3>{build}</h3>']
+    parts += [f'<video controls src="{build}/demo.webm"></video>' if (out/build/"demo.webm").exists()
+              else f'<p>Recording unavailable; use the actual screenshots above. See {build}/VIDEO-UNAVAILABLE.txt.</p>']
+    parts += ['</div>']
 parts += ['</section>']
 (out / "index.html").write_text("\n".join(parts))
 print("Verified: same retry queued → running → finished on both builds; actual screenshots and videos saved.")
