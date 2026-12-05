@@ -1,0 +1,68 @@
+name: Retry visibility gate baseline diagnosis
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/retry-client-demo-ci]
+    paths: [.github/workflows/retry-gate-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [main, patched]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reproduce failing gate cases on the exact paired trees
+        env:
+          VARIANT: ${{ matrix.variant }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir diagnostic
+          git worktree add --detach "$RUNNER_TEMP/diagnostic-core" 2af2b56eecb68052a6544989c189bd77c61a2293 || exit 2
+          cd "$RUNNER_TEMP/diagnostic-core"
+          if [[ "$VARIANT" == patched ]]; then
+            git apply --index "$GITHUB_WORKSPACE/tools/retry-client-demo/core.patch" || exit 2
+            test "$(git write-tree)" = 752ccdd3eaf4ccbffa6b4e6cb1d30b396b09314e || exit 2
+          fi
+          output="$GITHUB_WORKSPACE/diagnostic"
+          git write-tree > "$output/tree.txt"
+          go version > "$output/go.txt"
+          go env GOOS GOARCH CGO_ENABLED >> "$output/go.txt"
+          go test -count=1 -v ./tools/releasecheck > "$output/releasecheck.log" 2>&1
+          release_exit=$?
+          printf '%s\n' "$release_exit" > "$output/releasecheck.exit"
+          go test -race -tags integration -count=1 -timeout=10m -v \
+            -run '^(TestXProcWorkspaceActionsAnswerAtOnce|TestXProcCloseRebuildPreservesBase|TestXProcStopWhileTheCopyIsMade|TestXProcUpdateDuringATurn|TestUpdateFromFolderCleanThenApply|TestUpdateFromFolderConflictChangesNothing|TestMergeLeavesMarkersThenApply)$' \
+            ./cmd/agentbus > "$output/process.log" 2>&1
+          process_exit=$?
+          printf '%s\n' "$process_exit" > "$output/process.exit"
+          focused_exit=0
+          if [[ "$VARIANT" == patched ]]; then
+            go test -race -tags integration -count=3 -timeout=5m -v \
+              -run '^(TestTurnRetryVisibility|TestTurnRetrySchema|TestXProcTurnRetryVisibility)$' \
+              ./api ./cmd/agentbus > "$output/retry-focused.log" 2>&1
+            focused_exit=$?
+            printf '%s\n' "$focused_exit" > "$output/retry-focused.exit"
+          fi
+          git diff --exit-code > "$output/unstaged.diff" || exit 2
+          git write-tree > "$output/post-tree.txt"
+          if (( release_exit || process_exit || focused_exit )); then exit 1; fi
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retry-gate-diagnostic-${{ matrix.variant }}-${{ github.run_id }}
+          path: diagnostic
+          if-no-files-found: error
+          retention-days: 14

@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   demo:
-    if: github.repository == 'ayush585/agentbus'
+    if: github.repository == 'ayush585/agentbus' && !contains(github.event.head_commit.message, 'diagnostic-only')
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
