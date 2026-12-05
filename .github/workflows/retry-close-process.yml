@@ -16,6 +16,8 @@ jobs:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
       EXPECTED_TREE: 84612e90c273ec7fc6b6e591916d0ca58cc82c10
       PATCH_SHA256: 66b1593755e95f4820c6191fac2363294783144641d196e340e2c99034069870
+      REGRESSION_TREE: 1f6fcfba8ce1a5847bf0a794b7cefbf700b34eab
+      REGRESSION_PATCH_SHA256: 543591f832110b5c0b0f0113f5e0b185786f4581cc4830d1d45dc9eaf7ba3ea4
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       LOGS: ${{ github.workspace }}/retry-close-logs
@@ -60,6 +62,29 @@ jobs:
           git diff --exit-code
           test "$(git write-tree)" = "$EXPECTED_TREE"
           python3 "$GITHUB_WORKSPACE/tools/retry-close-ci/check.py" "$LOGS"
+      - name: Capture the preserved failing regression once
+        shell: bash
+        run: |
+          set -euo pipefail
+          patch="$GITHUB_WORKSPACE/tools/retry-close-ci/regression.patch"
+          printf '%s  %s\n' "$REGRESSION_PATCH_SHA256" "$patch" | sha256sum --check
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/retry-close-regression" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/retry-close-regression" apply --index "$patch"
+          cd "$RUNNER_TEMP/retry-close-regression"
+          test "$(git write-tree)" = "$REGRESSION_TREE"
+          git diff --exit-code
+          mkdir -p "$LOGS/regression"
+          printf 'regression_tree=%s\npatch_sha256=%s\n' "$REGRESSION_TREE" "$REGRESSION_PATCH_SHA256" > "$LOGS/regression/provenance.txt"
+          set +e
+          go test -json -race -tags integration -count=1 -timeout=4m \
+            -run '^TestXProcDelayedRetryAfterClose$' ./cmd/agentbus \
+            > "$LOGS/regression/focused.jsonl" 2> "$LOGS/regression/focused.stderr"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/regression/focused.exit"
+          git diff --exit-code
+          test "$(git write-tree)" = "$REGRESSION_TREE"
+          python3 "$GITHUB_WORKSPACE/tools/retry-close-ci/check.py" "$LOGS/regression" --regression
       - name: Preserve evidence including unexpected failures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
