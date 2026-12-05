@@ -1,3 +1,17 @@
+# Current run: refusal recovery semantics
+
+The full gate for production tree b777e33 passed in run 47464189685.
+This follow-up reconstructs the SAME production tree, adds only the pinned
+queue diagnostic test, and runs it three times under the race detector.
+It also runs current main's done-delivery tests unchanged, three times.
+The old full-gate workflow is preserved in commit 0720c07771c67efd3b8f9f22c82443a3c2f03037.
+
+The owed-notice assertion may fail; CI preserves its actual exit status.
+This is investigation evidence, not a production fix or a replacement gate.
+The existing PR branch and upstream remain unchanged.
+
+---
+
 # Fork-only validation for PR #154
 
 This branch carries CI infrastructure, not the PR update. Push only to

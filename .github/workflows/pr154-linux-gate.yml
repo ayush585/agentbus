@@ -1,4 +1,4 @@
-name: PR 154 Linux gate
+name: PR154 refusal recovery semantics
 
 on:
   push:
@@ -7,128 +7,76 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: pr154-linux-gate-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
-  gate:
+  semantics:
     if: github.repository == 'ayush585/agentbus'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 15
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
       EXPECTED_TREE: b777e33d5b4690f9e100b8d249d36dfc03b2b0e0
       PATCH_SHA256: b841b2d1bb4530c3c21d9cf0216a7cd22b13e047a9296cf4ac259a2107ba7cb5
+      TEST_SHA256: 58e28b46e1f413e892b89128a3a52ff9ba804fe92254d480ac70b76e4488d726
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
-      GATE_LOG_DIR: ${{ github.workspace }}/pr154-gate-logs
+      EVIDENCE: ${{ github.workspace }}/refusal-evidence
     steps:
-      # Same checkout and Go setup pins as upstream's CI.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          persist-credentials: false
           fetch-depth: 0
-
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Reconstruct the exact candidate tree
-        id: prepare
+      - name: Pin production trees and diagnostic source
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$GATE_LOG_DIR"
+          mkdir -p "$EVIDENCE"
           patch="$GITHUB_WORKSPACE/tools/pr154-ci/candidate.patch"
+          diagnostic="$GITHUB_WORKSPACE/tools/pr154-ci/refused_semantics_test.go.txt"
           printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
-          candidate="$RUNNER_TEMP/agentbus-pr154-candidate"
-          git -c core.autocrlf=false worktree add --detach "$candidate" "$BASE_SHA"
-          git -C "$candidate" apply --index "$patch"
-          actual_tree=$(git -C "$candidate" write-tree)
-          test "$actual_tree" = "$EXPECTED_TREE"
-          git -C "$candidate" diff --exit-code
+          printf '%s  %s\n' "$TEST_SHA256" "$diagnostic" | sha256sum --check
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/main-control" "$BASE_SHA"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/pr154" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/pr154" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/pr154" write-tree)" = "$EXPECTED_TREE"
+          git -C "$RUNNER_TEMP/pr154" diff --exit-code
+          cp "$diagnostic" "$RUNNER_TEMP/pr154/queue/refused_semantics_test.go"
           {
-            printf 'carrier_commit=%s\n' "$GITHUB_SHA"
-            printf 'base_commit=%s\ncandidate_tree=%s\npatch_sha256=%s\n' "$BASE_SHA" "$actual_tree" "$PATCH_SHA256"
-            date -u
-            uname -a
+            printf 'carrier=%s\nmain=%s\npr154_production_tree=%s\ndiagnostic_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$EXPECTED_TREE" "$TEST_SHA256"
             go version
-            go env GOOS GOARCH CGO_ENABLED GOTOOLCHAIN
-            gcc --version
-            make --version
-          } | tee "$GATE_LOG_DIR/provenance.log"
-          printf 'Validated candidate tree `%s` on base `%s`.\n' "$actual_tree" "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Candidate make gate
-        id: candidate
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/agentbus-pr154-candidate
-        shell: bash
-        run: |
-          set +e
-          make gate 2>&1 | tee "$GATE_LOG_DIR/candidate-gate.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          printf '%s\n' "$status" > "$GATE_LOG_DIR/candidate-exit-code.txt"
-          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
-          printf 'Candidate `make gate` exit code: **%s**.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-
-      - name: Check source stayed unchanged
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/agentbus-pr154-candidate
+            uname -a
+          } | tee "$EVIDENCE/provenance.log"
+      - name: Current main done delivery contract
+        working-directory: ${{ runner.temp }}/main-control
         shell: bash
         run: |
           set -euo pipefail
-          git diff --exit-code
-          test "$(git write-tree)" = "$EXPECTED_TREE"
-
-      - name: Run the built candidate
-        if: ${{ !cancelled() && steps.candidate.outputs.exit_code == '0' }}
-        working-directory: ${{ runner.temp }}/agentbus-pr154-candidate
-        shell: bash
-        run: ./agentbus version | tee "$GATE_LOG_DIR/candidate-version.log"
-
-      - name: Base make gate on the same runner after a candidate failure
-        id: baseline
-        if: ${{ !cancelled() && steps.candidate.outputs.exit_code != '' && steps.candidate.outputs.exit_code != '0' }}
-        continue-on-error: true
+          go test -race -run '^TestDone' -count=3 -v ./queue 2>&1 | tee "$EVIDENCE/main-done-contract.log"
+      - name: PR154 failure injection and owed notice regression
+        working-directory: ${{ runner.temp }}/pr154
         shell: bash
         run: |
           set -euo pipefail
-          baseline="$RUNNER_TEMP/agentbus-pr154-baseline"
-          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
-          cd "$baseline"
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          git diff --exit-code
+          test -z "$(gofmt -l queue/refused_semantics_test.go)"
+          go vet ./queue
           set +e
-          make gate 2>&1 | tee "$GATE_LOG_DIR/baseline-gate.log"
-          status=${PIPESTATUS[0]}
+          go test -race -run '^Test(RefusalDiagnostic|RefusalOwed|RefusedDeliveryRetries)' -count=3 -json ./queue > "$EVIDENCE/semantics.json" 2>&1
+          status=$?
           set -e
-          printf '%s\n' "$status" > "$GATE_LOG_DIR/baseline-exit-code.txt"
-          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
-          printf 'Base `make gate` exit code: **%s** (same runner, run after candidate).\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$status" > "$EVIDENCE/exit-code.txt"
+          jq -r 'select(.Output) | .Output' "$EVIDENCE/semantics.json" | tee "$EVIDENCE/semantics.log"
+          {
+            echo 'Queue-level failure injection on exact PR154 production tree plus diagnostic tests.'
+            echo 'The owed-notice assertion is expected to expose a bug; a failing assertion stays red.'
+            jq -r 'select(.Test and (.Action == "pass" or .Action == "fail")) | "- \(.Test): **\(.Action)**"' "$EVIDENCE/semantics.json"
+          } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-
-      - name: Preserve logs even after failure
+      - name: Preserve evidence
         if: always()
-        # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr154-linux-gate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.GATE_LOG_DIR }}
-          if-no-files-found: warn
+          name: pr154-semantics-${{ github.run_id }}
+          path: ${{ env.EVIDENCE }}
           retention-days: 14
-
-      - name: Preserve the candidate gate failure
-        if: ${{ always() && !cancelled() }}
-        env:
-          CANDIDATE_EXIT: ${{ steps.candidate.outputs.exit_code }}
-        shell: bash
-        run: |
-          if [[ "$CANDIDATE_EXIT" != "0" ]]; then
-            echo "Candidate gate did not pass (exit code: ${CANDIDATE_EXIT:-not completed})."
-            exit 1
-          fi
