@@ -1,0 +1,97 @@
+name: PR162 current main focused comparison and Linux gate
+
+on:
+  push:
+    branches: [codex/162-current-main-gate]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      CHECK_TREE: 5e32bccc0ca1dde9d8767a6da349344e538d680c
+      PATCH_SHA256: 8c35d9317c253ed8d9382ca3df01360176d973d436169b8109d2d134dd32b708
+      GOLDEN_SHA256: a8a6c9931790791235784f7aa82894201ae06549b818a17e7043cc304c93328e
+      EXPECTED_PR_HEAD: be0dffd39cfa0c0ed40761a40c76b55ea7c12623
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct baseline and exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s  %s\n' "$PATCH_SHA256" .github/verify-162/pr162-current-main.patch | sha256sum -c -
+          git worktree add --detach "$RUNNER_TEMP/pr162-main" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/pr162-candidate" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/pr162-candidate" apply --index "$GITHUB_WORKSPACE/.github/verify-162/pr162-current-main.patch"
+          test "$(git -C "$RUNNER_TEMP/pr162-candidate" write-tree)" = "$CHECK_TREE"
+          test "$(git -C "$RUNNER_TEMP/pr162-candidate" diff --cached --name-only)" = cmd/agentbus/launch_integration_test.go
+          {
+            echo "carrier=$(git rev-parse HEAD)"
+            echo "base=$BASE_SHA"
+            echo "candidate_tree=$CHECK_TREE"
+            echo "patch_sha256=$PATCH_SHA256"
+            echo "golden_sha256=$GOLDEN_SHA256"
+            echo "expected_pr_head=$EXPECTED_PR_HEAD"
+            go version
+            uname -a
+          } > evidence/provenance.txt
+          git -C "$RUNNER_TEMP/pr162-candidate" diff --cached --check
+          cmp "$RUNNER_TEMP/pr162-main/cmd/agentbus/testdata/launch.golden" "$RUNNER_TEMP/pr162-candidate/cmd/agentbus/testdata/launch.golden"
+          printf '%s  %s\n' "$GOLDEN_SHA256" "$RUNNER_TEMP/pr162-main/cmd/agentbus/testdata/launch.golden" | sha256sum -c -
+      - name: Baseline race launch and independent golden regeneration
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GORACE
+          cd "$RUNNER_TEMP/pr162-main"
+          cp cmd/agentbus/testdata/launch.golden "$GITHUB_WORKSPACE/evidence/expected-launch.golden"
+          printf 'sentinel: the test must replace this\n' > cmd/agentbus/testdata/launch.golden
+          go test -race -tags integration -run '^TestLaunchGolden$' -count=1 -timeout=8m -json ./cmd/agentbus -update-launch 2>&1 | tee "$GITHUB_WORKSPACE/evidence/baseline-launch.jsonl"
+          cmp cmd/agentbus/testdata/launch.golden "$GITHUB_WORKSPACE/evidence/expected-launch.golden"
+          cp cmd/agentbus/testdata/launch.golden "$GITHUB_WORKSPACE/evidence/baseline-generated.golden"
+          git diff --exit-code
+      - name: Candidate race launch three times and independent golden regeneration
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GORACE
+          cd "$RUNNER_TEMP/pr162-candidate"
+          go test -race -tags integration -run '^TestLaunchGolden$' -count=3 -timeout=8m -json ./cmd/agentbus 2>&1 | tee "$GITHUB_WORKSPACE/evidence/candidate-launch.jsonl"
+          printf 'sentinel: the test must replace this\n' > cmd/agentbus/testdata/launch.golden
+          go test -race -tags integration -run '^TestLaunchGolden$' -count=1 -timeout=8m -json ./cmd/agentbus -update-launch 2>&1 | tee "$GITHUB_WORKSPACE/evidence/candidate-regenerate.jsonl"
+          cmp cmd/agentbus/testdata/launch.golden "$GITHUB_WORKSPACE/evidence/baseline-generated.golden"
+          cp cmd/agentbus/testdata/launch.golden "$GITHUB_WORKSPACE/evidence/candidate-generated.golden"
+          printf '%s  %s\n' "$GOLDEN_SHA256" cmd/agentbus/testdata/launch.golden | sha256sum -c -
+          git diff --exit-code
+          test "$(git write-tree)" = "$CHECK_TREE"
+      - name: Full Linux make gate on the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GORACE
+          cd "$RUNNER_TEMP/pr162-candidate"
+          test "$(git write-tree)" = "$CHECK_TREE"
+          make gate 2>&1 | tee "$GITHUB_WORKSPACE/evidence/make-gate.log"
+          ./agentbus version | tee "$GITHUB_WORKSPACE/evidence/built-version.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$CHECK_TREE"
+      - name: Keep complete comparison and gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr162-current-main-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
