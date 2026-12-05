@@ -768,6 +768,32 @@ index 0000000000000000000000000000000000000000..34da5cb356f89b4a2eebe88a3f697cc8
 +		t.Errorf("UNRECORDED_DISCARD_RESURRECTION: later Apply restored discarded b.txt: %v", got)
 +	}
 +}
+diff --git a/event/redact.go b/event/redact.go
+index 996f06064e9c45d00f8c05ff53ef3ac25f50fea6..7008093cc3688cef7d3de454385bf53b54a7d01c 100644
+--- a/event/redact.go
++++ b/event/redact.go
+@@ -96,7 +96,7 @@ var OwnKeys = map[string]bool{
+ 	"request_hash": true, "reset_to": true, "result": true, "resume_id": true, "rules_version": true, "run": true,
+ 	"runner": true, "session": true, "sessions": true, "settings": true, "sha256": true,
+ 	"sha256_before": true, "state": true, "theirs_checkpoint": true, "to": true,
+-	"turn": true, "turn_kind": true, "turns": true, "unkept": true, "update": true, "workspace": true,
++	"turn": true, "turn_kind": true, "turns": true, "unkept": true, "unrecorded": true, "update": true, "workspace": true,
+ }
+ 
+ // Clean is e as it may be written anywhere an event is kept or shown: first
+diff --git a/event/redact_test.go b/event/redact_test.go
+index 5a5214c455aff26ae5f3ed0b88840f22ec193504..6098c26a2006dbe5ad9ef8a6f40f2bc04558fe74 100644
+--- a/event/redact_test.go
++++ b/event/redact_test.go
+@@ -35,7 +35,7 @@ var keptFields = map[string][]string{
+ 		"Snapshot.Turns.Turn", "Snapshot.Turns.Changeset", "Snapshot.Turns.Checkpoint", "Snapshot.AppliedTurn",
+ 		"Snapshot.AppliedTo", "Snapshot.Update.From", "Snapshot.Update.To", "Snapshot.Update.HeadTurn",
+ 		"Snapshot.Update.TheirsCheckpoint", "Snapshot.Update.MergedCheckpoint", "Snapshot.MarkedBy",
+-		"Snapshot.Left.Hash", "Snapshot.Left.Update", "Snapshot.Changed",
++		"Snapshot.Left.Hash", "Snapshot.Left.Update", "Snapshot.Changed", "Snapshot.Unrecorded",
+ 		"Changes.From", "Changes.To", "Changes.Files.SHA256", "Changes.Files.SHA256Before",
+ 		"Applied.Turns", "Applied.From", "Applied.To", "Applied.By.Session", "Applied.By.Turn",
+ 		"Applied.Against.Update", "Applied.Against.Markers", "Applied.Against.Left.Hash", "Applied.Against.Left.Update",
 diff --git a/jobs/migrate.go b/jobs/migrate.go
 index ec8dab1d4c74c636ad2200b79ba9776c8573d67b..54903f4d99b2c8751ce9a78c790d16608539c346 100644
 --- a/jobs/migrate.go
