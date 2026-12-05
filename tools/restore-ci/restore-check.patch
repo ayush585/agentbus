@@ -1,0 +1,1265 @@
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index a7af751..4e0a0c7 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -75,6 +75,45 @@ step checks what AgentBus tells the agent, and `--real` checks what Claude Code
+ 
+ A run that ends early stops the turn it was waiting on before it stops `agentbus up`.
+ 
++To check a packaged upgrade, set the target version and name the source version:
++
++```sh
++AGENTBUS_VERSION=0.6.12 sh tools/launch-check.sh --upgrade-from=0.6.11
++```
++
++This uses the fake agent. It leaves work unapplied in a full Copy workspace, stops control and
++its runner, edits an existing project file and adds another by hand, installs the target, and
++restarts with the same data and project paths. It checks the running versions, Preview before
++and after the upgrade, Apply's file content, the person's edits, and a clean Preview after Apply.
++It retains the scratch folder and its evidence. A missing package fails; a Git tag is not a
++published package.
++
++For a candidate tarball and `checksums.txt`, set `AGENTBUS_RELEASE_URL=file:///tmp/dist`.
++`AGENTBUS_UPGRADE_FROM_URL` can separately name the source package directory. Record where both
++packages came from; a CI artifact is a candidate, even if its version names a release.
++Each run recreates the same source fixture before upgrading. This check does not exercise
++`update_files` during a turn or wait for blob collection.
++
++For the in-turn update cases (#211 and #248), install each package with `install.sh` in a
++separate scratch directory, then run:
++
++```sh
++AGENTBUS_PACKAGE_FROM=/tmp/old/bin/agentbus AGENTBUS_PACKAGE_TO=/tmp/new/bin/agentbus \
++  go test -tags integration -run '^TestPackagedCopyUpgrade$' -count=1 -v ./cmd/agentbus
++```
++
++The binaries must have their packaged tools bundles; only the agent and model are fakes.
++The check creates fresh data with the old package, replaces both the separate control and
++runner processes, and checks Preview, Apply and hand edits without running another turn.
++It covers an update before an earlier turn's Apply, the reverse ordering, and a no-update
++control. A fourth case ages this test's blobs beyond collection's grace period, empties its
++runner cache, and waits for the new control to collect an unreferenced canary before checking
++Preview and Apply. It never ages or clears a real user's data.
++
++Run with the new package in both variables as well to distinguish handling old records from
++creating correct new ones. These are acceptance checks: an affected package is expected to fail,
++and a fixed candidate must pass all four cases. Without the variables, the opt-in test skips.
++
+ To check a local build with install.sh, put a release tarball and its `checksums.txt` in a folder
+ and point install.sh at it:
+ 
+diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
+new file mode 100644
+index 0000000..fc6becb
+--- /dev/null
++++ b/cmd/agentbus/package_upgrade_integration_test.go
+@@ -0,0 +1,991 @@
++//go:build integration
++
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"io"
++	"io/fs"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/blobs"
++	"github.com/staysup/agentbus/jobs"
++)
++
++// Run against two installs made by install.sh, including their real tools
++// bundles. Only the agent and vendor are fake. There is no source-build or
++// wall stand-in fallback. Both control and its separate runner are replaced,
++// keeping their data and the person's folder. No turn runs after the upgrade.
++func TestPackagedCopyUpgrade(t *testing.T) {
++	from, to := os.Getenv("AGENTBUS_PACKAGE_FROM"), os.Getenv("AGENTBUS_PACKAGE_TO")
++	if from == "" && to == "" {
++		t.Skip("set AGENTBUS_PACKAGE_FROM and AGENTBUS_PACKAGE_TO to installed package binaries")
++	}
++	if from == "" || to == "" {
++		t.Fatal("both installed package binaries are required")
++	}
++	for _, bin := range []string{from, to} {
++		if err := packageBundlePresent(bin); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, tc := range []struct {
++		name        string
++		update      bool
++		applyBefore bool
++		age         bool
++	}{
++		{name: "no_update_control"},
++		{name: "211_update_before_apply", update: true},
++		{name: "211_apply_before_update", update: true, applyBefore: true},
++		{name: "248_aged_update_blobs", update: true, applyBefore: true, age: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			packagedCopyUpgrade(t, from, to, tc.update, tc.applyBefore, tc.age)
++		})
++	}
++}
++
++// packageRestart adds an intermediate installed build before the final Apply.
++// All replacements preserve control data, runner data and the person's folder.
++type packageRestart struct {
++	bin, name string
++	sweep     bool
++}
++
++func TestPackagedCopyRollback(t *testing.T) {
++	from, to := os.Getenv("AGENTBUS_PACKAGE_FROM"), os.Getenv("AGENTBUS_PACKAGE_TO")
++	if from == "" && to == "" {
++		t.Skip("set AGENTBUS_PACKAGE_FROM and AGENTBUS_PACKAGE_TO to installed package binaries")
++	}
++	for _, bin := range []string{from, to} {
++		if err := packageBundlePresent(bin); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, tc := range []struct {
++		name   string
++		middle string
++		sweep  bool
++	}{
++		{"stay_fixed_aged_control", to, true},
++		{"rollback_inside_grace", from, false},
++		{"rollback_after_grace", from, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			packagedCopyUpgrade(t, from, to, true, true, true,
++				packageRestart{to, "first upgrade", tc.sweep},
++				packageRestart{tc.middle, "middle restart", tc.sweep})
++		})
++	}
++}
++
++type packageRestore struct {
++	middle                string
++	agedBackup, coldCache bool
++}
++
++// These primary cases follow README at 02cdf22: only control's complete home
++// is copied/restored. Runner data and the person's folder stay as they are.
++// Aging only the archived blobs models time elapsed since the offline backup.
++func TestPackagedCopyRestore(t *testing.T) {
++	from, to := os.Getenv("AGENTBUS_PACKAGE_FROM"), os.Getenv("AGENTBUS_PACKAGE_TO")
++	if from == "" && to == "" {
++		t.Skip("set both installed package paths")
++	}
++	for _, bin := range []string{from, to} {
++		if err := packageBundlePresent(bin); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, tc := range []struct {
++		name string
++		plan packageRestore
++	}{
++		{"documented_young_backup", packageRestore{to, false, false}},
++		{"documented_aged_backup", packageRestore{to, true, false}},
++		{"aged_backup_without_upgrade_control", packageRestore{from, true, false}},
++		{"aged_backup_cold_cache_diagnostic", packageRestore{to, true, true}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			packagedCopyLifecycle(t, from, from, true, true, true, &tc.plan, nil)
++		})
++	}
++}
++
++func packagedCopyUpgrade(t *testing.T, from, to string, update, applyBefore, age bool, restarts ...packageRestart) {
++	packagedCopyLifecycle(t, from, to, update, applyBefore, age, nil, restarts)
++}
++
++func packagedCopyLifecycle(t *testing.T, from, to string, update, applyBefore, age bool, restore *packageRestore, restarts []packageRestart) {
++	t.Helper()
++	dir, folder, runnerHome := t.TempDir(), t.TempDir(), t.TempDir()
++	launched := filepath.Join(dir, "launched")
++	started, permitUpdate := filepath.Join(dir, "started"), filepath.Join(dir, "permit-update")
++	updateReply, updateSeen := filepath.Join(dir, "update-reply"), filepath.Join(dir, "update-seen")
++	afterUpdate, permitFinish := filepath.Join(dir, "after-update"), filepath.Join(dir, "permit-finish")
++	write := func(path, content string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	waitFile := func(path string) {
++		t.Helper()
++		waitForN(t, filepath.Base(path), 25*time.Second, func() bool {
++			_, err := os.Stat(path)
++			return err == nil
++		})
++	}
++	var modelCalls atomic.Int64
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		modelCalls.Add(1)
++		body, _ := io.ReadAll(r.Body)
++		if strings.Contains(string(body), "AgentBus took your folder's changes") {
++			if err := os.WriteFile(updateSeen, []byte("seen"), 0o600); err != nil {
++				t.Errorf("record the update's answer: %v", err)
++			}
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		_, _ = io.WriteString(w, streamedReply)
++	}))
++	t.Cleanup(upstream.Close)
++	two := []map[string]any{
++		{"files": launched},
++		{"call": json.RawMessage(claudeMain("@PROMPT@"))},
++	}
++	if age {
++		two = append(two, map[string]any{"write": "c.txt=before the update\n"})
++	}
++	two = append(two, map[string]any{"files": started}, map[string]any{"wait": permitUpdate})
++	if update {
++		two = append(two,
++			map[string]any{"post": "/api/v0/updates {}", "out": updateReply},
++			map[string]any{"call": json.RawMessage(claudeMain("two", "t1")), "until": updateSeen})
++	}
++	two = append(two, map[string]any{"files": afterUpdate},
++		map[string]any{"wait": permitFinish}, map[string]any{"write": "d.txt=second turn\n"})
++	raw, err := json.Marshal(map[string][]map[string]any{
++		// Give own replay a model call to continue from. With no model
++		// history, AgentBus prefixes the next prompt with a transcript,
++		// which would no longer match the fake's exact "two" step key.
++		"one": {
++			{"call": json.RawMessage(claudeMain("@PROMPT@"))},
++			{"write": "a.txt=first turn\n"},
++		},
++		"two": two,
++		"three": {
++			{"call": json.RawMessage(claudeMain("@PROMPT@"))},
++			{"write": "e.txt=work created after the backup\n"},
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	x := &xproc{t: t, serverHome: t.TempDir()}
++	controlEnv := append(os.Environ(), "AGENTBUS_HOME="+x.serverHome, "HOME="+t.TempDir(),
++		"AGENTBUS_TEST_UPSTREAM="+upstream.URL)
++	addr, stopControl := startPackageProcess(t, from, "source control", controlEnv, reListening,
++		"server", "-listen", "127.0.0.1:0")
++	x.base, x.tok = "http://"+addr, readToken(t, x.serverHome)
++	checkPackageVersion(t, x, from)
++	// update_files needs the full copy's checkpoints, not the Linux overlay.
++	if code, b := x.do("PUT", "/api/v0/settings/permissions", map[string]string{"isolation": "copy"}); code != 200 {
++		t.Fatalf("select full Copy: %d %s", code, b)
++	}
++	a, b := filepath.Join(folder, "a.txt"), filepath.Join(folder, "b.txt")
++	write(a, "original a\n")
++	write(b, "original b\n")
++	signInRunner(t, x.base, x.tok, runnerHome, "packaged")
++	runnerEnv := append(os.Environ(), "AGENTBUS_HOME="+runnerHome,
++		"PATH="+fakeAgentOnlyDir(t, "claude")+string(os.PathListSeparator)+os.Getenv("PATH"),
++		"AGENTBUS_FAKE_AGENT=1", "AGENTBUS_FAKE_STEPS="+string(raw),
++		"AGENTBUS_TEST_UPSTREAM="+upstream.URL, "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=",
++		"CODEX_HOME="+t.TempDir())
++	runnerEnv = append(runnerEnv, fakeLoginVars(t)...)
++	runnerArgs := []string{"runner", "-server", x.base, "-name", "packaged", "-folder", folder}
++	stopRunner := startPackageRunner(t, from, "source runner", runnerHome, runnerEnv, runnerArgs...)
++	x.waitFolders(1)
++	folders := x.folders()
++	code, body := x.postWorkspace(map[string]any{
++		"folder_ref": folders[0].Ref, "machine": folders[0].Machine, "sandbox": true, "mode": "copy",
++	})
++	var ws struct{ Workspace string }
++	if code/100 != 2 || json.Unmarshal(body, &ws) != nil || ws.Workspace == "" {
++		t.Fatalf("new workspace: %d %s", code, body)
++	}
++	code, body = x.post("/api/v0/sessions", map[string]any{"workspace": ws.Workspace})
++	var session struct{ Session string }
++	if code/100 != 2 || json.Unmarshal(body, &session) != nil || session.Session == "" {
++		t.Fatalf("new session: %d %s", code, body)
++	}
++	startTurn := func(prompt string) string {
++		t.Helper()
++		code, st := x.startTurnX(map[string]any{"session": session.Session, "agent": "claude", "prompt": prompt})
++		if code/100 != 2 || st.Turn == "" {
++			t.Fatalf("start %s: %d %+v", prompt, code, st)
++		}
++		return st.Turn
++	}
++	waitTurn := func(id string) {
++		t.Helper()
++		waitForN(t, "turn "+id+" finished", 40*time.Second, func() bool {
++			state, reason := x.turnOf(id)
++			if state == "failed" {
++				t.Fatalf("fixture turn failed: %s", reason)
++			}
++			return state == "finished"
++		})
++	}
++	first := startTurn("one")
++	waitTurn(first)
++	code, body = x.get("/api/v0/turns/" + first + "/changes")
++	if code != 200 || !strings.Contains(string(body), `"path":"a.txt"`) {
++		t.Fatalf("first fixture turn wrote no a.txt: HTTP %d %s", code, body)
++	}
++	second := startTurn("two")
++	defer func() {
++		if t.Failed() {
++			state, reason := x.turnOf(second)
++			_, launchedErr := os.Stat(launched)
++			t.Logf("fixture diagnostics: second turn state=%s error=%q; fake launched=%v; vendor calls=%d",
++				state, reason, launchedErr == nil, modelCalls.Load())
++			for _, home := range []string{x.serverHome, runnerHome} {
++				log, _ := os.ReadFile(filepath.Join(home, "logs", "service.log"))
++				t.Logf("service log %s:\n%s", home, log)
++			}
++		}
++	}()
++	waitFile(started)
++	applyFirst := func() {
++		t.Helper()
++		e := x.act(ws.Workspace, "apply", map[string]any{"turn": first})
++		if e.Applied == nil || e.Applied.Result != "applied" || !slices.Equal(e.Applied.Files, []string{"a.txt"}) {
++			t.Fatalf("first Apply: %+v, want only a.txt", e.Applied)
++		}
++	}
++	if applyBefore {
++		applyFirst()
++	}
++	write(b, "imported b\n")
++	write(permitUpdate, "go")
++	waitFile(afterUpdate)
++	if update {
++		reply, err := os.ReadFile(updateReply)
++		if err != nil || !strings.HasPrefix(string(reply), "202 ") {
++			t.Fatalf("update_files: %q, %v", reply, err)
++		}
++		var files map[string]string
++		seen, err := os.ReadFile(afterUpdate)
++		if err != nil || json.Unmarshal(seen, &files) != nil || files["b.txt"] != "imported b\n" {
++			t.Fatalf("fixture did not import b.txt: %s, %v", seen, err)
++		}
++	}
++	if !applyBefore {
++		applyFirst()
++	}
++	if state := x.turnState(second); state != "running" {
++		t.Fatalf("second turn is %q, want running until the person's edits", state)
++	}
++	// The person's undo must survive: only the second turn's own work is
++	// unapplied. The update-before-Apply ordering is #211's failing case.
++	write(a, "original a\n")
++	write(b, "original b\n")
++	write(permitFinish, "go")
++	waitTurn(second)
++	type preview struct {
++		Isolated, Unapplied, Stale, Truncated bool
++		Why                                   string
++		Count                                 int
++		NextBefore                            *int64 `json:"next_before"`
++		Files                                 []struct{ Path string }
++		Conflicts                             []json.RawMessage
++	}
++	wantPaths := []string{"d.txt"}
++	if age {
++		wantPaths = []string{"c.txt", "d.txt"}
++	}
++	previewPath := "/api/v0/workspaces/" + ws.Workspace + "/changes?fresh=true"
++	code, body = x.get(previewPath)
++	t.Logf("source Preview, workspace %s, turn %s: HTTP %d %s", ws.Workspace, second, code, body)
++	var source preview
++	if code != 200 || json.Unmarshal(body, &source) != nil || !source.Isolated || source.Why != "" ||
++		source.Stale || source.Truncated || source.NextBefore != nil || !source.Unapplied || len(source.Conflicts) != 0 {
++		t.Fatalf("source Preview must work before the upgrade: HTTP %d %s", code, body)
++	}
++	var sourcePaths []string
++	for _, f := range source.Files {
++		// The source may already have #211's extra a.txt. Let the target
++		// assertions decide whether the candidate fixes it; never allow it
++		// to hide a missing file from the second turn's own work.
++		if update && !applyBefore && f.Path == "a.txt" {
++			continue
++		}
++		sourcePaths = append(sourcePaths, f.Path)
++	}
++	slices.Sort(sourcePaths)
++	if !slices.Equal(sourcePaths, wantPaths) {
++		t.Fatalf("source Preview has %v, want unapplied work %v", sourcePaths, wantPaths)
++	}
++	stopRunner()
++	stopControl()
++	callsAtStop := modelCalls.Load()
++	if restore != nil {
++		backupPackageHome(t, x.serverHome)
++		if restore.agedBackup {
++			agePackageBackup(t, x.serverHome+".bak")
++		}
++		restarts = []packageRestart{{restore.middle, "after backup", false}}
++	}
++	var postBackupTurn string
++	defer func() {
++		calls := modelCalls.Load()
++		t.Logf("model calls before final replacement=%d, after target Preview/Apply=%d", callsAtStop, calls)
++		if calls != callsAtStop {
++			t.Errorf("a model turn ran after restart: calls before=%d after=%d", callsAtStop, calls)
++		}
++	}()
++
++	wantContent := map[string]string{"a.txt": "original a\n", "b.txt": "original b\n", "d.txt": "second turn\n"}
++	if age {
++		wantContent["c.txt"] = "before the update\n"
++	}
++	checkPreview := func(unapplied bool, want []string) {
++		t.Helper()
++		code, body := x.get(previewPath)
++		t.Logf("target Preview: HTTP %d %s", code, body)
++		var p preview
++		if code != 200 || json.Unmarshal(body, &p) != nil {
++			t.Errorf("Preview after upgrade failed: HTTP %d %s", code, body)
++			return
++		}
++		var paths []string
++		for _, f := range p.Files {
++			paths = append(paths, f.Path)
++		}
++		slices.Sort(paths)
++		if !p.Isolated || p.Why != "" || p.Stale || p.Truncated || p.NextBefore != nil ||
++			p.Unapplied != unapplied || p.Count != len(want) || len(p.Conflicts) != 0 || !slices.Equal(paths, want) {
++			t.Errorf("Preview after upgrade is not an open Copy with unapplied=%v paths=%v no conflicts: %s",
++				unapplied, want, body)
++		}
++	}
++	// The ordinary upgrade has one replacement. The rollback probe inserts
++	// two more starts and checks Preview at each; only the final build applies.
++	stages := append(slices.Clone(restarts), packageRestart{to, "target", age && len(restarts) == 0})
++	for i, stage := range stages {
++		if restore != nil && i == len(stages)-1 {
++			restorePackageHome(t, x.serverHome)
++			if restore.coldCache {
++				t.Log("DIAGNOSTIC ONLY: empty runner cache after restoring control; not a README step")
++				emptyPackageCache(t, runnerHome)
++			} else {
++				t.Log("documented restore preserves runner home/cache and person's folder")
++			}
++		}
++		before := packageBlobInventory(t, x.serverHome)
++		var swept func() bool
++		if restore != nil {
++			// This only inserts an unreferenced aged canary to observe completion;
++			// it does not age any restored live blob or clear the warm cache.
++			swept = packageSweepCanary(t, x.serverHome)
++		} else if stage.sweep {
++			swept = agePackageBlobs(t, x.serverHome, runnerHome)
++		} else if len(restarts) != 0 {
++			// A warm cache must never hide what the control store lost.
++			emptyPackageCache(t, runnerHome)
++		}
++		logPath := filepath.Join(x.serverHome, "logs", "service.log")
++		logBefore, err := os.ReadFile(logPath)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, stopControl = startPackageProcess(t, stage.bin, stage.name+" control", controlEnv, reListening, "server", "-listen", addr)
++		checkPackageVersion(t, x, stage.bin)
++		if swept != nil {
++			waitForN(t, stage.name+" completed startup sweep", 20*time.Second, func() bool {
++				logAfter, err := os.ReadFile(logPath)
++				if err != nil || !bytes.HasPrefix(logAfter, logBefore) {
++					return false
++				}
++				current := string(logAfter[len(logBefore):])
++				if strings.Contains(current, " blobs.sweep.error") {
++					t.Fatalf("%s startup sweep failed", stage.name)
++				}
++				return swept() && regexp.MustCompile(`(?m) blobs\.sweep kept=[0-9]+ removed=[0-9]+ took=[^\n]+\n`).MatchString(current)
++			})
++			t.Logf("%s startup sweep completed and reclaimed the unreferenced canary", stage.name)
++		}
++		after := packageBlobInventory(t, x.serverHome)
++		var removed []string
++		for _, h := range before {
++			if !slices.Contains(after, h) {
++				removed = append(removed, h)
++			}
++		}
++		t.Logf("%s control blobs: before=%v after=%v removed=%v", stage.name, before, after, removed)
++		stopRunner = startPackageRunner(t, stage.bin, stage.name+" runner", runnerHome, runnerEnv, runnerArgs...)
++		x.waitFolders(1)
++		t.Logf("%s Preview follows", stage.name)
++		checkPreview(true, wantPaths)
++		for _, name := range []string{"a.txt", "b.txt"} {
++			got, err := os.ReadFile(filepath.Join(folder, name))
++			t.Logf("%s folder %s before Apply = %q, error=%v", stage.name, name, got, err)
++			if err != nil || string(got) != wantContent[name] {
++				t.Errorf("%s changed the person's %s before Apply", stage.name, name)
++			}
++		}
++		if restore != nil {
++			if i == 0 {
++				postBackupTurn = startTurn("three")
++				waitTurn(postBackupTurn)
++				code, body = x.get("/api/v0/turns/" + postBackupTurn + "/changes")
++				t.Logf("post-backup turn %s changes: HTTP %d %s", postBackupTurn, code, body)
++				if code != 200 || !strings.Contains(string(body), `"path":"e.txt"`) {
++					t.Fatal("post-backup turn did not create e.txt")
++				}
++				code, body = x.get(previewPath)
++				t.Logf("before restore workspace Preview: HTTP %d %s", code, body)
++				if code != 200 || !strings.Contains(string(body), `"path":"e.txt"`) {
++					t.Fatal("new work not visible before restoring backup")
++				}
++				write(a, "hand edit made after backup\n")
++				write(filepath.Join(folder, "handwritten.txt"), "handwritten after backup\n")
++				wantContent["a.txt"] = "hand edit made after backup\n"
++				wantContent["handwritten.txt"] = "handwritten after backup\n"
++				callsAtStop = modelCalls.Load()
++				t.Logf("post-backup markers ready: turn=%s e.txt in Copy; a.txt and handwritten.txt in person's folder; calls=%d", postBackupTurn, callsAtStop)
++			} else {
++				code, body = x.get("/api/v0/turns/" + postBackupTurn)
++				t.Logf("post-backup turn after restore: HTTP %d %s", code, body)
++				if code != 404 {
++					t.Errorf("restored control still exposes post-backup turn: %d %s", code, body)
++				}
++				code, body = x.get("/api/v0/turns/" + second)
++				t.Logf("pre-backup turn after restore: HTTP %d %s", code, body)
++				if code != 200 {
++					t.Errorf("restored control lost pre-backup turn: %d", code)
++				}
++			}
++		}
++		if i != len(stages)-1 {
++			stopRunner()
++			stopControl()
++		}
++	}
++	// Try Apply even if Preview failed, so its user-visible result is kept.
++	e := x.act(ws.Workspace, "apply", map[string]any{"turn": second})
++	t.Logf("target Apply: %+v", e.Applied)
++	if e.Applied == nil || e.Applied.Result != "applied" {
++		t.Errorf("Apply after upgrade failed: %+v", e.Applied)
++	} else {
++		slices.Sort(e.Applied.Files)
++		if !slices.Equal(e.Applied.Files, wantPaths) {
++			t.Errorf("Apply after upgrade wrote %v; want only %v", e.Applied.Files, wantPaths)
++		}
++	}
++	for name, want := range wantContent {
++		got, err := os.ReadFile(filepath.Join(folder, name))
++		t.Logf("final folder %s after Apply = %q, error=%v", name, got, err)
++		if err != nil || string(got) != want {
++			t.Errorf("folder %s after Apply = %q, %v; want %q", name, got, err, want)
++		}
++	}
++	if restore != nil {
++		_, err := os.Stat(filepath.Join(folder, "e.txt"))
++		t.Logf("post-backup e.txt in person's folder after Apply: exists=%v", err == nil)
++		if !os.IsNotExist(err) {
++			t.Errorf("pre-backup Apply unexpectedly wrote post-backup e.txt: %v", err)
++		}
++	}
++	if e.Applied != nil && e.Applied.Result == "applied" {
++		checkPreview(false, nil)
++	}
++}
++
++// Resolve links just as the installed binary does. A complete adjacent bundle
++// is a precondition, not proof of selection: each runner must also report that
++// its own lock accepted its bundle. Never use this checkout's bundle number
++// or checksum to judge a different release.
++func packageBundlePresent(bin string) error {
++	exe, err := filepath.EvalSymlinks(bin)
++	if err != nil {
++		return err
++	}
++	bundles, err := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(exe)), "libexec", "agentbus-tools", "*"))
++	if err != nil {
++		return err
++	}
++	parts := []string{"node/bin/node", "git/libexec/git-core/git",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/index.js",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"}
++	if runtime.GOOS == "linux" {
++		parts = append(parts, "bwrap/bwrap", "socat/socat", "rg/rg")
++	}
++	for _, bundle := range bundles {
++		complete := true
++		for _, part := range parts {
++			info, err := os.Stat(filepath.Join(bundle, filepath.FromSlash(part)))
++			if err != nil || !info.Mode().IsRegular() {
++				complete = false
++				break
++			}
++		}
++		if complete {
++			return nil
++		}
++	}
++	return fmt.Errorf("package %s has no complete adjacent tools bundle", bin)
++}
++
++// The runtime line follows wall.Git's check of the binary's selected bundle
++// against its own complete hash and a successful bundled git --version.
++// Read only this start's log: the source's earlier line cannot vouch for target.
++func startPackageRunner(t *testing.T, bin, tag, home string, env []string, args ...string) func() {
++	t.Helper()
++	path := filepath.Join(home, "logs", "service.log")
++	before, err := os.ReadFile(path)
++	if err != nil && !os.IsNotExist(err) {
++		t.Fatal(err)
++	}
++	_, stop := startPackageProcess(t, bin, tag, env, reRunnerReady, args...)
++	after, err := os.ReadFile(path)
++	if err != nil || !packageBundleSince(after, before) {
++		t.Fatalf("%s did not select its own tools bundle", tag)
++	}
++	t.Logf("%s selected its own checked tools bundle", tag)
++	return stop
++}
++
++func packageBundleSince(log, before []byte) bool {
++	if !bytes.HasPrefix(log, before) {
++		return false
++	}
++	for _, line := range strings.SplitAfter(string(log[len(before):]), "\n") {
++		if strings.HasSuffix(line, " runner.tools git=bundle\n") {
++			return true
++		}
++	}
++	return false
++}
++
++func TestPackagedUpgradeRequiresBundle(t *testing.T) {
++	dir := t.TempDir()
++	bin := filepath.Join(dir, "bin", "agentbus")
++	if err := os.MkdirAll(filepath.Dir(bin), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(bin, []byte("versioned executable without its tools"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	// A version label and a prepared host PATH must not satisfy this check.
++	if err := packageBundlePresent(bin); err == nil {
++		t.Fatal("accepted an executable without its tools bundle")
++	}
++	bundle := filepath.Join(dir, "libexec", "agentbus-tools", "999")
++	parts := []string{"node/bin/node", "git/libexec/git-core/git",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/index.js",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"}
++	if runtime.GOOS == "linux" {
++		parts = append(parts, "bwrap/bwrap", "socat/socat", "rg/rg")
++	}
++	for i, part := range parts {
++		path := filepath.Join(bundle, filepath.FromSlash(part))
++		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(path, []byte("fixture, not a runnable bundle"), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if i < len(parts)-1 && packageBundlePresent(bin) == nil {
++			t.Fatalf("accepted an incomplete bundle after adding %s", part)
++		}
++	}
++	if err := packageBundlePresent(bin); err != nil {
++		t.Fatal(err)
++	}
++	// Complete files are only the preflight. An arbitrary number cannot
++	// pass selection unless this start's runtime reports its own checked bundle.
++	old := []byte("old runner.tools git=bundle\n")
++	if packageBundleSince(old, old) ||
++		packageBundleSince(append(old, []byte("new runner.tools git=refused\n")...), old) {
++		t.Fatal("a previous runner's bundle line vouched for the new runner")
++	}
++	if packageBundleSince([]byte("new runner.tools git=bundle\n"), old) ||
++		packageBundleSince(append(old, []byte("new runner.tools git=bundle")...), old) {
++		t.Fatal("accepted a replaced log or incomplete bundle record")
++	}
++	if !packageBundleSince(append(old, []byte("new runner.tools git=bundle\n")...), old) {
++		t.Fatal("did not recognize the new runner's bundle selection")
++	}
++}
++
++func TestPackagedUpgradeCleanPreview(t *testing.T) {
++	node, err := exec.LookPath("node")
++	if err != nil {
++		t.Skip("Node is needed to exercise the bundled JSON reader")
++	}
++	dir := t.TempDir()
++	installed := filepath.Join(dir, "libexec", "agentbus-tools", "999", "node", "bin", "node")
++	if err := os.MkdirAll(filepath.Dir(installed), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(node, installed); err != nil {
++		t.Fatal(err)
++	}
++	script, err := os.ReadFile(filepath.Join(root(t), "tools", "launch-check.sh"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	text := string(script)
++	start := strings.Index(text, "upgrade_clean_preview() {")
++	if start < 0 {
++		t.Fatal("missing upgrade_clean_preview")
++	}
++	end := strings.Index(text[start:], "\n}\n")
++	if end < 0 {
++		t.Fatal("unterminated upgrade_clean_preview")
++	}
++	fn := text[start : start+end+3]
++	clean := `{"workspace":"ws_test","isolated":true,"unapplied":false,"count":0,"files":[],"conflicts":[],"next_before":null}`
++	for _, tc := range []struct {
++		name, response string
++		ok             bool
++	}{
++		{"clean", clean, true},
++		{"malformed", clean[:len(clean)-1], false},
++		{"missing_fields", `{"unapplied":false}`, false},
++		{"closed", strings.Replace(clean, `"isolated":true`, `"isolated":false,"why":"workspace closed"`, 1), false},
++		{"not_applicable", strings.Replace(clean, `"count":0`, `"why":"cannot apply","count":0`, 1), false},
++		{"files", strings.Replace(clean, `"files":[]`, `"files":[{"path":"leftover.txt"}]`, 1), false},
++		{"conflicts", strings.Replace(clean, `"conflicts":[]`, `"conflicts":[{"path":"manual.txt"}]`, 1), false},
++		{"stale", strings.Replace(clean, `"count":0`, `"stale":true,"count":0`, 1), false},
++		{"another_workspace", strings.Replace(clean, "ws_test", "ws_other", 1), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cmd := exec.Command("sh", "-c", fn+`tmp=$1; copy_ws=ws_test; resp=$2; upgrade_clean_preview`, "sh", dir, tc.response)
++			out, err := cmd.CombinedOutput()
++			if (err == nil) != tc.ok {
++				t.Fatalf("accepted=%v, want %v: %v %s", err == nil, tc.ok, err, out)
++			}
++		})
++	}
++	if err := os.Remove(installed); err != nil {
++		t.Fatal(err)
++	}
++	cmd := exec.Command("sh", "-c", fn+`tmp=$1; copy_ws=ws_test; resp=$2; upgrade_clean_preview`, "sh", dir, clean)
++	if err := cmd.Run(); err == nil {
++		t.Fatal("used the host Node after the installed bundle was removed")
++	}
++}
++
++func checkPackageVersion(t *testing.T, x *xproc, bin string) {
++	t.Helper()
++	out, err := exec.Command(bin, "version").Output()
++	re := regexp.MustCompile(`^agentbus (\S+) \(commit ([0-9a-f]{40})\)\s*$`)
++	m := re.FindStringSubmatch(string(out))
++	if err != nil || m == nil || m[1] == "dev" {
++		t.Fatalf("need a versioned package: %s, %v", out, err)
++	}
++	code, body := x.get("/api/v0/version")
++	var v struct {
++		Version, Commit string
++		Modified        bool
++	}
++	if code != 200 || json.Unmarshal(body, &v) != nil || v.Version != m[1] || v.Commit != m[2] || v.Modified {
++		t.Fatalf("running control differs from installed binary %s: HTTP %d %s", out, code, body)
++	}
++	t.Logf("installed and running: %s", strings.TrimSpace(string(out)))
++}
++
++// Each stop waits for process exit, not just stderr closing. Old control and
++// runner are both gone before any aging or replacement starts.
++func startPackageProcess(t *testing.T, bin, tag string, env []string, ready *regexp.Regexp, args ...string) (string, func()) {
++	t.Helper()
++	cmd := exec.Command(bin, args...)
++	cmd.Env = env
++	cmd.Stdout = io.Discard
++	stderr, err := cmd.StderrPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	done, found := make(chan struct{}), make(chan string, 1)
++	go func() {
++		sc := bufio.NewScanner(stderr)
++		for sc.Scan() {
++			t.Logf("[%s] %s", tag, sc.Text())
++			if m := ready.FindStringSubmatch(sc.Text()); m != nil {
++				select {
++				case found <- m[1]:
++				default:
++				}
++			}
++		}
++		_ = cmd.Wait()
++		close(done)
++	}()
++	var once sync.Once
++	stop := func() {
++		t.Helper()
++		once.Do(func() {
++			_ = cmd.Process.Signal(syscall.SIGTERM)
++			select {
++			case <-done:
++			case <-time.After(30 * time.Second):
++				_ = cmd.Process.Kill()
++				<-done
++				t.Errorf("%s did not stop within 30s", tag)
++			}
++			t.Logf("%s exited (pid %d)", tag, cmd.Process.Pid)
++		})
++	}
++	t.Cleanup(stop)
++	select {
++	case addr := <-found:
++		return addr, stop
++	case <-done:
++		t.Fatalf("%s exited before ready", tag)
++	case <-time.After(30 * time.Second):
++		t.Fatalf("%s not ready within 30s", tag)
++	}
++	return "", stop
++}
++
++// Age only this test's blobs beyond the grace period while both processes
++// are stopped. Remove cached copies so they cannot hide missing control
++// blobs (#248). A canary proves the replacement actually ran collection.
++func agePackageBlobs(t *testing.T, controlHome, runnerHome string) func() bool {
++	t.Helper()
++	store, err := blobs.Open(filepath.Join(controlHome, "blobs"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	canary, err := store.PutBytes([]byte("unreferenced packaged-upgrade canary"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	cache, err := blobs.Open(filepath.Join(runnerHome, cacheDir))
++	if err != nil {
++		t.Fatal(err)
++	}
++	old := time.Now().Add(-2 * jobs.SweepGrace)
++	for _, dir := range []string{store.Dir(), cache.Dir()} {
++		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
++			if err != nil {
++				return err
++			}
++			if !d.Type().IsRegular() || !blobs.Valid(d.Name()) {
++				return nil
++			}
++			return os.Chtimes(path, old, old)
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	kept, removed, err := cache.Sweep(context.Background(), func(string) bool { return false }, jobs.SweepGrace)
++	if err != nil || kept != 0 || removed == 0 {
++		t.Fatalf("empty this test's runner cache: kept=%d removed=%d err=%v", kept, removed, err)
++	}
++	t.Logf("aged control blobs and removed %d runner cache blobs", removed)
++	return func() bool { return !store.Has(canary) }
++}
++
++// Inventories contain hashes only; no database, token or credential files leave
++// this throwaway test. The delta identifies exactly what each startup removed.
++func packageBlobInventory(t *testing.T, home string) []string {
++	t.Helper()
++	var hashes []string
++	err := filepath.WalkDir(filepath.Join(home, "blobs"), func(path string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.Type().IsRegular() && blobs.Valid(d.Name()) {
++			hashes = append(hashes, d.Name())
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	slices.Sort(hashes)
++	return hashes
++}
++
++func emptyPackageCache(t *testing.T, home string) {
++	t.Helper()
++	cache, err := blobs.Open(filepath.Join(home, cacheDir))
++	if err != nil {
++		t.Fatal(err)
++	}
++	old := time.Now().Add(-2 * jobs.SweepGrace)
++	err = filepath.WalkDir(cache.Dir(), func(path string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.Type().IsRegular() && blobs.Valid(d.Name()) {
++			return os.Chtimes(path, old, old)
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	kept, removed, err := cache.Sweep(context.Background(), func(string) bool { return false }, jobs.SweepGrace)
++	if err != nil || kept != 0 {
++		t.Fatalf("empty rollback cache: kept=%d removed=%d err=%v", kept, removed, err)
++	}
++	t.Logf("removed %d runner cache blobs before replacement", removed)
++}
++
++// The command is copied verbatim from README at 02cdf22. No shell text is
++// constructed from a path; the test supplies only its throwaway environment.
++func backupPackageHome(t *testing.T, home string) {
++	t.Helper()
++	if _, err := os.Stat(home + ".bak"); !os.IsNotExist(err) {
++		t.Fatal("backup destination already exists")
++	}
++	before := packageHomeManifest(t, home)
++	command := `cp -a "${AGENTBUS_HOME:-$HOME/.local/share/agentbus}" "${AGENTBUS_HOME:-$HOME/.local/share/agentbus}.bak"`
++	cmd := exec.Command("sh", "-c", command)
++	cmd.Env = append(os.Environ(), "AGENTBUS_HOME="+home)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("documented backup: %v %s", err, out)
++	}
++	if !bytes.Equal(before, packageHomeManifest(t, home+".bak")) {
++		t.Fatal("backup differs from stopped complete control home")
++	}
++	t.Logf("documented backup command: %s", command)
++	t.Logf("offline control backup matches every file/content/mode/mtime; manifest SHA256=%x", sha256.Sum256(before))
++}
++
++// README specifies a full restore with no newer WAL/SHM, but gives no command.
++// This is the explicit realization used here, not a quoted README command.
++// Preserve the newer directory aside and copy into the now-absent original path.
++func restorePackageHome(t *testing.T, home string) {
++	t.Helper()
++	before := packageHomeManifest(t, home+".bak")
++	if _, err := os.Stat(home + ".after-upgrade"); !os.IsNotExist(err) {
++		t.Fatal("saved-newer destination already exists")
++	}
++	// Distinguishable newer sidecars must not leak into the restored snapshot.
++	for _, name := range []string{"jobs.db-wal", "jobs.db-shm", "restore-newer-marker"} {
++		if err := os.WriteFile(filepath.Join(home, name), []byte("newer throwaway marker"), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	command := `mv -- "$AGENTBUS_HOME" "$AGENTBUS_HOME.after-upgrade" && cp -a -- "$AGENTBUS_HOME.bak" "$AGENTBUS_HOME"`
++	cmd := exec.Command("sh", "-c", command)
++	cmd.Env = append(os.Environ(), "AGENTBUS_HOME="+home)
++	if out, err := cmd.CombinedOutput(); err != nil {
++		t.Fatalf("full directory restore: %v %s", err, out)
++	}
++	if !bytes.Equal(before, packageHomeManifest(t, home)) {
++		t.Fatal("restored control differs from complete matching backup")
++	}
++	t.Logf("chosen full-directory restore command (README has prose only): %s", command)
++	t.Logf("restored every control file/content/mode/mtime from backup, no newer WAL/SHM/marker; manifest SHA256=%x", sha256.Sum256(before))
++}
++
++// Hashes are compared in memory. Never upload the home/archive or its tokens.
++func packageHomeManifest(t *testing.T, home string) []byte {
++	t.Helper()
++	type file struct {
++		Mode           string
++		Size, Modified int64
++		SHA            string
++	}
++	files := map[string]file{}
++	err := filepath.WalkDir(home, func(path string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.IsDir() {
++			return nil
++		}
++		info, err := d.Info()
++		if err != nil {
++			return err
++		}
++		if !info.Mode().IsRegular() {
++			return fmt.Errorf("unexpected nonregular home file")
++		}
++		body, err := os.ReadFile(path)
++		if err != nil {
++			return err
++		}
++		rel, err := filepath.Rel(home, path)
++		if err != nil {
++			return err
++		}
++		files[rel] = file{info.Mode().String(), info.Size(), info.ModTime().UnixNano(), fmt.Sprintf("%x", sha256.Sum256(body))}
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := json.Marshal(files)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func agePackageBackup(t *testing.T, home string) {
++	t.Helper()
++	old := time.Now().Add(-2 * jobs.SweepGrace)
++	n := 0
++	err := filepath.WalkDir(filepath.Join(home, "blobs"), func(path string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		if d.Type().IsRegular() && blobs.Valid(d.Name()) {
++			n++
++			return os.Chtimes(path, old, old)
++		}
++		return nil
++	})
++	if err != nil || n == 0 {
++		t.Fatalf("age backup: count=%d err=%v", n, err)
++	}
++	t.Logf("TEST INSTRUMENTATION: aged %d archived blobs past unchanged %s grace; live home/cache unchanged", n, jobs.SweepGrace)
++}
++
++func packageSweepCanary(t *testing.T, home string) func() bool {
++	t.Helper()
++	st, err := blobs.Open(filepath.Join(home, "blobs"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	h, err := st.PutBytes([]byte("unreferenced full-restore cleanup canary"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	old := time.Now().Add(-2 * jobs.SweepGrace)
++	if err := os.Chtimes(filepath.Join(st.Dir(), h[:2], h), old, old); err != nil {
++		t.Fatal(err)
++	}
++	return func() bool { return !st.Has(h) }
++}
+diff --git a/tools/launch-check.sh b/tools/launch-check.sh
+index 2df78b5..917f084 100755
+--- a/tools/launch-check.sh
++++ b/tools/launch-check.sh
+@@ -10,6 +10,10 @@
+ #                                      connected through the API (it prints a link and asks
+ #                                      for the code); without it a fake claude stands in
+ #   tools/launch-check.sh --keep       keep the scratch folder even when every step passes
++#   tools/launch-check.sh --upgrade-from=0.6.11
++#                                      install that version first, leave Copy work
++#                                      unapplied, then install AGENTBUS_VERSION and
++#                                      check Preview and Apply after a full restart
+ #
+ # Settings, all optional:
+ #   AGENTBUS_INSTALL_SH   install.sh to run: a URL or a path; GitHub main when unset
+@@ -18,6 +22,8 @@
+ #                         fails on any other (Homebrew's too)
+ #   AGENTBUS_RELEASE_URL  passed to install.sh, so it can install a local build:
+ #                         AGENTBUS_RELEASE_URL=file:///tmp/dist AGENTBUS_VERSION=0.6.10-local
++#   AGENTBUS_UPGRADE_FROM_URL  optional package directory for --upgrade-from;
++#                         absent means the published GitHub release, never a tag build
+ #
+ # Everything goes in one scratch folder: the install (install.sh), the data
+ # folder (its own AGENTBUS_HOME, never yours), the project folder and the
+@@ -45,6 +51,7 @@ install=script
+ real=no
+ keep=no
+ vm=
++upgrade_from=
+ for a do
+   shift
+   case "$a" in
+@@ -52,9 +59,11 @@ for a do
+     --install-sh) install=script ;;
+     --real) real=yes ;;
+     --keep) keep=yes ;;
++    --upgrade-from=*) upgrade_from=${a#--upgrade-from=}
++      [ -n "$upgrade_from" ] || { say "launch-check: --upgrade-from needs a version" >&2; exit 2; } ;;
+     --vm) vm=agentbus-dev; continue ;;
+     --vm=*) vm=${a#--vm=}; continue ;;
+-    -h | --help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
++    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+     *) say "launch-check: unknown flag $a (see --help)" >&2; exit 2 ;;
+   esac
+   set -- "$@" "$a"
+@@ -72,6 +81,7 @@ if [ -n "$vm" ]; then
+     "AGENTBUS_INSTALL_SH=${AGENTBUS_INSTALL_SH:-}" \
+     "AGENTBUS_VERSION=${AGENTBUS_VERSION:-}" \
+     "AGENTBUS_RELEASE_URL=${AGENTBUS_RELEASE_URL:-}" \
++    "AGENTBUS_UPGRADE_FROM_URL=${AGENTBUS_UPGRADE_FROM_URL:-}" \
+     sh -s -- "$@" < "$0"
+ fi
+ # limactl passes unset settings as empty ones; install.sh reads empty as unset
+@@ -79,6 +89,26 @@ fi
+ [ -n "${AGENTBUS_VERSION:-}" ] || unset AGENTBUS_VERSION
+ [ -n "${AGENTBUS_RELEASE_URL:-}" ] || unset AGENTBUS_RELEASE_URL
+ 
++# Recreate the source fixture each time: a previous candidate's data must
++# never become the baseline for the next. Both installs use the same paths.
++if [ -n "$upgrade_from" ]; then
++  [ "$install" = script ] && [ "$real" = no ] ||
++    { say "launch-check: --upgrade-from uses install.sh and the fake agent" >&2; exit 2; }
++  [ -n "${AGENTBUS_VERSION:-}" ] ||
++    { say "launch-check: --upgrade-from needs the target AGENTBUS_VERSION" >&2; exit 2; }
++  upgrade_to=$AGENTBUS_VERSION
++  upgrade_to_url=${AGENTBUS_RELEASE_URL:-}
++  AGENTBUS_VERSION=$upgrade_from
++  export AGENTBUS_VERSION
++  if [ -n "${AGENTBUS_UPGRADE_FROM_URL:-}" ]; then
++    AGENTBUS_RELEASE_URL=$AGENTBUS_UPGRADE_FROM_URL
++    export AGENTBUS_RELEASE_URL
++  else
++    unset AGENTBUS_RELEASE_URL
++  fi
++  keep=yes
++fi
++
+ for t in curl tar; do
+   command -v "$t" >/dev/null 2>&1 || { say "FAIL install: $t is needed"; exit 1; }
+ done
+@@ -303,6 +333,11 @@ claude_logged_in() {
+ }
+ 
+ step_session() {
++  if [ -n "$upgrade_from" ]; then
++    # A full copy survives restart without relying on an overlay mount.
++    api PATCH /api/v0/settings/permissions '{"isolation":"copy"}'
++    [ "$code" = 200 ] || { why="selecting full copy answered $code: $resp"; return 1; }
++  fi
+   echo "the project of the launch check" > "$proj/README.md"
+   new_session copy || return 1
+   copy_ws=$ws
+@@ -318,6 +353,102 @@ step_copy() {
+   [ ! -e "$proj/copy.txt" ] || { why="copy.txt reached the project before Apply"; return 1; }
+ }
+ 
++# Read the build from the running service, not just the executable on disk.
++upgrade_version() {
++  api GET /api/v0/version
++  [ "$code" = 200 ] && [ "$(field version)" = "${AGENTBUS_VERSION#v}" ] ||
++    { why="running build does not match $AGENTBUS_VERSION: $code $resp"; return 1; }
++  printf '%s\n' "$resp" > "$tmp/$1-version.json"
++  say "  $1 running build: $resp"
++}
++
++# The fixture changes one file: missing, extra or conflicted paths fail.
++upgrade_preview() {
++  api GET "/api/v0/workspaces/$copy_ws/changes?fresh=true"
++  printf '%s\n' "$resp" > "$tmp/$1-preview.json"
++  [ "$code" = 200 ] || { why="Preview answered $code: $resp"; return 1; }
++  paths=$(printf '%s' "$resp" | grep -o '"path": *"[^"]*"' | sed 's/^[^:]*: *"//; s/"$//')
++  [ "$paths" = copy.txt ] &&
++    printf '%s' "$resp" | grep -q '"unapplied": *true' &&
++    printf '%s' "$resp" | grep -q '"conflicts": *\[\]' ||
++    { why="Preview must show only copy.txt, unapplied, with no conflicts: $resp"; return 1; }
++}
++
++step_upgrade_prepare() {
++  upgrade_version source || return 1
++  upgrade_preview source || return 1
++  printf '%s\n' "$copy_ws" > "$tmp/workspace-id"
++  printf '%s\n' "$copy_turn" > "$tmp/unapplied-turn-id"
++}
++
++step_upgrade_stop() {
++  step_stop || return 1
++  cp "$tmp/up.log" "$tmp/source-up.log" || return 1
++  cp "$tmp/install.log" "$tmp/source-install.log" || return 1
++  # The person edits an existing file and adds a new one while both
++  # processes are stopped. Neither is an edit the agent asked to apply.
++  printf 'the person edited this by hand\n' > "$tmp/expected-readme"
++  printf 'the person added this by hand\n' > "$tmp/expected-handwritten"
++  cp "$tmp/expected-readme" "$proj/README.md" || return 1
++  cp "$tmp/expected-handwritten" "$proj/handwritten.txt" || return 1
++  [ ! -e "$proj/copy.txt" ] || { why="work was already applied before the upgrade"; return 1; }
++}
++
++step_upgrade_install() {
++  AGENTBUS_VERSION=$upgrade_to
++  export AGENTBUS_VERSION
++  if [ -n "$upgrade_to_url" ]; then
++    AGENTBUS_RELEASE_URL=$upgrade_to_url
++    export AGENTBUS_RELEASE_URL
++  else
++    unset AGENTBUS_RELEASE_URL
++  fi
++  step_install
++}
++
++step_upgrade_preview() {
++  upgrade_version target || return 1
++  # No new agent turn recreates the copy after the restart.
++  [ ! -e "$proj/copy.txt" ] || { why="upgrade applied work without Apply"; return 1; }
++  upgrade_preview target
++}
++
++step_upgrade_verify() {
++  cmp -s "$tmp/expected-readme" "$proj/README.md" &&
++    cmp -s "$tmp/expected-handwritten" "$proj/handwritten.txt" ||
++    { why="Apply changed the person's hand edits"; return 1; }
++  api GET "/api/v0/workspaces/$copy_ws/changes?fresh=true"
++  printf '%s\n' "$resp" > "$tmp/applied-preview.json"
++  [ "$code" = 200 ] && upgrade_clean_preview ||
++    { why="Preview is not a clean, open Copy workspace after Apply: $code $resp"; return 1; }
++}
++
++# Use Node from this scratch install's tools, never a JSON parser on PATH.
++# Old and new bundle numbers may coexist; either bundled Node can read JSON.
++upgrade_clean_preview() {
++  for node in "$tmp"/libexec/agentbus-tools/*/node/bin/node; do
++    [ -x "$node" ] || continue
++    printf '%s' "$resp" | "$node" -e '
++      let text = "";
++      process.stdin.setEncoding("utf8");
++      process.stdin.on("data", part => text += part);
++      process.stdin.on("end", () => {
++        try {
++          const p = JSON.parse(text);
++          const clean = p.workspace === process.argv[1] && p.isolated === true &&
++            p.unapplied === false && p.count === 0 &&
++            Array.isArray(p.files) && p.files.length === 0 &&
++            Array.isArray(p.conflicts) && p.conflicts.length === 0 &&
++            p.next_before === null && !p.truncated && !p.stale && !p.why;
++          process.exitCode = clean ? 0 : 1;
++        } catch { process.exitCode = 1; }
++      });
++    ' "$copy_ws"
++    return $?
++  done
++  return 1
++}
++
+ step_sandbox() {
+   new_session sandbox || return 1
+   # First a Sandbox turn under the default rules, which allow edits: it must
+@@ -365,6 +496,9 @@ step_apply() {
+   done
+   [ "$code" = 200 ] || { why="no apply outcome in 60s"; return 1; }
+   [ "$(field kind)" = workspace.applied ] && [ "$(field result)" = applied ] || { why="the apply did not apply: $resp"; return 1; }
++  if [ -n "$upgrade_from" ]; then
++    printf '%s\n' "$resp" > "$tmp/upgrade-apply.json"
++  fi
+   [ -f "$proj/copy.txt" ] || { why="the apply ran, and the project has no copy.txt"; return 1; }
+   if [ "$real" = no ]; then
+     [ "$(cat "$proj/copy.txt")" = "written by the launch check" ] || { why="copy.txt in the project does not hold what the turn wrote"; return 1; }
+@@ -411,7 +545,11 @@ trap 'step_stop >/dev/null 2>&1' EXIT
+ trap 'exit 130' INT TERM
+ 
+ failed=
+-for s in install up agents session copy sandbox review apply; do
++steps="install up agents session copy sandbox review apply"
++if [ -n "$upgrade_from" ]; then
++  steps="install up agents session copy upgrade_prepare upgrade_stop upgrade_install up upgrade_preview apply upgrade_verify"
++fi
++for s in $steps; do
+   if [ -n "$failed" ]; then
+     say "FAIL $s: not run, since $failed failed"
+     continue

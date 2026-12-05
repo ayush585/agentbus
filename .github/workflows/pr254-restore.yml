@@ -1,0 +1,144 @@
+name: PR254 documented backup and restore
+
+on:
+  push:
+    branches: [codex/254-restore-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr254-restore-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      BASE_SHA: 02cdf22c77222e6a6f90c4f167a865b0d27764d1
+      PACKAGE_SHA: a744e093a069dd44b02b0007e1c6d7d514b8a678
+      CHECK_TREE: 0709170c9106dee7d128bded7bd50a859cb23691
+      PATCH_SHA256: 1925f2d6d79f533f14a3a15b42d5edfa6b37d73275e3be0cd2abbca65dc436a7
+      SOURCE_SHA: ab80ec540b824bf52d40cd27fa7f92665d9e2a5c
+      SOURCE_ARTIFACT: '15891885063'
+      SOURCE_DIGEST: 1ad966ab9aecb84421b0f0b124aa634e898dffd321cb4c48015e1e7c42a58a1d
+      TARGET_ARTIFACT: '15921037197'
+      TARGET_DIGEST: 55cd1cf62bcc1bf6241253904b7347ffa1685e10e5fc5015732b951797fda88b
+      TARGET_VERSION: 0.6.12-pr254-a744e09
+      EVIDENCE: ${{ github.workspace }}/restore-evidence
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify and install the exact existing packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE" "$RUNNER_TEMP/source-artifact" "$RUNNER_TEMP/target-artifact"
+          for side in source target; do
+            repo=StaysUp/agentbus
+            id=$SOURCE_ARTIFACT
+            digest=$SOURCE_DIGEST
+            run=47423630157
+            sha=$SOURCE_SHA
+            if [[ "$side" == target ]]; then
+              repo=ayush585/agentbus
+              id=$TARGET_ARTIFACT
+              digest=$TARGET_DIGEST
+              run=47492648688
+              sha=a318657b6df7b0d50f2686fbafca061e4ec6a2b7
+            fi
+            gh api "repos/$repo/actions/artifacts/$id" > "$EVIDENCE/$side-artifact.json"
+            jq -e --arg sha "$sha" --arg digest "sha256:$digest" --argjson run "$run" \
+              '.expired == false and .workflow_run.id == $run and .workflow_run.head_sha == $sha and .digest == $digest' \
+              "$EVIDENCE/$side-artifact.json"
+            gh api "repos/$repo/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$side-artifact.zip"
+            printf '%s  %s\n' "$digest" "$RUNNER_TEMP/$side-artifact.zip" | sha256sum --check
+            unzip -q "$RUNNER_TEMP/$side-artifact.zip" -d "$RUNNER_TEMP/$side-artifact"
+          done
+          (cd "$RUNNER_TEMP/source-artifact/release" && sha256sum --check --strict checksums.txt)
+          (cd "$RUNNER_TEMP/target-artifact" && sha256sum --check --strict checksums.txt)
+          cp "$RUNNER_TEMP/source-artifact/release/checksums.txt" "$EVIDENCE/source-checksums.txt"
+          cp "$RUNNER_TEMP/target-artifact/checksums.txt" "$EVIDENCE/target-checksums.txt"
+          cp "$RUNNER_TEMP/target-artifact/package-provenance.log" "$EVIDENCE/target-original-provenance.log"
+          patch="$GITHUB_WORKSPACE/tools/restore-ci/restore-check.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git diff --name-only "$PACKAGE_SHA" "$BASE_SHA" > "$EVIDENCE/docs-only-paths.txt"
+          printf 'CHANGELOG.md\nREADME.md\n' > "$RUNNER_TEMP/expected-doc-paths"
+          cmp "$EVIDENCE/docs-only-paths.txt" "$RUNNER_TEMP/expected-doc-paths"
+          git show "$BASE_SHA:README.md" > "$EVIDENCE/instructions-README.md"
+          git show "$BASE_SHA:CHANGELOG.md" > "$EVIDENCE/instructions-CHANGELOG.md"
+          git diff "$PACKAGE_SHA" "$BASE_SHA" > "$EVIDENCE/docs-only.patch"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/restore-check" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/restore-check" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/restore-check" write-tree)" = "$CHECK_TREE"
+          git -C "$RUNNER_TEMP/restore-check" diff --exit-code
+          AGENTBUS_INSTALL_DIR="$RUNNER_TEMP/package-from/bin" AGENTBUS_VERSION=0.6.11 \
+            AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/source-artifact/release" \
+            sh "$RUNNER_TEMP/restore-check/install.sh" 2>&1 | tee "$EVIDENCE/source-install.log"
+          AGENTBUS_INSTALL_DIR="$RUNNER_TEMP/package-to/bin" AGENTBUS_VERSION="$TARGET_VERSION" \
+            AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/target-artifact" \
+            sh "$RUNNER_TEMP/restore-check/install.sh" 2>&1 | tee "$EVIDENCE/target-install.log"
+          "$RUNNER_TEMP/package-from/bin/agentbus" version | tee "$EVIDENCE/source-version.log"
+          "$RUNNER_TEMP/package-to/bin/agentbus" version | tee "$EVIDENCE/target-version.log"
+          grep -Fx "agentbus 0.6.11 (commit $SOURCE_SHA)" "$EVIDENCE/source-version.log"
+          grep -Fx "agentbus $TARGET_VERSION (commit $PACKAGE_SHA)" "$EVIDENCE/target-version.log"
+          sha256sum "$RUNNER_TEMP/package-from/bin/agentbus" "$RUNNER_TEMP/package-to/bin/agentbus" > "$EVIDENCE/installed-binaries.sha256"
+          {
+            printf 'carrier=%s\nbase=%s\ncheck_tree=%s\npatch_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$CHECK_TREE" "$PATCH_SHA256"
+            printf 'source=official unpublished v0.6.11 CI candidate\nsource_commit=%s\n' "$SOURCE_SHA"
+            printf 'target=exact previous PR254 package, no rebuild\ntarget_version=%s\n' "$TARGET_VERSION"
+            uname -a
+            go version
+          } > "$EVIDENCE/provenance.log"
+
+      - name: Run four restore histories three times
+        working-directory: ${{ runner.temp }}/restore-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep routine module-download notices in setup evidence rather than
+          # the test driver's stderr, which the classifier requires to be empty.
+          go mod download 2>&1 | tee "$EVIDENCE/dependency-setup.log"
+          status=0
+          for repeat in 1 2 3; do
+            set +e
+            CGO_ENABLED=1 AGENTBUS_PACKAGE_FROM="$RUNNER_TEMP/package-from/bin/agentbus" \
+              AGENTBUS_PACKAGE_TO="$RUNNER_TEMP/package-to/bin/agentbus" \
+              go test -race -tags integration -timeout 10m -run '^TestPackagedCopyRestore$' \
+                -count=1 -json ./cmd/agentbus > "$EVIDENCE/restore-$repeat.json" 2> "$EVIDENCE/restore-$repeat.stderr"
+            result=$?
+            set -e
+            printf '%s\n' "$result" > "$EVIDENCE/restore-$repeat.exit"
+            if [[ "$result" != 0 ]]; then status=1; fi
+          done
+          git diff --exit-code
+          test "$(git write-tree)" = "$CHECK_TREE"
+          printf '%s\n' "$(git write-tree)" > "$EVIDENCE/post-tests-tree.txt"
+          set +e
+          python3 "$GITHUB_WORKSPACE/tools/restore-ci/check-restore.py" "$EVIDENCE"
+          classified=$?
+          set -e
+          printf '%s\n' "$classified" > "$EVIDENCE/classifier.exit"
+          if [[ "$classified" != 0 ]]; then exit "$classified"; fi
+          exit "$status"
+
+      - name: Preserve receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr254-restore-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          retention-days: 14
+          if-no-files-found: error
