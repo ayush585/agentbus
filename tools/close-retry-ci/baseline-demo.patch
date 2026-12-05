@@ -1,9 +1,9 @@
 diff --git a/cmd/agentbus/close_retry_xprocess_integration_test.go b/cmd/agentbus/close_retry_xprocess_integration_test.go
 new file mode 100644
-index 0000000..5355c94
+index 0000000..82f8b72
 --- /dev/null
 +++ b/cmd/agentbus/close_retry_xprocess_integration_test.go
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,387 @@
 +//go:build integration
 +
 +package main
@@ -114,15 +114,21 @@ index 0000000..5355c94
 +				Stopped bool          `json:"stopped"`
 +				Origin  *event.Origin `json:"origin"`
 +			}
++			var recordStore string
 +			readTurn := func(id string) turn {
 +				t.Helper()
 +				code, raw := x.get("/api/v0/turns/" + id)
 +				var one struct {
-+					Turn turn `json:"turn"`
++					Store string `json:"store"`
++					Turn  turn   `json:"turn"`
 +				}
-+				if code != 200 || json.Unmarshal(raw, &one) != nil {
++				if code != 200 || json.Unmarshal(raw, &one) != nil || one.Store == "" {
 +					t.Fatalf("turn: %d %s", code, raw)
 +				}
++				if recordStore != "" && recordStore != one.Store {
++					t.Fatal("restart replaced the control record")
++				}
++				recordStore = one.Store
 +				return one.Turn
 +			}
 +			type seen struct {
@@ -286,7 +292,7 @@ index 0000000..5355c94
 +				}
 +				// The existing reconciler must record the same durable
 +				// reason, including after both processes restart.
-+				request, err := http.NewRequest("GET", x.base+"/api/v0/events", nil)
++				request, err := http.NewRequest("GET", x.base+"/api/v0/events?after=0&store="+recordStore, nil)
 +				if err != nil {
 +					t.Fatal(err)
 +				}
@@ -355,6 +361,9 @@ index 0000000..5355c94
 +					code, raw := x.get("/api/v0/workspaces/" + ws + "/outcome?event=" + closeID)
 +					if code != 200 || !strings.Contains(string(raw), `"workspace.closed"`) {
 +						t.Fatalf("active Close outcome: %d %s", code, raw)
++					}
++					if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
++						t.Fatal("Close after active work did not remove the copy")
 +					}
 +				}
 +				after := reports()

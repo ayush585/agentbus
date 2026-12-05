@@ -36,8 +36,8 @@ jobs:
           mkdir -p "$LOGS"
           base=d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
           packet="$GITHUB_WORKSPACE/tools/close-retry-ci"
-          printf '%s  %s\n' 51b5c944bcab116a0bc46aaa08493eeb47b6b1b25d8b57ce525a9e41c31288a4 "$packet/candidate.patch" | sha256sum --check
-          printf '%s  %s\n' 76c3b0b7a9048f020c343fb919217ab9d82c6d6f9ec5a20157f8ca116137fdca "$packet/baseline-demo.patch" | sha256sum --check
+          printf '%s  %s\n' 7ab0623173ecd7f49d573515032eeb7bef50a929f651af9fdbb97de95f6b3cad "$packet/candidate.patch" | sha256sum --check
+          printf '%s  %s\n' d3bfad9d26585541419384309807534788cf815736cdc1b71df555c5a573dd6b "$packet/baseline-demo.patch" | sha256sum --check
           git fetch https://github.com/StaysUp/agentbus.git "$base"
           target="$RUNNER_TEMP/close-retry"
           git -c core.autocrlf=false worktree add --detach "$target" "$base"
@@ -47,7 +47,7 @@ jobs:
           git -C "$target" diff --exit-code
           git -C "$target" write-tree > "$LOGS/source.tree"
           if [ '${{ matrix.variant }}' = prototype ]; then
-            test "$(cat "$LOGS/source.tree")" = 6d40b8242b76e1a56e25dfe4182ec7a2230b92ea
+            test "$(cat "$LOGS/source.tree")" = 20d36c4583c60d94be1bdf78dfbfafa5287b408d
           fi
           {
             printf 'carrier=%s\nbase=%s\nvariant=%s\n' "$GITHUB_SHA" "$base" '${{ matrix.variant }}'

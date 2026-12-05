@@ -27,10 +27,10 @@ index 26bfaaf..bf885ac 100644
  		}
 diff --git a/cmd/agentbus/close_retry_xprocess_integration_test.go b/cmd/agentbus/close_retry_xprocess_integration_test.go
 new file mode 100644
-index 0000000..5355c94
+index 0000000..82f8b72
 --- /dev/null
 +++ b/cmd/agentbus/close_retry_xprocess_integration_test.go
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,387 @@
 +//go:build integration
 +
 +package main
@@ -141,15 +141,21 @@ index 0000000..5355c94
 +				Stopped bool          `json:"stopped"`
 +				Origin  *event.Origin `json:"origin"`
 +			}
++			var recordStore string
 +			readTurn := func(id string) turn {
 +				t.Helper()
 +				code, raw := x.get("/api/v0/turns/" + id)
 +				var one struct {
-+					Turn turn `json:"turn"`
++					Store string `json:"store"`
++					Turn  turn   `json:"turn"`
 +				}
-+				if code != 200 || json.Unmarshal(raw, &one) != nil {
++				if code != 200 || json.Unmarshal(raw, &one) != nil || one.Store == "" {
 +					t.Fatalf("turn: %d %s", code, raw)
 +				}
++				if recordStore != "" && recordStore != one.Store {
++					t.Fatal("restart replaced the control record")
++				}
++				recordStore = one.Store
 +				return one.Turn
 +			}
 +			type seen struct {
@@ -313,7 +319,7 @@ index 0000000..5355c94
 +				}
 +				// The existing reconciler must record the same durable
 +				// reason, including after both processes restart.
-+				request, err := http.NewRequest("GET", x.base+"/api/v0/events", nil)
++				request, err := http.NewRequest("GET", x.base+"/api/v0/events?after=0&store="+recordStore, nil)
 +				if err != nil {
 +					t.Fatal(err)
 +				}
@@ -383,6 +389,9 @@ index 0000000..5355c94
 +					if code != 200 || !strings.Contains(string(raw), `"workspace.closed"`) {
 +						t.Fatalf("active Close outcome: %d %s", code, raw)
 +					}
++					if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
++						t.Fatal("Close after active work did not remove the copy")
++					}
 +				}
 +				after := reports()
 +				if v.calls() != 2 || len(after) != 2 || after[1].Cwd != copyDir {
@@ -411,7 +420,7 @@ index 0000000..5355c94
 +}
 diff --git a/jobs/close_retry_test.go b/jobs/close_retry_test.go
 new file mode 100644
-index 0000000..4de08a0
+index 0000000..09a92d5
 --- /dev/null
 +++ b/jobs/close_retry_test.go
 @@ -0,0 +1,82 @@
@@ -441,7 +450,7 @@ index 0000000..4de08a0
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	first, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Workspace: "ws_a"}, queue.Links{})
++	first, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Workspace: "ws_a", Session: "s_a"}, queue.Links{})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -499,10 +508,10 @@ index 0000000..4de08a0
 +}
 diff --git a/queue/close_retry_test.go b/queue/close_retry_test.go
 new file mode 100644
-index 0000000..5744992
+index 0000000..7840d03
 --- /dev/null
 +++ b/queue/close_retry_test.go
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,274 @@
 +package queue
 +
 +import (
@@ -726,6 +735,9 @@ index 0000000..5744992
 +	retry := pendingCloseRetry(t, q, r, "", "s_legacy")
 +	// The same workspace spelling in another team is not this person's
 +	// workspace. Use an actual failed turn in that team's queue.
++	if _, err := q.db.Exec(`INSERT INTO teams(id, created) VALUES('other', 0)`); err != nil {
++		t.Fatal(err)
++	}
 +	r2, err := q.RegisterRunner("other", "r", nil, "other-token", &Capabilities{Wall: testWall()})
 +	if err != nil {
 +		t.Fatal(err)
@@ -823,3 +835,25 @@ index bd889d6..18eb4f4 100644
  // ContinuePrompt is the prompt of a turn that continues one whose vendor
  // could not be reached. Fixed wording: the history before it says what the
  // failed turn was asked and did.
+diff --git a/store/turns.go b/store/turns.go
+index eeab72e..b4663fe 100644
+--- a/store/turns.go
++++ b/store/turns.go
+@@ -50,7 +50,7 @@ type Turn struct {
+ 	State      string     `json:"state" doc:"queued, running, finished, failed or stopped. queued: asked for, and no runner has started it yet. A run's turn: running until its child exits, then finished on exit code 0, stopped when someone stopped it, else failed. Every turn since 0.6.10 is a run's: a model call never starts one. A turn a record from before holds with no run (one a model call started): finished once it has a turn.completed, else running. A turn is never retried once it runs: a runner lost before the start puts it back in the queue with the same id, and one lost while it runs fails it. A turn the person sends starts once no turn runs in its workspace and its session's earlier turns have ended; it goes ahead of delegated turns that have not started. A delegated turn (one an agent started, or a reply delivered into a session an agent started) waits for a place: one machine runs at most its turns at once of them at once (capacity in GET /api/v0/runners; by default what its runner reports)."`
+ 	Outcome    string     `json:"outcome,omitempty" doc:"The outcome of the turn's latest turn.completed, when it has one."`
+ 	ExitCode   *int       `json:"exit_code,omitempty" doc:"A run's turn: its child's exit code, once it exited. Absent for a child the service closed on restart."`
+-	Stopped    bool       `json:"stopped,omitempty" doc:"A run's turn: someone stopped it with POST /api/v0/turns/{id}/stop. Its state is then stopped."`
++	Stopped    bool       `json:"stopped,omitempty" doc:"Someone stopped the turn with POST /api/v0/turns/{id}/stop, or a successful explicit workspace Close stopped its pending automatic retry. Its state is then stopped; a retry stopped by Close has error workspace_closed and never started."`
+ 	Unsettled  bool       `json:"unsettled,omitempty" doc:"A run's turn: its run.ended says the gateway could not confirm that every model call was stored, as for a turn the service closed on restart. Own replay does not continue from it."`
+ 	// Discarded marks a turn whose file changes a discard dropped (POST
+ 	// /api/v0/workspaces/{id}/discard), as Applied marks a turn an apply put in
+@@ -58,7 +58,7 @@ type Turn struct {
+ 	// copy. A turn id is in a workspace.discarded's dropped_turns for its own
+ 	// workspace.
+ 	Discarded bool   `json:"discarded,omitempty" doc:"The turn's file changes were dropped by a discard of its workspace. Its conversation stays in the record; its edits are gone from the copy, as after a discard."`
+-	Error     string `json:"error,omitempty" doc:"A failed run's turn: why it failed, why its child could not start, from its run.ended; else the error of its last model call's reply, when the vendor or control's relay refused that call with a status other than 200; else its run.ended's error: the agent's own error line from its stderr (the first line that starts with error or fatal, else the first that is not a list item, at most 300 bytes), or its exit code. A failure its harness knows reads in plain words that say what to do, and the agent's line is then in error_tail. Its state is then failed. A turn from before 0.5.7 whose run.ended has no error takes the error line of error_tail."`
++	Error     string `json:"error,omitempty" doc:"For a pending automatic retry stopped by a successful explicit workspace Close: workspace_closed. For a turn that ended before starting: its refusal or saved reason. A failed run's turn: why it failed, why its child could not start, from its run.ended; else the error of its last model call's reply, when the vendor or control's relay refused that call with a status other than 200; else its run.ended's error: the agent's own error line from its stderr (the first line that starts with error or fatal, else the first that is not a list item, at most 300 bytes), or its exit code. A failure its harness knows reads in plain words that say what to do, and the agent's line is then in error_tail. Its state is then failed. A turn from before 0.5.7 whose run.ended has no error takes the error line of error_tail."`
+ 	ErrorTail string `json:"error_tail,omitempty" doc:"A run's turn whose agent exited with an error: the last lines it wrote to stderr, from its run.ended (at most 20 lines and 2 KiB, anything shaped like a secret hidden)."`
+ 	// OutputBytes: how much a turn with no model's command line wrote, from
+ 	// its run.ended. The output itself is text, which the list never carries:
