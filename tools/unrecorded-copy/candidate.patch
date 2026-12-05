@@ -225,10 +225,10 @@ index 1b1434d6408381b4bc232f6b046af2ae72b4b94e..f5ef49439125149d6c561f5dc2c2d642
  				fakePost(p, b, st.Out)
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e8da01009
+index 0000000000000000000000000000000000000000..34da5cb356f89b4a2eebe88a3f697cc8578b955b
 --- /dev/null
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,539 @@
 +//go:build integration
 +
 +package main
@@ -330,7 +330,7 @@ index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e
 +	steps := map[string][]map[string]any{
 +		"t1": {{"write": "a.txt=ours\n"}},
 +		"t2": {{"write": "b.txt=t2 work\n"}, {"sh": "chmod 0 data", "out": s.shellOut}},
-+		"t3": {{"sh": "chmod 755 data", "out": s.shellOut}, {"write": "c.txt=t3\n"}},
++		"t3": {{"write": "c.txt=t3\n"}},
 +	}
 +	for prompt, list := range steps {
 +		steps[prompt] = append(append([]map[string]any{{"call": json.RawMessage(claudeMain("@PROMPT@"))}}, list...),
@@ -514,18 +514,6 @@ index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e
 +	})
 +	code, raw := s.x.get("/api/v0/turns/" + st.Turn)
 +	s.evidence(prompt, json.RawMessage(raw))
-+	if prompt == "t3" {
-+		mode := "<absent>"
-+		if info, err := os.Stat(filepath.Join(s.copyDir(), "data")); err == nil {
-+			mode = info.Mode().String()
-+		} else if !os.IsNotExist(err) {
-+			s.t.Fatal(err)
-+		}
-+		s.evidence("recovery_command", map[string]string{
-+			"result":    s.file(filepath.Dir(s.shellOut), filepath.Base(s.shellOut)),
-+			"data_mode": mode,
-+		})
-+	}
 +	if code != 200 || s.x.turnState(st.Turn) != want {
 +		s.t.Fatalf("%s: %d %s, want %s", prompt, code, raw, want)
 +	}
@@ -623,6 +611,38 @@ index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e
 +	return w.Closed != nil
 +}
 +
++// Follow the failure's guidance: the person makes the locked folder readable
++// before sending another turn. A new sandbox deliberately makes an unreadable
++// folder read-only, so asking the next agent to chmod it cannot repair it.
++// This changes permissions only; it must not recreate or replace lost edits.
++func (s *unrecordedCopy) makeReadable() {
++	s.t.Helper()
++	dir := filepath.Join(s.copyDir(), "data")
++	before, err := os.Stat(dir)
++	if os.IsNotExist(err) && s.closed() {
++		s.evidence("person_recovery", map[string]any{"copy_absent": true})
++		return
++	}
++	if err != nil {
++		s.t.Fatal(err)
++	}
++	work := s.file(s.copyDir(), "b.txt")
++	if err := os.Chmod(dir, 0o755); err != nil {
++		s.t.Fatal(err)
++	}
++	after, err := os.Stat(dir)
++	if err != nil || after.Mode().Perm() != 0o755 {
++		s.t.Fatalf("person could not make the folder readable: %v", err)
++	}
++	if s.file(s.copyDir(), "b.txt") != work || s.file(s.copyDir(), "data/seed.sql") != "insert\n" {
++		s.t.Fatal("making the folder readable changed its content")
++	}
++	s.evidence("person_recovery", map[string]any{
++		"copy_absent": false, "before_mode": before.Mode().String(),
++		"after_mode": after.Mode().String(), "b.txt": work, "seed.sql": "insert\n",
++	})
++}
++
 +func TestUnrecordedCopySurvivesPutAwayAndRestart(t *testing.T) {
 +	s := newUnrecordedCopy(t, true)
 +	first := s.turn("t1", "finished")
@@ -637,6 +657,7 @@ index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e
 +		t.Errorf("UNRECORDED_PUT_AWAY_LOSS: automatic cleanup did not keep unrecorded work: %+v", e)
 +	}
 +	s.evidence("copy_after_put_away", map[string]string{"b.txt": s.file(s.copyDir(), "b.txt")})
++	s.makeReadable()
 +	third := s.turn("t3", "finished")
 +	s.apply(third)
 +	got := map[string]string{"a.txt": s.file(s.folder, "a.txt"), "b.txt": s.file(s.folder, "b.txt"), "c.txt": s.file(s.folder, "c.txt")}
@@ -735,6 +756,7 @@ index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e
 +		}
 +	}
 +	s.restart(0)
++	s.makeReadable()
 +	third := s.turn("t3", "finished")
 +	s.apply(third)
 +	got := map[string]string{"a.txt": s.file(s.folder, "a.txt"), "b.txt": s.file(s.folder, "b.txt"), "c.txt": s.file(s.folder, "c.txt"), "inner": s.file(s.folder, "inner")}

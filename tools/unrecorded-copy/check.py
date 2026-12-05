@@ -78,6 +78,7 @@ for variant, (events, stderr) in raw.items():
             assert counts["clean_control"] == 2 and counts["put_away"] == 2, (variant, name, counts)
         else:
             assert counts["t2"] == 2 and counts["t3"] == 2, (variant, name, counts)
+            assert counts["person_recovery"] == 2, (variant, name, "missing permission-only recovery")
             if name == "TestUnrecordedCopySurvivesPutAwayAndRestart":
                 assert counts["folder_after_recovery"] == 2 and counts["put_away"] == 2, (variant, name, counts)
             else:
