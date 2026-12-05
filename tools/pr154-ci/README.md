@@ -1,41 +1,21 @@
-# Current run: refusal recovery semantics
+# Fork-only validation for the proposed durable refusal fix
 
-The full gate for production tree b777e33 passed in run 47464189685.
-This follow-up reconstructs the SAME production tree, adds only the pinned
-queue diagnostic test, and runs it three times under the race detector.
-It also runs current main's done-delivery tests unchanged, three times.
-The old full-gate workflow is preserved in commit 0720c07771c67efd3b8f9f22c82443a3c2f03037.
+The PR remains 157f14a. The persistence/ordering choice was sent to Oluwaseyi:
+https://github.com/StaysUp/agentbus/pull/154#issuecomment-7431044544
 
-The owed-notice assertion may fail; CI preserves its actual exit status.
-This is investigation evidence, not a production fix or a replacement gate.
-The existing PR branch and upstream remain unchanged.
+This CI-only carrier reconstructs current main d9fe2e4 plus candidate.patch,
+requires exact staged tree 92764208fcd96f454bb037115896693e273550fa, and checks
+patch SHA-256 a0eb1ee15f8d70bfc3089eef550b42b1f34f6c7af5cfc5dca70ea46274a3c851.
+It runs focused refusal/Done race tests three times, then the full unchanged
+make gate. The built binary runs only after the gate passes. Logs and the
+exact tree identity are retained even on failure. A failed full gate triggers
+a baseline gate on the same runner; it does not turn the candidate green.
 
----
+The earlier semantics investigation is preserved in carrier 1e7406c and
+run 47471875510. The prior b777e33 full gate passed in run 47464189685.
+The old diagnostic .go.txt file remains historical and is NOT applied by this
+workflow; the current tests are inside the verified candidate patch.
 
-# Fork-only validation for PR #154
-
-This branch carries CI infrastructure, not the PR update. Push only to
-`ayush585/agentbus`, branch `codex/154-linux-gate`, after authorization.
-It must not be merged into upstream or used as the PR's head.
-
-The workflow reconstructs the candidate from:
-
-- base `d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a`;
-- `candidate.patch`, SHA-256
-  `b841b2d1bb4530c3c21d9cf0216a7cd22b13e047a9296cf4ac259a2107ba7cb5`;
-- required result tree `b777e33d5b4690f9e100b8d249d36dfc03b2b0e0`.
-
-It checks those identities before running the repository's unchanged
-`make gate` in a separate worktree. The candidate contains none of this
-carrier's workflow, documentation or patch files, and no Windows overlay.
-It executes the resulting binary's `version` command only after a passing gate.
-The directory's attributes preserve the patch bytes and keep its diff context
-from being mistaken for new source indentation by the carrier's whitespace check.
-
-A failing candidate triggers the base gate on the same runner. Both exit codes
-and complete logs are saved. The workflow remains red if the candidate failed,
-even if the base fails too. A matching base failure is evidence for investigation,
-not permission to call the candidate gate green. A cancellation or timeout is
-incomplete validation.
-
-No new PR, upstream comment or PR-head push is part of this workflow.
+Push only to ayush585/agentbus, branch codex/154-linux-gate. Do not merge
+this carrier into the PR or upstream. The production revision stays local
+pending design review; this branch only supplies the Linux runtime.

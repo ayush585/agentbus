@@ -27,10 +27,10 @@ index 8b53c10..a939b9b 100644
  // firstTurn runs the three calls a first turn now needs (POST /workspaces, POST
 diff --git a/api/refused_integration_test.go b/api/refused_integration_test.go
 new file mode 100644
-index 0000000..d521879
+index 0000000..4c2035c
 --- /dev/null
 +++ b/api/refused_integration_test.go
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,181 @@
 +//go:build integration
 +
 +package api
@@ -63,11 +63,17 @@ index 0000000..d521879
 +// as a record that is briefly unwritable. Every other write goes through.
 +type failRefused struct {
 +	*store.Store
-+	failed atomic.Int32
++	failed      atomic.Int32
++	afterAppend bool
 +}
 +
 +func (f *failRefused) AppendOnce(e event.Event) (bool, error) {
 +	if e.Kind == event.DeliveryRefused && f.failed.CompareAndSwap(0, 1) {
++		if f.afterAppend {
++			if _, err := f.Store.AppendOnce(e); err != nil {
++				return false, err
++			}
++		}
 +		return false, errors.New("injected: the record is not writable")
 +	}
 +	return f.Store.AppendOnce(e)
@@ -164,39 +170,50 @@ index 0000000..d521879
 +	heldOnce(t, e, p, into)
 +}
 +
-+// The notice's write fails once. Both reporting modes keep the result
-+// pending: every leaves its cursor, done retains its held result. Test the
-+// observable outcome rather than requiring both to use the same cursor.
++// The notice's write fails once, before or after the event reached the store.
++// Both reporting modes keep the exact
++// notice pending independently of the acknowledged result. Test the
++// observable outcome rather than the cursor or held result.
 +func TestRefusedNoticeSurvivesAFailedWrite(t *testing.T) {
 +	for _, report := range []string{queue.OnReportEvery, queue.OnReportDone} {
-+		t.Run(report, func(t *testing.T) {
-+			var rec *failRefused
-+			e, p, into := capWatch(t, stack{record: func(st *store.Store) jobs.Recorder {
-+				rec = &failRefused{Store: st}
-+				return rec
-+			}}, report)
-+			read := recordReader(e.store)
-+			n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil)
-+			if rec.failed.Load() != 1 {
-+				t.Fatal("the injected failure did not happen")
++		for _, afterAppend := range []bool{false, true} {
++			name := report + "/before_append"
++			if afterAppend {
++				name = report + "/after_append"
 +			}
-+			if n != 0 || err == nil || !strings.Contains(err.Error(), "injected") {
-+				t.Fatalf("the failed write's sweep: %d, %v; want no delivery and the write error", n, err)
-+			}
-+			if got, turns := refusedIn(t, e, into); len(got) != 0 || turns != 0 {
-+				t.Fatalf("after the failed write: notices %+v, turns %d; want none", got, turns)
-+			}
-+			for range 2 {
-+				if n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil); n != 0 || err != nil {
-+					t.Fatalf("recovery sweep: %d, %v", n, err)
++			t.Run(name, func(t *testing.T) {
++				var rec *failRefused
++				e, p, into := capWatch(t, stack{record: func(st *store.Store) jobs.Recorder {
++					rec = &failRefused{Store: st, afterAppend: afterAppend}
++					return rec
++				}}, report)
++				read := recordReader(e.store)
++				n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil)
++				if rec.failed.Load() != 1 {
++					t.Fatal("the injected failure did not happen")
 +				}
-+				heldOnce(t, e, p, into)
-+			}
-+		})
++				if n != 0 || err == nil || !strings.Contains(err.Error(), "injected") {
++					t.Fatalf("the failed write's sweep: %d, %v; want no delivery and the write error", n, err)
++				}
++				want := 0
++				if afterAppend {
++					want = 1
++				}
++				if got, turns := refusedIn(t, e, into); len(got) != want || turns != 0 {
++					t.Fatalf("after the failed write: notices %+v, turns %d; want %d notices and no turns", got, turns, want)
++				}
++				for range 2 {
++					if n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil); n != 0 || err != nil {
++						t.Fatalf("recovery sweep: %d, %v", n, err)
++					}
++					heldOnce(t, e, p, into)
++				}
++			})
++		}
 +	}
 +}
 diff --git a/api/routes.go b/api/routes.go
-index 2be1f98..a75b32c 100644
+index 2be1f98..d8f3206 100644
 --- a/api/routes.go
 +++ b/api/routes.go
 @@ -279,7 +279,7 @@ var routes = slices.Concat([]route{
@@ -204,7 +221,7 @@ index 2be1f98..a75b32c 100644
  			"A turn token may watch a session it may read, its own too, and the replies go to a session it may read: its own when it leaves session out. " +
  			"The main token may watch any session and names the session to deliver to. " +
 -			"Registering an on costs nothing. Each turn it delivers is a turn the registering turn asked for, in its request tree, and held to the cost cap (Settings, Limits). It stays at the registering turn's level (level 1 for the person's own turn), since depth counts asking, not hearing back. One delivery is free: the person's own turn hearing back in the session it started. A delivery past a cap is not made, and delivery.refused in the session it was for says why. " +
-+			"Registering an on costs nothing. Each turn it delivers is a turn the registering turn asked for, in its request tree, and held to the cost cap (Settings, Limits). It stays at the registering turn's level (level 1 for the person's own turn), since depth counts asking, not hearing back. One delivery is free: the person's own turn hearing back in the session it started. A delivery past a cap is not made, and delivery.refused in the session it was for says why. If recording that refusal fails, the result stays pending for another check. " +
++			"Registering an on costs nothing. Each turn it delivers is a turn the registering turn asked for, in its request tree, and held to the cost cap (Settings, Limits). It stays at the registering turn's level (level 1 for the person's own turn), since depth counts asking, not hearing back. One delivery is free: the person's own turn hearing back in the session it started. A delivery past a cap is not made, and delivery.refused in the session it was for says why. A refused delivery is settled even if publishing its notice fails: the exact notice stays pending for another check, across restarts and newer results, without holding up other deliveries. Its notice may therefore appear after a dependent result. " +
  			"An on may not deliver in a circle: the session it delivers to may not be the one it watches, nor one whose replies already reach the watched session through other ons (409). " +
  			"A second on with the same event, filter, session and report returns the first, so a reply is delivered once, and an idempotency_key sent with it is bound to that first on; one with another report is 409. " +
  			"The same key with the same fields always returns the on it names, removed or not, so a retry never makes a second; with other fields it is 409. A session a turn opens already has one, delivering to that turn's session (POST /api/v0/sessions), so an on registered the same way returns it.\n\n" +
@@ -237,7 +254,7 @@ index ae0aa4e..71516b0 100644
  		t.Fatal(err)
  	}
 diff --git a/jobs/jobs.go b/jobs/jobs.go
-index f0a3257..705584f 100644
+index f0a3257..d8ad6b6 100644
 --- a/jobs/jobs.go
 +++ b/jobs/jobs.go
 @@ -349,12 +349,14 @@ func New(cfg Config) (*Server, error) {
@@ -245,10 +262,12 @@ index f0a3257..705584f 100644
  		// A delivery an on refused, such as one past a cap, is the record's
  		// too, so the person sees why a result never came.
 -		cfg.Queue.ReportRefusedWith(func(on, session string, work queue.Job, why string) {
-+		cfg.Queue.ReportRefusedWith(func(on, session string, work queue.Job, why string) error {
- 			e := event.Event{ID: "dr_" + on + "_" + work.Turn, Kind: event.DeliveryRefused, Time: time.Now().UTC(),
- 				Session: session, Error: why, Origin: &event.Origin{Kind: event.OriginResult, Session: queue.ResultSession(work), Turn: work.Turn}}
+-			e := event.Event{ID: "dr_" + on + "_" + work.Turn, Kind: event.DeliveryRefused, Time: time.Now().UTC(),
+-				Session: session, Error: why, Origin: &event.Origin{Kind: event.OriginResult, Session: queue.ResultSession(work), Turn: work.Turn}}
 -			if _, err := rec.AppendOnce(e); err != nil && s.Logf != nil {
++		cfg.Queue.ReportRefusedWith(func(n queue.Refusal) error {
++			e := event.Event{ID: "dr_" + n.On + "_" + n.Turn, Kind: event.DeliveryRefused, Time: n.Time,
++				Session: n.Session, Error: n.Reason, Origin: &event.Origin{Kind: event.OriginResult, Session: n.OriginSession, Turn: n.Turn}}
 +			_, err := rec.AppendOnce(e)
 +			if err != nil && s.Logf != nil {
  				s.Logf("store.error what=%s", event.DeliveryRefused)
@@ -257,8 +276,66 @@ index f0a3257..705584f 100644
  		})
  	}
  	return s, nil
+diff --git a/queue/asked.go b/queue/asked.go
+index 3cd70b4..26ff922 100644
+--- a/queue/asked.go
++++ b/queue/asked.go
+@@ -147,8 +147,9 @@ func (q *Queue) SessionFolder(team, session string) (ref, machine string, repo b
+ // or by agent), after any turn running in toSession. It says the queued
+ // turn's id, or why none could be made (a plain reason, not an error) — and
+ // returns ErrFull, and no id, when the queue is full so the caller can try
+-// again later. It writes no dedupe row: the caller (FireOns, on.go) records
+-// the fire in on_fires so a result is carried exactly once. The turn runs on
++// again later. It saves a refusal and its notice in on_fires before returning;
++// callers acknowledge scheduling, never decide whether to save a notice.
++// The turn runs on
+ // the agent of the asking turn, as agent reads it now: every turn names its
+ // agent, and control names this one. name gives a saved agent's name for the
+ // prompt; nil names it by id. agent nil runs it on the asking turn's agent as
+@@ -156,7 +157,18 @@ func (q *Queue) SessionFolder(team, session string) (ref, machine string, repo b
+ // made it (nil for the main token's): the delivered turn is made under them,
+ // so a tree over its cost cap gets no more turns this way either. guard is
+ // createAt's: a delivery it refuses is not made, and its error is returned.
+-func (q *Queue) deliverResult(team, onID, toSession, askingTurn string, j Job, to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf, budget *Limits, guard func(*sql.Tx) error) (string, string, error) {
++func (q *Queue) deliverResult(team, onID, toSession, askingTurn string, j Job, to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf, budget *Limits, guard func(*sql.Tx) error) (id, why string, err error) {
++	// All refusal exits, including future ones, save their notice here. A
++	// failed save prevents acknowledgement; a saved refusal is never retried
++	// as a delivery, even if policy changes before the next check.
++	if why, err = refusedResult(q.db, onID, j.Turn); err != nil || why != "" {
++		return "", why, err
++	}
++	defer func() {
++		if err == nil && why != "" {
++			why, err = q.keepRefusal(onID, toSession, j, why, guard)
++		}
++	}()
+ 	c, err := q.changesOf(j)
+ 	if err != nil {
+ 		return "", "", err
+diff --git a/queue/caps.go b/queue/caps.go
+index bf594b5..fd63804 100644
+--- a/queue/caps.go
++++ b/queue/caps.go
+@@ -391,6 +391,7 @@ func addColumns(db *sql.DB) error {
+ 		{"ons", "filter", "TEXT"},
+ 		{"ons", "report", "TEXT"},
+ 		{"ons", "held", "TEXT"},
++		{"on_fires", "refusal", "TEXT"},
+ 		{"runners", "generation", "INTEGER NOT NULL DEFAULT 0"},
+ 		{"runners", "reported", "INTEGER"},
+ 		{"runners", "probe_ms", "INTEGER NOT NULL DEFAULT 0"},
+@@ -443,6 +444,9 @@ func addColumns(db *sql.DB) error {
+ 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS jobs_turn ON jobs(turn) WHERE turn IS NOT NULL`); err != nil {
+ 		return fmt.Errorf("queue: index jobs.turn: %w", err)
+ 	}
++	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS on_fires_refusal ON on_fires(on_id, key) WHERE refusal IS NOT NULL`); err != nil {
++		return fmt.Errorf("queue: index pending refusals: %w", err)
++	}
+ 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS jobs_tree ON jobs(team, tree) WHERE tree IS NOT NULL`); err != nil {
+ 		return fmt.Errorf("queue: index jobs.tree: %w", err)
+ 	}
 diff --git a/queue/exec_test.go b/queue/exec_test.go
-index bc38f28..0283fa8 100644
+index bc38f28..b7ae395 100644
 --- a/queue/exec_test.go
 +++ b/queue/exec_test.go
 @@ -1,6 +1,8 @@
@@ -270,7 +347,7 @@ index bc38f28..0283fa8 100644
  	"strings"
  	"testing"
  
-@@ -201,6 +203,93 @@ func TestOwnerOnOverACommandDelivers(t *testing.T) {
+@@ -201,6 +203,94 @@ func TestOwnerOnOverACommandDelivers(t *testing.T) {
  	}
  }
  
@@ -300,12 +377,13 @@ index bc38f28..0283fa8 100644
 +	injected := errors.New("injected: the record is not writable")
 +	calls := 0
 +	var notices []refusal
-+	q.ReportRefusedWith(func(on, session string, work Job, why string) error {
++	q.ReportRefusedWith(func(n Refusal) error {
++		on, session, turn, why := n.On, n.Session, n.Turn, n.Reason
 +		calls++
 +		if calls == 1 {
 +			return injected
 +		}
-+		notices = append(notices, refusal{on, session, work.Turn, why})
++		notices = append(notices, refusal{on, session, turn, why})
 +		return nil
 +	})
 +	const removed = "agent a_1 was removed, pick another"
@@ -339,8 +417,8 @@ index bc38f28..0283fa8 100644
 +	if calls != 1 {
 +		t.Fatalf("the reporter was called %d times, want once", calls)
 +	}
-+	if handled {
-+		t.Errorf("after the failed report the on is handled, want it live for the next sweep")
++	if !handled {
++		t.Errorf("after the failed report the refusal is not settled")
 +	}
 +	n, handled, err = sweep("second")
 +	if err != nil || n != 0 {
@@ -365,26 +443,426 @@ index bc38f28..0283fa8 100644
  // turn the person sends while the command still waits goes ahead of it, and the
  // command does not start beside that turn, though the turn was made after it.
 diff --git a/queue/on.go b/queue/on.go
-index 5cc1e8b..367798e 100644
+index 5cc1e8b..515640f 100644
 --- a/queue/on.go
 +++ b/queue/on.go
-@@ -413,7 +413,9 @@ func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to f
+@@ -334,7 +334,8 @@ type DeliverTo struct {
+ 	Fork *Fork
+ }
+ 
+-func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf) (int, error) {
++func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf) (n int, err error) {
++	defer func() { err = errors.Join(err, q.reportRefusals(team)) }()
+ 	if ended == nil {
+ 		return 0, nil // nothing can be known to have ended
+ 	}
+@@ -367,7 +368,6 @@ func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to f
+ 	if err := rows.Err(); err != nil {
+ 		return 0, err
+ 	}
+-	n := 0
+ 	for _, p := range ps {
+ 		var mk Maker
+ 		if err := json.Unmarshal([]byte(p.maker), &mk); err != nil {
+@@ -413,7 +413,6 @@ func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to f
  		if why == "" {
  			n++
  		}
 -		q.reportRefused(p.id, p.session, j, why)
-+		if err := q.reportRefused(p.id, p.session, j, why); err != nil {
-+			return n, err // the on stays live: the next check reports it again
-+		}
  		if _, err := q.db.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
  			p.id, p.subject, did, why, nanos(q.now())); err != nil {
  			return n, fmt.Errorf("queue: write on fire: %w", err)
+diff --git a/queue/queue.go b/queue/queue.go
+index 79c063c..1ae54e1 100644
+--- a/queue/queue.go
++++ b/queue/queue.go
+@@ -320,6 +320,7 @@ CREATE TABLE IF NOT EXISTS on_fires (
+ 	key     TEXT NOT NULL,
+ 	job     TEXT NOT NULL DEFAULT '',
+ 	error   TEXT NOT NULL DEFAULT '',
++	refusal TEXT,
+ 	created INTEGER NOT NULL,
+ 	PRIMARY KEY (on_id, key)
+ );
+diff --git a/queue/refusal.go b/queue/refusal.go
+new file mode 100644
+index 0000000..399a72f
+--- /dev/null
++++ b/queue/refusal.go
+@@ -0,0 +1,131 @@
++package queue
++
++// A refusal is a terminal delivery outcome, not work left to deliver. Keep its
++// notice on the existing fire before acknowledging the result. Publishing it
++// can then fail without changing the decision or holding up other work.
++//
++// As jobs' finisher and turn-end reconciler do, save the fact first, append it
++// with a stable event ID, and acknowledge the append last. A restart between
++// those writes replays the saved fact, never the policy that decided it.
++
++import (
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"time"
++)
++
++// Refusal is the notice owed for one refused delivery. All fields, including
++// the time and reason, are fixed when the refusal is saved.
++type Refusal struct {
++	On            string    `json:"on"`
++	Session       string    `json:"session"`
++	OriginSession string    `json:"origin_session"`
++	Turn          string    `json:"turn"`
++	Reason        string    `json:"reason"`
++	Time          time.Time `json:"time"`
++}
++
++// RefusedReporter appends a saved refusal to the record. It must be idempotent
++// by (On, Turn): a stop after the append but before its acknowledgement retries
++// the same notice. An error leaves the notice pending, not the delivery.
++type RefusedReporter func(Refusal) error
++
++// ReportRefusedWith sets the notice publisher before the queue is used.
++// Without one, refusals remain saved until a publisher is configured.
++func (q *Queue) ReportRefusedWith(r RefusedReporter) { q.refused = r }
++
++// refusedResult reads a terminal refusal, not a held/read or beforeOn marker.
++func refusedResult(db reader, on, turn string) (string, error) {
++	var why string
++	err := db.QueryRow(`SELECT error FROM on_fires WHERE on_id = ? AND key = ? AND error != '' AND error != ?`,
++		on, turn, beforeOn).Scan(&why)
++	if errors.Is(err, sql.ErrNoRows) {
++		return "", nil
++	}
++	return why, err
++}
++
++// keepRefusal saves the exact notice and terminal outcome in one write. It
++// may replace a held/read marker, never an earlier terminal outcome. A done
++// on's guard still decides whether a new outcome is due in this write.
++func (q *Queue) keepRefusal(on, session string, work Job, why string, guard func(*sql.Tx) error) (string, error) {
++	err := q.tx(func(tx *sql.Tx) error {
++		if kept, err := refusedResult(tx, on, work.Turn); err != nil {
++			return err
++		} else if kept != "" {
++			why = kept
++			return nil
++		}
++		if guard != nil {
++			if err := guard(tx); err != nil {
++				return err
++			}
++		}
++		now := q.now().UTC()
++		raw, err := json.Marshal(Refusal{On: on, Session: session, OriginSession: ResultSession(work),
++			Turn: work.Turn, Reason: why, Time: now})
++		if err != nil {
++			return err
++		}
++		_, err = tx.Exec(`INSERT INTO on_fires(on_id, key, job, error, created, refusal) VALUES(?,?,'',?,?,?)
++			ON CONFLICT(on_id, key) DO UPDATE SET error = excluded.error, refusal = excluded.refusal
++			WHERE on_fires.job = '' AND on_fires.error = ''`, on, work.Turn, why, nanos(now), string(raw))
++		return err
++	})
++	return why, err
++}
++
++// reportRefusals publishes saved notices, including those of removed ons.
++// A failed item is left for the next pass; pagination moves past it so later
++// notices are still tried. Scheduling calls this after visiting its ons.
++func (q *Queue) reportRefusals(team string) error {
++	if q.refused == nil {
++		return nil
++	}
++	const page = 100
++	var after int64
++	var first error
++	for {
++		rows, err := q.db.Query(`SELECT f.rowid, f.refusal FROM on_fires f JOIN ons o ON o.id = f.on_id
++			WHERE o.team = ? AND f.refusal IS NOT NULL AND f.rowid > ? ORDER BY f.rowid LIMIT ?`, team, after, page)
++		if err != nil {
++			return errors.Join(first, err)
++		}
++		type item struct {
++			row int64
++			raw string
++		}
++		var pending []item
++		for rows.Next() {
++			var p item
++			if err := rows.Scan(&p.row, &p.raw); err != nil {
++				rows.Close()
++				return errors.Join(first, err)
++			}
++			pending = append(pending, p)
++		}
++		rows.Close()
++		if err := rows.Err(); err != nil {
++			return errors.Join(first, err)
++		}
++		for _, p := range pending {
++			after = p.row
++			var notice Refusal
++			err := json.Unmarshal([]byte(p.raw), &notice)
++			if err == nil {
++				err = q.refused(notice)
++			}
++			if err == nil {
++				_, err = q.db.Exec(`UPDATE on_fires SET refusal = NULL WHERE rowid = ? AND refusal = ?`, p.row, p.raw)
++			}
++			if err != nil && first == nil {
++				first = fmt.Errorf("queue: report refusal: %w", err)
++			}
++		}
++		if len(pending) < page {
++			return first
++		}
++	}
++}
+diff --git a/queue/refusal_test.go b/queue/refusal_test.go
+new file mode 100644
+index 0000000..da5e911
+--- /dev/null
++++ b/queue/refusal_test.go
+@@ -0,0 +1,230 @@
++package queue
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++)
++
++func refusalRig(t *testing.T, mode string) (*reportRig, func(AgentOf) (int, error)) {
++	t.Helper()
++	report := mode
++	if mode == "once" {
++		report = OnReportDone
++	}
++	x := newReportRig(t, report)
++	if mode == "once" {
++		if err := x.q.RemoveOn(DefaultTeam, x.on.ID); err != nil {
++			t.Fatal(err)
++		}
++		var err error
++		x.on, err = x.q.RegisterOn(DefaultTeam, OnTurnCompleted, x.builder.Turn, x.coord.Session, "",
++			Maker{Session: x.coord.Session, Turn: x.coord.Turn})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	a := x.start(x.builder)
++	x.end(a, x.builder, Finished)
++	return x, func(agent AgentOf) (int, error) {
++		if mode == "once" {
++			return x.q.FireOns(DefaultTeam, jobEnded(x.q), nil, nil, agent)
++		}
++		return x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, agent)
++	}
++}
++
++func TestRefusalSaveFailureDoesNotAcknowledge(t *testing.T) {
++	for _, mode := range []string{"once", OnReportEvery, OnReportDone} {
++		t.Run(mode, func(t *testing.T) {
++			x, sweep := refusalRig(t, mode)
++			if _, err := x.q.db.Exec(`CREATE TRIGGER fail_refusal_save BEFORE INSERT ON on_fires
++				WHEN NEW.refusal IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected save failure'); END`); err != nil {
++				t.Fatal(err)
++			}
++			calls := 0
++			x.q.ReportRefusedWith(func(Refusal) error { calls++; return nil })
++			refuse := func(Spec) (Spec, string) { return Spec{}, "agent was removed" }
++			if n, err := sweep(refuse); n != 0 || err == nil || !strings.Contains(err.Error(), "injected save failure") {
++				t.Fatalf("failed save: %d %v", n, err)
++			}
++			if calls != 0 || len(x.heard()) != 0 {
++				t.Fatalf("failed save published %d notices, delivered %d turns", calls, len(x.heard()))
++			}
++			if why, err := refusedResult(x.q.db, x.on.ID, x.builder.Turn); err != nil || why != "" {
++				t.Fatalf("failed save kept refusal %q, %v", why, err)
++			}
++			if _, err := x.q.db.Exec(`DROP TRIGGER fail_refusal_save`); err != nil {
++				t.Fatal(err)
++			}
++			x.reopen()
++			x.q.ReportRefusedWith(func(Refusal) error { calls++; return nil })
++			for range 2 {
++				if n, err := sweep(refuse); n != 0 || err != nil {
++					t.Fatalf("retry: %d %v", n, err)
++				}
++			}
++			if calls != 1 || len(x.heard()) != 0 {
++				t.Fatalf("recovery published %d notices, delivered %d turns", calls, len(x.heard()))
++			}
++		})
++	}
++}
++
++// Stop after the refusal is saved, before its caller can advance the cursor,
++// release the hold or turn the one-shot off. A restart with permissive policy
++// must finish that refusal, never turn it into a delivery.
++func TestRefusalSurvivesSchedulingAcknowledgementFailure(t *testing.T) {
++	for _, mode := range []string{"once", OnReportEvery, OnReportDone} {
++		t.Run(mode, func(t *testing.T) {
++			x, sweep := refusalRig(t, mode)
++			if _, err := x.q.db.Exec(`CREATE TRIGGER fail_refusal_ack BEFORE UPDATE ON ons
++				WHEN EXISTS (SELECT 1 FROM on_fires f WHERE f.on_id = NEW.id AND f.refusal IS NOT NULL)
++				BEGIN SELECT RAISE(ABORT, 'injected acknowledgement failure'); END`); err != nil {
++				t.Fatal(err)
++			}
++			when := x.q.now().UTC()
++			const why = "the original refusal"
++			if n, err := sweep(func(Spec) (Spec, string) { return Spec{}, why }); n != 0 ||
++				err == nil || !strings.Contains(err.Error(), "injected acknowledgement failure") {
++				t.Fatalf("interrupted acknowledgement: %d %v", n, err)
++			}
++			if _, err := x.q.db.Exec(`DROP TRIGGER fail_refusal_ack`); err != nil {
++				t.Fatal(err)
++			}
++			x.reopen()
++			// Notice publication and scheduling may resume much later.
++			x.q.now = func() time.Time { return when.Add(24 * time.Hour) }
++			calls := 0
++			x.q.ReportRefusedWith(func(n Refusal) error {
++				calls++
++				if n.On != x.on.ID || n.Session != x.coord.Session || n.OriginSession != x.builder.Session ||
++					n.Turn != x.builder.Turn || n.Reason != why || !n.Time.Equal(when) {
++					t.Fatalf("notice changed across restart: %+v", n)
++				}
++				return nil
++			})
++			for range 2 {
++				if n, err := sweep(nil); n != 0 || err != nil {
++					t.Fatalf("recovered with delivery permitted: %d %v", n, err)
++				}
++			}
++			if calls != 1 || len(x.heard()) != 0 {
++				t.Fatalf("recovery published %d notices, delivered %d turns", calls, len(x.heard()))
++			}
++		})
++	}
++}
++
++// A stop after a successful append but before clearing its pending field must
++// retry the same notice. The publisher's stable key makes that append once.
++func TestRefusalSurvivesPublicationAcknowledgementFailureAndRemoval(t *testing.T) {
++	x, sweep := refusalRig(t, OnReportDone)
++	if _, err := x.q.db.Exec(`CREATE TRIGGER fail_notice_ack BEFORE UPDATE OF refusal ON on_fires
++		WHEN OLD.refusal IS NOT NULL AND NEW.refusal IS NULL
++		BEGIN SELECT RAISE(ABORT, 'injected notice acknowledgement failure'); END`); err != nil {
++		t.Fatal(err)
++	}
++	saved := map[string]Refusal{}
++	calls := 0
++	publish := func(n Refusal) error {
++		calls++
++		key := n.On + "/" + n.Turn
++		if old, ok := saved[key]; ok && old != n {
++			t.Fatalf("replayed a different notice: old %+v new %+v", old, n)
++		}
++		saved[key] = n
++		return nil
++	}
++	x.q.ReportRefusedWith(publish)
++	if _, err := sweep(func(Spec) (Spec, string) { return Spec{}, "the original refusal" }); err == nil {
++		t.Fatal("acknowledgement failure was not exercised")
++	}
++	if _, err := x.q.db.Exec(`DROP TRIGGER fail_notice_ack`); err != nil {
++		t.Fatal(err)
++	}
++	x.reopen()
++	if err := x.q.RemoveOn(DefaultTeam, x.on.ID); err != nil {
++		t.Fatal(err)
++	}
++	x.q.ReportRefusedWith(publish)
++	for range 2 {
++		if n, err := sweep(nil); n != 0 || err != nil {
++			t.Fatalf("notice of a removed on: %d %v", n, err)
++		}
++	}
++	if calls != 2 || len(saved) != 1 || len(x.heard()) != 0 {
++		t.Fatalf("append calls=%d unique notices=%d delivered turns=%d", calls, len(saved), len(x.heard()))
++	}
++}
++
++func TestRefusalPublicationPassesFailedItemsAndPages(t *testing.T) {
++	x := newReportRig(t, OnReportDone)
++	for i := range 101 {
++		work := Job{Turn: fmt.Sprintf("t_notice_%03d", i), Session: x.builder.Session}
++		if _, err := x.q.keepRefusal(x.on.ID, x.coord.Session, work, "refused", nil); err != nil {
++			t.Fatal(err)
++		}
++	}
++	other, err := x.q.RegisterOn("another-team", OnTurnCompleted, "t_other", "s_other", "", Maker{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := x.q.keepRefusal(other.ID, other.Session, Job{Turn: other.Subject}, "refused", nil); err != nil {
++		t.Fatal(err)
++	}
++	fail := true
++	injected := errors.New("injected first-item failure")
++	calls, notices := 0, 0
++	x.q.ReportRefusedWith(func(n Refusal) error {
++		calls++
++		if n.On != x.on.ID {
++			t.Fatal("published another team's notice")
++		}
++		if fail && n.Turn == "t_notice_000" {
++			return injected
++		}
++		notices++
++		return nil
++	})
++	if err := x.q.reportRefusals(DefaultTeam); !errors.Is(err, injected) {
++		t.Fatal(err)
++	}
++	if calls != 101 || notices != 100 {
++		t.Fatalf("first pass: calls=%d notices=%d; want 101 and 100", calls, notices)
++	}
++	fail = false
++	if err := x.q.reportRefusals(DefaultTeam); err != nil {
++		t.Fatal(err)
++	}
++	if calls != 102 || notices != 101 {
++		t.Fatalf("retry: calls=%d notices=%d; want 102 and 101", calls, notices)
++	}
++}
++
++func TestRefusalColumnUpgradeDoesNotInventHistoricalNotices(t *testing.T) {
++	x := newReportRig(t, OnReportDone)
++	for _, why := range []string{beforeOn, "old refusal"} {
++		if _, err := x.q.db.Exec(`INSERT INTO on_fires(on_id, key, error, created) VALUES(?,?,?,0)`,
++			x.on.ID, why, why); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := x.q.db.Exec(`DROP INDEX on_fires_refusal; ALTER TABLE on_fires DROP COLUMN refusal`); err != nil {
++		t.Fatal(err)
++	}
++	x.reopen()
++	x.q.ReportRefusedWith(func(Refusal) error {
++		t.Fatal("migration invented a notice for a historical row")
++		return nil
++	})
++	if err := x.q.reportRefusals(DefaultTeam); err != nil {
++		t.Fatal(err)
++	}
++	var count int
++	if err := x.q.db.QueryRow(`SELECT COUNT(*) FROM on_fires WHERE on_id = ?`, x.on.ID).Scan(&count); err != nil || count != 2 {
++		t.Fatalf("migration changed historical rows: %d %v", count, err)
++	}
++}
 diff --git a/queue/refused_retry_external_test.go b/queue/refused_retry_external_test.go
 new file mode 100644
-index 0000000..96f76d6
+index 0000000..475b8e0
 --- /dev/null
 +++ b/queue/refused_retry_external_test.go
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +package queue_test
 +
 +import (
@@ -396,11 +874,11 @@ index 0000000..96f76d6
 +	"github.com/staysup/agentbus/queue"
 +)
 +
-+// A failed refusal report must not acknowledge the result. Exercise all three
++// A failed refusal report must retain the saved notice. Exercise all three
 +// delivery paths through the queue's public interface: one-shot, every turn,
 +// and the held result released when a session is done. No runner process or
 +// event store is needed; the record reader supplies the ended turn's event.
-+func TestRefusedDeliveryRetriesBeforeAcknowledging(t *testing.T) {
++func TestRefusedDeliveryRetriesSavedNotice(t *testing.T) {
 +	for _, report := range []string{"once", queue.OnReportEvery, queue.OnReportDone} {
 +		t.Run(report, func(t *testing.T) {
 +			now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
@@ -451,9 +929,10 @@ index 0000000..96f76d6
 +			injected := errors.New("injected refusal write failure")
 +			calls, notices := 0, 0
 +			const why = "agent was removed"
-+			reportRefused := func(id, session string, j queue.Job, reason string) error {
-+				if id != on.ID || session != target.Session || j.Turn != work.Turn || reason != why {
-+					t.Fatalf("wrong refusal: %s %s %s %q", id, session, j.Turn, reason)
++			reportRefused := func(n queue.Refusal) error {
++				id, session, turn, reason := n.On, n.Session, n.Turn, n.Reason
++				if id != on.ID || session != target.Session || turn != work.Turn || reason != why {
++					t.Fatalf("wrong refusal: %s %s %s %q", id, session, turn, reason)
 +				}
 +				calls++
 +				if calls == 1 {
@@ -511,68 +990,280 @@ index 0000000..96f76d6
 +		})
 +	}
 +}
+diff --git a/queue/refused_semantics_test.go b/queue/refused_semantics_test.go
+new file mode 100644
+index 0000000..f16421d
+--- /dev/null
++++ b/queue/refused_semantics_test.go
+@@ -0,0 +1,195 @@
++package queue
++
++import (
++	"errors"
++	"testing"
++
++	"github.com/staysup/agentbus/ids"
++)
++
++// These regression cases use the real durable queue and injected record-write
++// failures. They do not start an agent or claim an end-to-end UI check.
++func TestRefusalNoticeDoesNotHoldDependentWork(t *testing.T) {
++	for _, mode := range []string{"once", OnReportEvery, OnReportDone} {
++		t.Run(mode, func(t *testing.T) {
++			x := newReportRig(t, OnReportDone)
++			b := x.start(x.builder)
++			review, err := askTurn(x.q, asked(x.builder.Session, x.builder.Turn, x.coord.Session, 2), "")
++			if err != nil {
++				t.Fatal(err)
++			}
++			maker := Maker{Session: x.builder.Session, Turn: "missing-asking-turn"}
++			var inner On
++			if mode == "once" {
++				inner, err = x.q.RegisterOn(DefaultTeam, OnTurnCompleted, review.Turn, x.builder.Session, "", maker)
++			} else {
++				inner, err = x.q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: review.Session},
++					x.builder.Session, mode, "", maker, nil, x.last())
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			// The dependent is visited BEFORE the failing watch. This isolates
++			// the dependency rule from skipping later watches on an error.
++			if _, err := x.q.db.Exec(`UPDATE ons SET created = CASE WHEN id = ? THEN 1 ELSE 2 END`, x.on.ID); err != nil {
++				t.Fatal(err)
++			}
++			x.end(b, x.builder, Finished)
++			r := x.start(review)
++			x.end(r, review, Finished)
++			injected := errors.New("injected notice write failure")
++			fail, notices := true, 0
++			report := func(n Refusal) error {
++				on, session, turn, why := n.On, n.Session, n.Turn, n.Reason
++				if on != inner.ID || session != x.builder.Session || turn != review.Turn {
++					t.Fatalf("unexpected refusal: %s %s %s %q", on, session, turn, why)
++				}
++				if fail {
++					return injected
++				}
++				notices++
++				return nil
++			}
++			sweep := func() error {
++				if mode == "once" {
++					_, err := x.q.FireOns(DefaultTeam, jobEnded(x.q), nil, nil, nil)
++					return err
++				}
++				_, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, nil)
++				return err
++			}
++			x.q.ReportRefusedWith(report)
++			for i := range 2 {
++				if err := sweep(); !errors.Is(err, injected) {
++					t.Fatalf("failed write %d: %v", i, err)
++				}
++				if mode == "once" {
++					_, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, nil)
++					if !errors.Is(err, injected) {
++						t.Fatal(err)
++					}
++				}
++				if busy, err := done(x.q.db, DefaultTeam, x.on.ID, x.builder.Session); err != nil || busy {
++					t.Fatalf("dependent busy=%v, err=%v; want idle", busy, err)
++				}
++				if i == 1 && len(x.heard()) != 1 {
++					t.Fatal("dependent did not report while the notice failed")
++				}
++				x.reopen()
++				x.q.ReportRefusedWith(report)
++			}
++			fail = false
++			if err := sweep(); err != nil {
++				t.Fatal(err)
++			}
++			x.fire()
++			if notices != 1 || len(x.heard()) != 1 || len(deliveriesOf(t, x.q, x.builder.Session)) != 0 {
++				t.Fatalf("recovery: notices=%d coordinator=%d builder=%d", notices, len(x.heard()),
++					len(deliveriesOf(t, x.q, x.builder.Session)))
++			}
++			t.Log("notice publication failed across reopen; coordinator heard builder before notice recovery; recovery adds one notice, no new turn")
++		})
++	}
++}
++
++// Both watches have no dependency on each other. Only their sweep order
++// changes. A failed notice must not skip the healthy watch in either order.
++func TestRefusalNoticeDoesNotHoldUnrelatedWork(t *testing.T) {
++	for _, failingFirst := range []bool{false, true} {
++		name := "healthy_first"
++		if failingFirst {
++			name = "failing_first"
++		}
++		t.Run(name, func(t *testing.T) {
++			x := newReportRig(t, OnReportDone)
++			b := x.start(x.builder)
++			other := job(t, x.q, "")
++			bad, err := x.q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: other.Session},
++				x.coord.Session, OnReportDone, "", Maker{Turn: "missing-asking-turn"}, nil, x.last())
++			if err != nil {
++				t.Fatal(err)
++			}
++			first := x.on.ID
++			if failingFirst {
++				first = bad.ID
++			}
++			if _, err := x.q.db.Exec(`UPDATE ons SET created = CASE WHEN id = ? THEN 1 ELSE 2 END`, first); err != nil {
++				t.Fatal(err)
++			}
++			x.end(b, x.builder, Finished)
++			runEnd(t, x.q, x.r, other)
++			injected := errors.New("injected notice write failure")
++			x.q.ReportRefusedWith(func(Refusal) error { return injected })
++			for range 2 {
++				if _, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, nil); !errors.Is(err, injected) {
++					t.Fatal(err)
++				}
++			}
++			want := 1
++			if len(x.heard()) != want {
++				t.Fatalf("unrelated deliveries=%d, want %d", len(x.heard()), want)
++			}
++			t.Logf("two ticks with notice-write failure: unrelated delivered=%d", len(x.heard()))
++			x.q.ReportRefusedWith(func(Refusal) error { return nil })
++			x.fire()
++			if len(x.heard()) != 1 {
++				t.Fatalf("after recovery unrelated delivered=%d, want 1", len(x.heard()))
++			}
++		})
++	}
++}
++
++// A result was already selected and refused, then its notice write failed.
++// Ending another turn before retry must not erase that observable refusal.
++// This regression fails on 157f14a for done.
++func TestRefusalOwedNoticeSurvivesANewerResult(t *testing.T) {
++	for _, mode := range []string{OnReportEvery, OnReportDone} {
++		t.Run(mode, func(t *testing.T) {
++			x := newReportRig(t, mode)
++			b := x.start(x.builder)
++			x.end(b, x.builder, Finished)
++			injected := errors.New("injected notice write failure")
++			attempts := []string{}
++			notices := map[string]int{}
++			var original Refusal
++			report := func(n Refusal) error {
++				attempts = append(attempts, n.Turn)
++				if len(attempts) == 1 {
++					original = n
++					return injected
++				}
++				if n.Turn == x.builder.Turn && n != original {
++					t.Fatalf("the owed notice changed: %+v, want %+v", n, original)
++				}
++				notices[n.Turn]++
++				return nil
++			}
++			reason := "agent was removed"
++			refuse := func(Spec) (Spec, string) { return Spec{}, reason }
++			x.q.ReportRefusedWith(report)
++			if _, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, refuse); !errors.Is(err, injected) {
++				t.Fatalf("first write: %v", err)
++			}
++			x.reopen()
++			x.q.ReportRefusedWith(report)
++			reason = "a different refusal for the newer result"
++			next, _, err := x.q.CreateTurnLinked(DefaultTeam, "", Spec{Harness: "claude", Folder: "/x",
++				Session: ids.SessionID(x.builder.Session), Prompt: "newer result"}, Links{}, testLimits, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			runEnd(t, x.q, x.r, next)
++			for range 3 {
++				if _, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, refuse); err != nil {
++					t.Fatal(err)
++				}
++			}
++			t.Logf("old=%s newer=%s reporter attempts=%v notices: old=%d newer=%d delivered turns=%d",
++				x.builder.Turn, next.Turn, attempts, notices[x.builder.Turn], notices[next.Turn], len(x.heard()))
++			if notices[x.builder.Turn] != 1 || notices[next.Turn] != 1 || len(x.heard()) != 0 {
++				t.Fatalf("owed refusal lost: old=%d newer=%d deliveries=%d; want one notice for each refused attempt and no delivery",
++					notices[x.builder.Turn], notices[next.Turn], len(x.heard()))
++			}
++		})
++	}
++}
 diff --git a/queue/watchon.go b/queue/watchon.go
-index f4812ee..9cd2d9a 100644
+index f4812ee..5fe01e1 100644
 --- a/queue/watchon.go
 +++ b/queue/watchon.go
-@@ -235,18 +235,20 @@ func (q *Queue) RegisterWatchOn(team, event string, filter OnFilter, to, report,
+@@ -234,21 +234,6 @@ func (q *Queue) RegisterWatchOn(team, event string, filter OnFilter, to, report,
+ 	return o, nil
  }
  
- // RefusedReporter records that on did not deliver work's result to session,
+-// RefusedReporter records that on did not deliver work's result to session,
 -// and why. Control writes it to the record (delivery.refused).
 -type RefusedReporter func(on, session string, work Job, why string)
-+// and why. Control writes it to the record (delivery.refused). An error
-+// leaves the result pending for another check.
-+type RefusedReporter func(on, session string, work Job, why string) error
- 
- // ReportRefusedWith sets how the queue records a delivery it refused. Set it
- // before the queue is used; without it a refusal is kept in on_fires only.
- func (q *Queue) ReportRefusedWith(r RefusedReporter) { q.refused = r }
- 
- // reportRefused records why on did not deliver work's result, when set.
+-
+-// ReportRefusedWith sets how the queue records a delivery it refused. Set it
+-// before the queue is used; without it a refusal is kept in on_fires only.
+-func (q *Queue) ReportRefusedWith(r RefusedReporter) { q.refused = r }
+-
+-// reportRefused records why on did not deliver work's result, when set.
 -func (q *Queue) reportRefused(on, session string, work Job, why string) {
-+func (q *Queue) reportRefused(on, session string, work Job, why string) error {
- 	if why != "" && q.refused != nil {
+-	if why != "" && q.refused != nil {
 -		q.refused(on, session, work, why)
-+		return q.refused(on, session, work, why)
- 	}
-+	return nil
- }
- 
+-	}
+-}
+-
  // errFound ends RegisterWatchOn's transaction when a live on already does
-@@ -379,7 +381,9 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
+ // what was asked.
+ var errFound = errors.New("queue: on found")
+@@ -296,7 +281,8 @@ func reaches(tx *sql.Tx, team, from, target string) (bool, error) {
+ // has nothing in flight (waits). It says how many turns it queued. to, name and
+ // agent are FireOns'. A full queue stops the check with no error and leaves the
+ // cursor and the held turn, to try again later.
+-func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf) (int, error) {
++func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session string) (DeliverTo, bool, error), name func(id string) string, agent AgentOf) (n int, err error) {
++	defer func() { err = errors.Join(err, q.reportRefusals(team)) }()
+ 	if read == nil {
+ 		return 0, nil
+ 	}
+@@ -329,7 +315,6 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
+ 	if err := rows.Err(); err != nil {
+ 		return 0, err
+ 	}
+-	n := 0
+ 	for _, o := range ons {
+ 		budget, err := limitsOf(o.limits)
+ 		if err != nil {
+@@ -379,7 +364,6 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
  				if why == "" {
  					n++
  				}
 -				q.reportRefused(o.id, o.session, j, why)
-+				if err := q.reportRefused(o.id, o.session, j, why); err != nil {
-+					return n, err // the cursor stays: the next check reports it again
-+				}
  			}
  			if err := q.tx(func(tx *sql.Tx) error {
  				if fired {
-@@ -524,7 +528,9 @@ func (q *Queue) releaseHeld(team string, o watchOn, to func(session string) (Del
+@@ -524,7 +508,6 @@ func (q *Queue) releaseHeld(team string, o watchOn, to func(session string) (Del
  	case err != nil:
  		return false, false, err
  	}
 -	q.reportRefused(o.id, o.session, j, why)
-+	if err := q.reportRefused(o.id, o.session, j, why); err != nil {
-+		return false, false, err
-+	}
  	err = q.tx(func(tx *sql.Tx) error {
  		if _, err := tx.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?)
  			ON CONFLICT(on_id, key) DO UPDATE SET job = excluded.job, error = excluded.error`,
 diff --git a/queue/watchon_test.go b/queue/watchon_test.go
-index fe7af27..02a5b76 100644
+index fe7af27..2f19add 100644
 --- a/queue/watchon_test.go
 +++ b/queue/watchon_test.go
-@@ -330,8 +330,9 @@ func TestWatchChainStopsAtTheLimits(t *testing.T) {
+@@ -330,8 +330,10 @@ func TestWatchChainStopsAtTheLimits(t *testing.T) {
  	read, last := endedRecord(t, q)
  	type refusal struct{ on, session, turn, why string }
  	var refused []refusal
 -	q.ReportRefusedWith(func(on, session string, work Job, why string) {
-+	q.ReportRefusedWith(func(on, session string, work Job, why string) error {
- 		refused = append(refused, refusal{on, session, work.Turn, why})
+-		refused = append(refused, refusal{on, session, work.Turn, why})
++	q.ReportRefusedWith(func(n Refusal) error {
++		on, session, turn, why := n.On, n.Session, n.Turn, n.Reason
++		refused = append(refused, refusal{on, session, turn, why})
 +		return nil
  	})
  	lim := Limits{MaxCostUSD: 1}
