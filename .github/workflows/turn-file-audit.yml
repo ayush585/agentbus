@@ -1,0 +1,25 @@
+name: Audit existing paired turn file evidence
+on:
+  push:
+    branches: [codex/turn-file-audit]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [warnings, state]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read existing raw test output without rerunning builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRACK: ${{ matrix.track }}
+        run: python3 tools/turn-file-audit.py
