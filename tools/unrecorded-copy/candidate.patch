@@ -225,10 +225,10 @@ index 1b1434d6408381b4bc232f6b046af2ae72b4b94e..f5ef49439125149d6c561f5dc2c2d642
  				fakePost(p, b, st.Out)
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6955e6090ef2a3a8fa0b230e339069670e581fd
+index 0000000000000000000000000000000000000000..27bed5835908311f51a2a0a23196a65e8da01009
 --- /dev/null
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,517 @@
 +//go:build integration
 +
 +package main
@@ -514,6 +514,18 @@ index 0000000000000000000000000000000000000000..d6955e6090ef2a3a8fa0b230e3390696
 +	})
 +	code, raw := s.x.get("/api/v0/turns/" + st.Turn)
 +	s.evidence(prompt, json.RawMessage(raw))
++	if prompt == "t3" {
++		mode := "<absent>"
++		if info, err := os.Stat(filepath.Join(s.copyDir(), "data")); err == nil {
++			mode = info.Mode().String()
++		} else if !os.IsNotExist(err) {
++			s.t.Fatal(err)
++		}
++		s.evidence("recovery_command", map[string]string{
++			"result":    s.file(filepath.Dir(s.shellOut), filepath.Base(s.shellOut)),
++			"data_mode": mode,
++		})
++	}
 +	if code != 200 || s.x.turnState(st.Turn) != want {
 +		s.t.Fatalf("%s: %d %s, want %s", prompt, code, raw, want)
 +	}

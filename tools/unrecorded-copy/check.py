@@ -53,20 +53,21 @@ for variant, (events, stderr) in raw.items():
         markers = collections.Counter(re.findall(r"(UNRECORDED_[A-Z_]+):", body))
         assert markers == (baseline_markers if variant == "published" else {}), (variant, name, markers)
         observations = []
-        for e in records:
-            for line in e.get("Output", "").splitlines():
-                if "UNRECORDED_EVIDENCE " in line:
-                    observations.append(json.loads(line.split("UNRECORDED_EVIDENCE ", 1)[1]))
-                # A fixture assertion must not be hidden among the expected
-                # baseline failures. Ordinary logs have only these prefixes.
-                location = re.match(r"\s+[\w./-]+\.go:\d+:\s+(.*)", line)
-                if location:
-                    message = location[1]
-                    assert (
-                        message.startswith("UNRECORDED_")
-                        or message.startswith("[unrecorded-control]")
-                        or message.startswith("[unrecorded-runner]")
-                    ), (variant, name, "unexpected test output", message)
+        # test2json can split one long log line across multiple Output chunks.
+        # Reassemble the test's stream before decoding structured observations.
+        for line in body.splitlines():
+            if "UNRECORDED_EVIDENCE " in line:
+                observations.append(json.loads(line.split("UNRECORDED_EVIDENCE ", 1)[1]))
+            # A fixture assertion must not be hidden among the expected
+            # baseline failures. Ordinary logs have only these prefixes.
+            location = re.match(r"\s+[\w./-]+\.go:\d+:\s+(.*)", line)
+            if location:
+                message = location[1]
+                assert (
+                    message.startswith("UNRECORDED_")
+                    or message.startswith("[unrecorded-control]")
+                    or message.startswith("[unrecorded-runner]")
+                ), (variant, name, "unexpected test output", message)
         counts = collections.Counter(o["phase"] for o in observations)
         assert counts["build"] == 2 and counts["t1"] == 2, (variant, name, counts)
         assert counts["restarted"] >= 2, (variant, name, "missing process restart")
