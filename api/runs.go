@@ -62,12 +62,12 @@ type TurnRequest struct {
 type Started struct {
 	Session string `json:"session" doc:"The turn's session: a new one, or the session sent. A review's is a session of its own."`
 	Turn    string `json:"turn" doc:"The turn's id. Every event of the turn carries it in turn; GET /api/v0/turns/{id} follows it from now on."`
-	State   string `json:"state" doc:"running: a runner started it. queued: it waits behind the session's earlier turns (ahead says how many), or for a runner. It runs next, in order. A retry of a turn that has ended says how it ended: finished, failed or stopped."`
+	State   string `json:"state" doc:"running: a runner started it. queued: it waits for jobs ahead in its workspace (ahead says how many), or for a runner and other scheduling conditions. A retry of a turn that has ended says how it ended: finished, failed or stopped."`
 	BaseURL string `json:"base_url,omitempty" doc:"The address the agent uses, <service>/s/<session>/t/<turn>. Present only when this service runs the turn itself. Absent while queued, and since 0.6.7 on agentbus up too: every turn runs on a runner, and that runner serves its gateway (up's built-in runner is a process of its own)."`
 	// Existing marks the answer to a retry: the idempotency key had already
 	// made this turn.
 	Existing bool `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
-	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
+	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many jobs currently block this turn in its workspace's lane, including turns of other sessions and queued workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; this does not promise a start, since a runner and other scheduling conditions must also permit it."`
 }
 
 // idempotencyKey is the shape of any idempotency_key a request sends. It
@@ -368,22 +368,15 @@ func (a *API) endedState(j queue.Job, turn string) string {
 	return queue.TurnState(j.State)
 }
 
-// turnsAhead counts the turns the job waits behind: its session's earlier
-// turn jobs that have not ended, less those whose turn the record shows
-// ended, which are only finishing and free the session in a moment.
+// turnsAhead counts the jobs Take still waits for in the workspace lane.
+// A process that exited can still hold that lane while its runner finishes
+// the job, so only the queue decides when it stops blocking the next turn.
 func (a *API) turnsAhead(job string) (int, error) {
 	jobs, err := a.cfg.Queue.TurnsAhead(queue.DefaultTeam, job)
 	if err != nil {
 		return 0, err
 	}
-	n := 0
-	for _, j := range jobs {
-		if turn := startedTurn(j); turn != "" && a.turnEnded(turn) {
-			continue
-		}
-		n++
-	}
-	return n, nil
+	return len(jobs), nil
 }
 
 // startedTurn is the job's turn once an attempt has started it, else "".

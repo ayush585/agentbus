@@ -31,7 +31,7 @@ type Turn struct {
 	Replies []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
 	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
 	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
-	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
+	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many jobs currently block it in its workspace's lane, including other sessions' turns and workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; a runner and other scheduling conditions must also permit a start."`
 }
 
 // TurnList is a page of turns.
