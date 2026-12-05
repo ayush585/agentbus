@@ -55,15 +55,16 @@ index d03cb4f..1b91d6e 100644
  	after, _, ok := a.cursor(w, r)
 diff --git a/api/kindfilter_integration_test.go b/api/kindfilter_integration_test.go
 new file mode 100644
-index 0000000..9a2aa25
+index 0000000..21818fc
 --- /dev/null
 +++ b/api/kindfilter_integration_test.go
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,148 @@
 +//go:build integration
 +
 +package api
 +
 +import (
++	"bufio"
 +	"context"
 +	"fmt"
 +	"net/http"
@@ -146,20 +147,46 @@ index 0000000..9a2aa25
 +		"abr_copy": {Session: "s_asker", Turn: "t_copy", Root: "s_asker"},
 +	})
 +	seedReach(t, e.store)
-+	for _, query := range []string{"?kind=turn.ended", "?session=s_other&kind=turn.completed"} {
-+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-+		req := e.req(t, "GET", "/api/v0/events"+query, nil).WithContext(ctx)
-+		req.Header.Set("Authorization", "Bearer abr_copy")
-+		resp, err := http.DefaultClient.Do(req)
-+		if err != nil {
-+			cancel()
-+			t.Fatal(err)
++	own := emit(t, e.store, event.TurnCompleted, "s_asker")
++	emit(t, e.store, event.TurnCompleted, "s_other")
++	emit(t, e.store, event.TurnEnded, "")
++	// As without kind, an omitted session on a turn token means its own
++	// session. It must not turn into a whole-record subscription.
++	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
++	defer cancel()
++	query := fmt.Sprintf("?store=%s&after=0&kind=turn.completed,turn.ended", e.store.ID())
++	req := e.req(t, "GET", "/api/v0/events"+query, nil).WithContext(ctx)
++	req.Header.Set("Authorization", "Bearer abr_copy")
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("implicit own session: status %d, want 200", resp.StatusCode)
++	}
++	var got []string
++	sc := bufio.NewScanner(resp.Body)
++	for sc.Scan() {
++		if id, ok := strings.CutPrefix(sc.Text(), "id: "); ok {
++			got = append(got, id)
 +		}
-+		resp.Body.Close()
-+		cancel()
-+		if resp.StatusCode != http.StatusForbidden {
-+			t.Errorf("copy token: %s status %d, want 403", query, resp.StatusCode)
-+		}
++	}
++	want := fmt.Sprintf("%s/%d", e.store.ID(), own)
++	if fmt.Sprint(got) != fmt.Sprint([]string{want}) {
++		t.Fatalf("implicit own session: got %v, want [%s]", got, want)
++	}
++	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
++	defer cancel2()
++	req = e.req(t, "GET", "/api/v0/events?session=s_other&kind=turn.completed", nil).WithContext(ctx2)
++	req.Header.Set("Authorization", "Bearer abr_copy")
++	resp2, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp2.Body.Close()
++	if resp2.StatusCode != http.StatusForbidden {
++		t.Errorf("explicit other session: status %d, want 403", resp2.StatusCode)
 +	}
 +}
 +

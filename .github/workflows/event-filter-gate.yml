@@ -21,8 +21,8 @@ jobs:
     timeout-minutes: 100
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      EXPECTED_TREE: 37e66a3734d65b50f7b048190d0fc6b879809da0
-      PATCH_SHA256: 11e8ad963f9bc079d9c31b30731b610a884dc9983e10af900e11b52222897c1e
+      EXPECTED_TREE: 011025af48c568809853819f5b167d602b85d723
+      PATCH_SHA256: 7a6d1c64d7b1ef12f59cbbf3bc88ad48ee0d3c80c2c686fb7a328770fc8bdfe4
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       EVIDENCE: ${{ github.workspace }}/event-filter-evidence
