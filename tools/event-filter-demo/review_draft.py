@@ -28,7 +28,9 @@ class API:
                 or url.username or url.password or url.path or url.query or url.fragment):
             raise Stop("Use a loopback http://host:port URL for this owner-token prototype.")
         self.base, self.token = base, token
-        self.opener = urllib.request.build_opener(NoRedirect)
+        # The owner token belongs only to this loopback control. Environment
+        # proxies must not receive it, even if NO_PROXY is empty or absent.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
     def open(self, path):
         request = urllib.request.Request(self.base + path, headers={
@@ -168,6 +170,10 @@ def main():
     else:
         snapshot = api.get("/api/v0/sessions")
         store, after = snapshot["store"], snapshot["seq"]
+    # Preserve the chosen starting point before connecting. If the first
+    # stream fails before any frame, restarting must not take a new snapshot
+    # and skip completions that arrived while this client was disconnected.
+    atomic_json(saved, {"session": args.session, "store": store, "seq": after})
     query = urllib.parse.urlencode({"store": store, "after": after, "kind": "turn.ended"})
     with api.open("/api/v0/events?" + query) as reply:
         print(json.dumps({"action": "listening", "store": store, "after": after}), flush=True)
