@@ -1,0 +1,455 @@
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..a4168b7 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -230,7 +230,8 @@ var routes = slices.Concat([]route{
+ 		doc: "The turns, newest first, and the seq they were computed at.\n\n" +
+ 			"The first page starts with the turns still queued, then the turns that started, newest first. " +
+ 			"A turn that ended before it started, such as one stopped while queued, is listed among them where it was asked for, on one page only. " +
+-			"Page older turns with before set to the next_before of the page before. Stream from the list's store and seq to follow new events.",
++			"Page older turns with before set to the next_before of the page before. Stream from the list's store and seq to follow new events.\n\n" +
++			"An automatic continuation carries retry: its first failed turn, continuation number and saved earliest eligibility time, not a promised start time. These facts remain after it starts or ends.",
+ 		query: []param{
+ 			{name: "session", doc: "Only this session's turns. Sent twice, empty or not a session id, it is refused (400), whoever asks."},
+ 			{name: "before", doc: "Only turns whose started_seq is below it: the next_before of the previous page.", integer: true, min: 1},
+@@ -246,7 +247,8 @@ var routes = slices.Concat([]route{
+ 		summary: "Get a turn",
+ 		doc: "One turn, from the moment it is asked for: its state (queued, running, finished, failed or stopped), its agent, prompt and reply, and its cost. A review is a normal turn (the review_turn app): what it found is its reply.\n\n" +
+ 			"A turn can answer more than once (Claude Code resumes after its own background command ends): replies holds every answer, oldest first, with its text and time, and reply is the text of the last. " +
+-			"Poll it to wait for a turn to end, or stream from its store and seq.",
++			"Poll it to wait for a turn to end, or stream from its store and seq.\n\n" +
++			"An automatic continuation carries retry: its first failed turn, continuation number and saved earliest eligibility time, not a promised start time. These facts remain after it starts or ends; origin.turn names the preceding failed turn.",
+ 		query:     []param{{name: "session", doc: turnSessionDoc}},
+ 		replies:   []reply{ok(200, OneTurn{}, "The turn."), badRequest, fail(404, "No such turn."), storeFailed},
+ 		at:        atTurn,
+diff --git a/api/turnretry_test.go b/api/turnretry_test.go
+new file mode 100644
+index 0000000..e3d7f35
+--- /dev/null
++++ b/api/turnretry_test.go
+@@ -0,0 +1,265 @@
++package api
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/getkin/kin-openapi/openapi3"
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/ids"
++	"github.com/staysup/agentbus/queue"
++	"github.com/staysup/agentbus/run"
++	"github.com/staysup/agentbus/store"
++)
++
++// Decode the public JSON independently of Turn, so this regression also
++// compiles on a service that does not yet expose retry.
++type retryView struct {
++	ID      string          `json:"id"`
++	Session string          `json:"session"`
++	State   string          `json:"state"`
++	Origin  *event.Origin   `json:"origin"`
++	Retry   json.RawMessage `json:"retry"`
++}
++
++type retryFacts struct {
++	FirstTurn string     `json:"first_turn"`
++	Try       int        `json:"try"`
++	NotBefore *time.Time `json:"not_before"`
++}
++
++// No wall clock or runner process: End creates each continuation using the
++// queue's real transaction and a fixed clock. HTTP reads use the public router.
++func TestTurnRetryVisibility(t *testing.T) {
++	for _, terminal := range []string{"finished", "failed", "stopped"} {
++		t.Run(terminal, func(t *testing.T) {
++			dir := t.TempDir()
++			st, err := store.Open(filepath.Join(dir, "events.db"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer st.Close()
++			seedReach(t, st)
++			now := time.Date(2026, 12, 5, 9, 0, 0, 123456789, time.UTC)
++			path := filepath.Join(dir, "jobs.db")
++			var q *queue.Queue
++			var a *API
++			open := func() {
++				t.Helper()
++				q, err = queue.Open(path, func() time.Time { return now })
++				if err != nil {
++					t.Fatal(err)
++				}
++				q.SetRetry(queue.RetryPolicy{First: time.Second, Most: 8 * time.Second, Tries: 3})
++				a, err = New(Config{Store: st, Queue: q, Token: token, TurnsToken: turnsTok, Port: "80",
++					RunnerTokens: func(tok string) (run.Grant, bool) {
++						return run.Grant{Session: "s_asker", Turn: "t_reader", Root: "s_asker"}, tok == "abr_reader"
++					}})
++				if err != nil {
++					t.Fatal(err)
++				}
++			}
++			open()
++			defer func() { q.Close() }()
++			call := func(tok, method, path string, want int) []byte {
++				t.Helper()
++				r := httptest.NewRequest(method, "http://127.0.0.1:80"+path, nil)
++				r.Header.Set("Authorization", "Bearer "+tok)
++				w := httptest.NewRecorder()
++				a.ServeHTTP(w, r)
++				if w.Code != want {
++					t.Fatalf("%s %s: %d %s, want %d", method, path, w.Code, w.Body.String(), want)
++				}
++				return w.Body.Bytes()
++			}
++			check := func(j queue.Job, state string, want *retryFacts) {
++				t.Helper()
++				var one struct {
++					Turn retryView `json:"turn"`
++				}
++				if err := json.Unmarshal(call(token, "GET", "/api/v0/turns/"+j.Turn, 200), &one); err != nil {
++					t.Fatal(err)
++				}
++				var page struct {
++					Turns []retryView `json:"turns"`
++				}
++				if err := json.Unmarshal(call(turnsTok, "GET", "/api/v0/turns?session="+j.Session, 200), &page); err != nil {
++					t.Fatal(err)
++				}
++				views := []retryView{one.Turn}
++				for _, v := range page.Turns {
++					if v.ID == j.Turn {
++						views = append(views, v)
++					}
++				}
++				if len(views) != 2 {
++					t.Fatalf("single/list: turn %s appears %d times in the list, want 1", j.Turn, len(views)-1)
++				}
++				for _, v := range views {
++					if v.ID != j.Turn || v.Session != j.Session || v.State != state {
++						t.Fatalf("turn identity/state: %+v, want %s", v, state)
++					}
++					if want == nil {
++						if len(v.Retry) != 0 {
++							t.Fatalf("ordinary turn carries retry: %s", v.Retry)
++						}
++						continue
++					}
++					if len(v.Retry) == 0 || string(v.Retry) == "null" {
++						t.Fatal("TURN_RETRY_METADATA_MISSING: single/list turn lacks saved retry facts")
++					}
++					var got retryFacts
++					if err := json.Unmarshal(v.Retry, &got); err != nil || !reflect.DeepEqual(got, *want) {
++						t.Fatalf("retry facts: %s (%v), want %+v", v.Retry, err, want)
++					}
++					if v.Origin == nil || *v.Origin != (event.Origin{Kind: event.OriginRetry, Session: j.Session, Turn: j.Links.Retry.Of}) {
++						t.Fatalf("retry predecessor changed: %+v", v.Origin)
++					}
++				}
++			}
++			r, err := q.RegisterRunner(queue.DefaultTeam, "r", nil, "hash",
++				&queue.Capabilities{Inventory: &queue.Inventory{Turns: queue.Class{Total: 2}, FolderJobs: queue.Class{Total: queue.FolderCapacity}}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			first, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Session: "s_asker", Harness: "claude", Prompt: "work"}, queue.Links{})
++			if err != nil {
++				t.Fatal(err)
++			}
++			start := func(j queue.Job) queue.Attempt {
++				t.Helper()
++				got, at, ok, _, err := q.Take(r.ID, time.Minute, queue.LaneInteractive)
++				if err != nil || !ok || got.ID != j.ID {
++					t.Fatalf("take %s: %+v %v %v", j.ID, got, ok, err)
++				}
++				if _, _, err := q.Start(r.ID, at.ID, at.Number, time.Minute); err != nil {
++					t.Fatal(err)
++				}
++				if _, _, err := q.AddEvents(r.ID, at.ID, at.Number, 1, []queue.AttemptEvent{{Kind: "turn.created"}}); err != nil {
++					t.Fatal(err)
++				}
++				ev := event.Event{ID: "start_" + j.Turn, Kind: event.TurnStarted, Time: now, Session: j.Session, Turn: j.Turn, Text: j.Spec.Prompt}
++				if j.Links.Retry != nil {
++					ev.Origin = &event.Origin{Kind: event.OriginRetry, Session: j.Session, Turn: j.Links.Retry.Of}
++				}
++				appendAll(t, st, ev)
++				return at
++			}
++			end := func(at queue.Attempt, status string, unreached bool) {
++				t.Helper()
++				if _, err := q.End(r.ID, at.ID, at.Number, queue.Finish{Status: status, Unreached: unreached}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			pending := func() queue.Job {
++				t.Helper()
++				all, err := q.Waiting(queue.DefaultTeam)
++				if err != nil || len(all) != 1 || all[0].Links.Retry == nil {
++					t.Fatalf("queued continuation: %+v %v", all, err)
++				}
++				return all[0]
++			}
++			check(first, "queued", nil)
++			at := start(first)
++			check(first, "running", nil)
++			end(at, queue.Failed, true)
++			check(first, "failed", nil)
++			next := pending()
++			due := now.Add(time.Second)
++			facts := retryFacts{FirstTurn: first.Turn, Try: 1, NotBefore: &due}
++			check(next, "queued", &facts)
++			if _, _, ok, _, err := q.Take(r.ID, time.Minute, queue.LaneInteractive); err != nil || ok {
++				t.Fatalf("retry taken before eligibility: %v %v", ok, err)
++			}
++			// A restarted API reads the exact stored facts, not today's policy.
++			if err := q.Close(); err != nil {
++				t.Fatal(err)
++			}
++			open()
++			q.SetRetry(queue.RetryPolicy{First: 2 * time.Second, Most: 8 * time.Second, Tries: 3})
++			check(next, "queued", &facts)
++			now = due
++			at = start(next)
++			check(next, "running", &facts)
++			end(at, queue.Failed, true)
++			check(next, "failed", &facts)
++			next = pending()
++			due2 := now.Add(4 * time.Second)
++			facts = retryFacts{FirstTurn: first.Turn, Try: 2, NotBefore: &due2}
++			check(next, "queued", &facts)
++			if terminal == "stopped" {
++				call(token, "POST", "/api/v0/turns/"+next.Turn+"/stop", 202)
++			} else {
++				now = due2
++				at = start(next)
++				check(next, "running", &facts)
++				end(at, terminal, false)
++			}
++			check(next, terminal, &facts)
++			if err := q.Close(); err != nil {
++				t.Fatal(err)
++			}
++			open()
++			check(next, terminal, &facts)
++			if all, err := q.Waiting(queue.DefaultTeam); err != nil || len(all) != 0 {
++				t.Fatalf("unexpected further continuation: %+v %v", all, err)
++			}
++			// A record-only turn has no saved retry job to project.
++			appendAll(t, st, event.Event{ID: "old_start", Kind: event.TurnStarted, Time: now, Session: "s_asker", Turn: "t_old"})
++			check(queue.Job{Turn: "t_old", Session: "s_asker"}, "running", nil)
++			other, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Session: ids.SessionID("s_other")}, queue.Links{})
++			if err != nil {
++				t.Fatal(err)
++			}
++			call("abr_reader", "GET", "/api/v0/turns/"+next.Turn, 200)
++			call("abr_reader", "GET", "/api/v0/turns/"+other.Turn, 403)
++			call("abr_reader", "GET", "/api/v0/turns?session=s_other", 403)
++			var page struct {
++				Turns []retryView `json:"turns"`
++			}
++			if err := json.Unmarshal(call("abr_reader", "GET", "/api/v0/turns", 200), &page); err != nil || len(page.Turns) != 4 {
++				t.Fatalf("scoped list: %+v %v", page, err)
++			}
++			for _, v := range page.Turns {
++				if v.Session != "s_asker" {
++					t.Fatalf("scoped list leaked another session: %+v", v)
++				}
++			}
++			call("no-token", "GET", "/api/v0/turns/"+next.Turn, http.StatusUnauthorized)
++		})
++	}
++}
++
++func TestTurnRetrySchema(t *testing.T) {
++	doc := loadSpec(t)
++	ref := doc.Components.Schemas["TurnRetry"]
++	if ref == nil || ref.Value == nil {
++		t.Fatal("TURN_RETRY_METADATA_MISSING: generated schema lacks TurnRetry")
++	}
++	s := ref.Value
++	for _, name := range []string{"first_turn", "try", "not_before"} {
++		if p := s.Properties[name]; p == nil || p.Value == nil || p.Value.Description == "" {
++			t.Fatalf("retry.%s lacks its generated contract", name)
++		}
++	}
++	for _, body := range []string{
++		`{"first_turn":"t_first","try":1,"not_before":"2026-12-05T09:00:01.123456789Z"}`,
++		`{"first_turn":"t_first","try":2}`,
++	} {
++		var v any
++		if err := json.Unmarshal([]byte(body), &v); err != nil {
++			t.Fatal(err)
++		}
++		if err := s.VisitJSON(v, openapi3.EnableJSONSchema2020()); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := s.VisitJSON(map[string]any{"first_turn": "t_first"}, openapi3.EnableJSONSchema2020()); err == nil {
++		t.Fatal("a retry without its continuation ordinal matched the schema")
++	}
++}
+diff --git a/api/turnview.go b/api/turnview.go
+index 26bfaaf..1d764a9 100644
+--- a/api/turnview.go
++++ b/api/turnview.go
+@@ -32,6 +32,14 @@ type Turn struct {
+ 	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
+ 	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
+ 	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
++	Retry   *TurnRetry     `json:"retry,omitempty" doc:"Saved facts of an automatic continuation after the model's vendor could not be reached. Present in every state while its job is retained; absent for other turns or when no saved job is available. origin.turn names the immediately preceding failed turn."`
++}
++
++// TurnRetry is the saved schedule of this continuation, not a prediction.
++type TurnRetry struct {
++	FirstTurn string     `json:"first_turn" doc:"The first failed turn in this continuation chain, in the same session."`
++	Try       int        `json:"try" doc:"Which automatic continuation this is, starting at 1. This counts new turns, not runner lease attempts."`
++	NotBefore *time.Time `json:"not_before,omitempty" doc:"The saved earliest eligibility time for this turn. It is not a promised start time: a runner and other scheduling conditions must also permit it. Retained as a historical fact after the turn starts or ends; absent when no delay was saved."`
+ }
+ 
+ // TurnList is a page of turns.
+@@ -71,6 +79,9 @@ func (a *API) view(t store.Turn, j *queue.Job) Turn {
+ 	v.Kind = j.Kind
+ 	asked := j.Created
+ 	v.Asked = &asked
++	if r := j.Links.Retry; r != nil {
++		v.Retry = &TurnRetry{FirstTurn: r.First, Try: r.Try, NotBefore: j.NotBefore}
++	}
+ 	// One rule: a turn runs until its job has ended, unless it was stopped.
+ 	// The record says a turn ended when its agent exits; its job ends a
+ 	// moment later, once its runner has reported its changes. Until then the
+diff --git a/cmd/agentbus/retry_visibility_xprocess_integration_test.go b/cmd/agentbus/retry_visibility_xprocess_integration_test.go
+new file mode 100644
+index 0000000..85baf72
+--- /dev/null
++++ b/cmd/agentbus/retry_visibility_xprocess_integration_test.go
+@@ -0,0 +1,125 @@
++//go:build integration
++
++package main
++
++import (
++	"encoding/json"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++)
++
++// Use the existing real control/separate runner fixture and an actual failed
++// loopback dial. The read-only addition must describe the queued continuation
++// and keep the same facts after it finishes once the fake vendor is back.
++func TestXProcTurnRetryVisibility(t *testing.T) {
++	v := newAwayVendor(t, "")
++	v.down()
++	x := startRetryServer(t, v, "5000", filepath.Join(t.TempDir(), "unused-ask"))
++	x.addRunner("far", t.TempDir())
++	fs := x.folders()
++	code, first := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": fs[0].Ref,
++		"machine": fs[0].Machine, "prompt": "work", "isolate": false})
++	if code/100 != 2 || first.Turn == "" || first.Session == "" {
++		t.Fatalf("start: %d %+v", code, first)
++	}
++	type facts struct {
++		FirstTurn string     `json:"first_turn"`
++		Try       int        `json:"try"`
++		NotBefore *time.Time `json:"not_before"`
++	}
++	type turn struct {
++		hearTurn
++		Session string     `json:"session"`
++		Asked   *time.Time `json:"asked"`
++		Started time.Time  `json:"started"`
++		Retry   *facts     `json:"retry"`
++	}
++	read := func() []turn {
++		t.Helper()
++		code, raw := x.get("/api/v0/turns?session=" + first.Session)
++		var page struct {
++			Turns []turn `json:"turns"`
++		}
++		if code != 200 || json.Unmarshal(raw, &page) != nil {
++			t.Fatalf("list: %d %s", code, raw)
++		}
++		return page.Turns
++	}
++	detail := func(id string) turn {
++		t.Helper()
++		code, raw := x.get("/api/v0/turns/" + id)
++		var one struct {
++			Turn turn `json:"turn"`
++		}
++		if code != 200 || json.Unmarshal(raw, &one) != nil {
++			t.Fatalf("detail: %d %s", code, raw)
++		}
++		return one.Turn
++	}
++	logView := func(phase string, v turn) {
++		t.Helper()
++		b, err := json.Marshal(map[string]any{"phase": phase, "turn": v.ID, "session": v.Session,
++			"state": v.State, "retry": v.Retry, "origin": v.Origin})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Logf("RETRY_VISIBILITY %s", b)
++	}
++	var next turn
++	waitForN(t, "one queued automatic continuation", retryWait, func() bool {
++		for _, got := range read() {
++			if got.Origin != nil && got.Origin.Kind == "retry" {
++				next = got
++				return true
++			}
++		}
++		return false
++	})
++	if next.Retry == nil {
++		t.Fatal("TURN_RETRY_METADATA_MISSING: real continuation lacks saved retry facts")
++	}
++	saved := *next.Retry
++	if next.State != "queued" || next.Asked == nil || !next.Started.IsZero() ||
++		saved.FirstTurn != first.Turn || saved.Try != 1 || saved.NotBefore == nil ||
++		!saved.NotBefore.Equal(next.Asked.Add(5*time.Second)) || !time.Now().Before(*saved.NotBefore) ||
++		next.Origin.Turn != first.Turn || next.Origin.Session != first.Session {
++		t.Fatalf("pending retry: %+v %+v", next, next.Retry)
++	}
++	if got := detail(next.ID); got.State != "queued" || !reflect.DeepEqual(got.Retry, next.Retry) ||
++		!reflect.DeepEqual(got.Origin, next.Origin) {
++		t.Fatalf("detail/list disagree: %+v %+v", got, next)
++	}
++	if got := detail(first.Turn); got.State != "failed" || got.Retry != nil {
++		t.Fatalf("original turn: %+v", got)
++	}
++	logView("queued", next)
++	// Restore the vendor only after reading the queued facts, so the first
++	// saved continuation is the one that can finish.
++	v.back()
++	waitForN(t, "the saved continuation finished", retryWait, func() bool {
++		next = detail(next.ID)
++		return next.State == "finished"
++	})
++	if next.Retry == nil || !reflect.DeepEqual(*next.Retry, saved) || next.Started.Before(*saved.NotBefore) {
++		t.Fatalf("finished retry changed its saved facts or started early: %+v %+v", next, next.Retry)
++	}
++	logView("finished", next)
++	turns := read()
++	if len(turns) != 2 || v.calls() != 1 {
++		t.Fatalf("continuation count: %d turns, %d successful vendor calls, want 2 and 1", len(turns), v.calls())
++	}
++	found := false
++	for _, got := range turns {
++		if got.ID == next.ID {
++			found = true
++			if got.State != "finished" || got.Retry == nil || !reflect.DeepEqual(*got.Retry, saved) {
++				t.Fatalf("finished list retry: %+v %+v", got, got.Retry)
++			}
++		}
++	}
++	if !found {
++		t.Fatal("finished continuation absent from the list")
++	}
++}
