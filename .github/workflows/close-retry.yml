@@ -1,0 +1,103 @@
+name: Close retry paired demo and Linux gate
+
+on:
+  push:
+    branches: [codex/close-retry-gate]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [main, prototype]
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/close-retry-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct and verify source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          base=d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+          packet="$GITHUB_WORKSPACE/tools/close-retry-ci"
+          printf '%s  %s\n' 51b5c944bcab116a0bc46aaa08493eeb47b6b1b25d8b57ce525a9e41c31288a4 "$packet/candidate.patch" | sha256sum --check
+          printf '%s  %s\n' 76c3b0b7a9048f020c343fb919217ab9d82c6d6f9ec5a20157f8ca116137fdca "$packet/baseline-demo.patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$base"
+          target="$RUNNER_TEMP/close-retry"
+          git -c core.autocrlf=false worktree add --detach "$target" "$base"
+          patch=candidate.patch
+          if [ '${{ matrix.variant }}' = main ]; then patch=baseline-demo.patch; fi
+          git -C "$target" apply --index "$packet/$patch"
+          git -C "$target" diff --exit-code
+          git -C "$target" write-tree > "$LOGS/source.tree"
+          if [ '${{ matrix.variant }}' = prototype ]; then
+            test "$(cat "$LOGS/source.tree")" = 6d40b8242b76e1a56e25dfe4182ec7a2230b92ea
+          fi
+          {
+            printf 'carrier=%s\nbase=%s\nvariant=%s\n' "$GITHUB_SHA" "$base" '${{ matrix.variant }}'
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } > "$LOGS/provenance.txt"
+      - name: Focused queue and reconciliation tests
+        if: matrix.variant == 'prototype'
+        working-directory: ${{ runner.temp }}/close-retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=20 -timeout=5m -v -run '^TestClose(Stops|Retry)' ./queue > "$LOGS/queue.log" 2>&1
+          go test -race -count=3 -timeout=3m -v -run '^TestClosedRetryStop' ./jobs > "$LOGS/reconciliation.log" 2>&1
+      - name: Paired real control and runner demo
+        working-directory: ${{ runner.temp }}/close-retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/close-retry-bin" ./cmd/agentbus
+          "$RUNNER_TEMP/close-retry-bin" version > "$LOGS/binary-version.txt"
+          sha256sum "$RUNNER_TEMP/close-retry-bin" > "$LOGS/binary.sha256"
+          export AGENTBUS_CLOSE_RETRY_BINARY="$RUNNER_TEMP/close-retry-bin"
+          if [ '${{ matrix.variant }}' = main ]; then export AGENTBUS_CLOSE_RETRY_BASELINE=1; fi
+          go test -race -tags integration -count=1 -timeout=8m -v -run '^TestXProcCloseStopsRetry$' ./cmd/agentbus > "$LOGS/process.log" 2>&1
+          grep -q '^--- PASS: TestXProcCloseStopsRetry' "$LOGS/process.log"
+          ! grep -E 'WARNING: DATA RACE|^panic:|fatal error:|^--- SKIP:' "$LOGS/process.log"
+          sha256sum --check "$LOGS/binary.sha256"
+      - name: Full Linux make gate on the same prototype
+        if: matrix.variant == 'prototype'
+        working-directory: ${{ runner.temp }}/close-retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-started.txt"
+          set +e
+          make gate > "$LOGS/gate.log" 2>&1
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/gate.exit"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-ended.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$(cat "$LOGS/source.tree")"
+          git write-tree > "$LOGS/post-gate.tree"
+          test "$code" -eq 0
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: close-retry-${{ matrix.variant }}-${{ github.run_id }}
+          path: close-retry-logs
+          if-no-files-found: error

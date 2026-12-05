@@ -1,0 +1,384 @@
+diff --git a/cmd/agentbus/close_retry_xprocess_integration_test.go b/cmd/agentbus/close_retry_xprocess_integration_test.go
+new file mode 100644
+index 0000000..5355c94
+--- /dev/null
++++ b/cmd/agentbus/close_retry_xprocess_integration_test.go
+@@ -0,0 +1,378 @@
++//go:build integration
++
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++)
++
++// The same outage with the workspace open, explicitly closed, or a close
++// refused before it moves the copy. Control and the runner are separate
++// processes. The baseline switch lets the identical fixture demonstrate main
++// before the fix; normal gate runs always assert the fixed behavior.
++func TestXProcCloseStopsRetry(t *testing.T) {
++	oldTimeout := http.DefaultClient.Timeout
++	http.DefaultClient.Timeout = 10 * time.Second
++	t.Cleanup(func() { http.DefaultClient.Timeout = oldTimeout })
++	baseline := os.Getenv("AGENTBUS_CLOSE_RETRY_BASELINE") == "1"
++	if bin := os.Getenv("AGENTBUS_CLOSE_RETRY_BINARY"); bin != "" {
++		if !filepath.IsAbs(bin) {
++			t.Fatal("demo binary must be an absolute path")
++		}
++		xbinOnce.Do(func() { xbinPath = bin })
++	}
++	for _, mode := range []string{"left_open", "close_restart", "failed_close", "retry_active"} {
++		t.Run(mode, func(t *testing.T) {
++			const backoff = 30 * time.Second
++			write := func(path, text string) {
++				t.Helper()
++				if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			folder := t.TempDir()
++			write(filepath.Join(folder, "base.txt"), "before outage\n")
++			release := filepath.Join(t.TempDir(), "release")
++			write(release, "preparation may finish")
++			v := newAwayVendor(t, "prepare the copy")
++			x := &xproc{t: t, bin: agentbusBinary(t), serverHome: t.TempDir(),
++				agentEnv: append(fakeLoginVars(t), "AGENTBUS_TEST_UPSTREAM="+v.url())}
++			controlEnv := append(os.Environ(), "AGENTBUS_HOME="+x.serverHome,
++				"AGENTBUS_TEST_UPSTREAM="+v.url(), "AGENTBUS_TEST_RETRY_MS=30000")
++			addr, control := x.spawnCmd(t, "control", []string{"server", "-listen", "127.0.0.1:0"}, controlEnv, reListening)
++			x.base, x.tok = "http://"+addr, readToken(t, x.serverHome)
++			version, err := exec.Command(x.bin, "version").Output()
++			if err != nil {
++				t.Fatal(err)
++			}
++			req, err := http.NewRequest("PATCH", x.base+"/api/v0/settings/permissions", strings.NewReader(`{"isolation":"copy"}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			req.Header.Set("Authorization", "Bearer "+x.tok)
++			req.Header.Set("Content-Type", "application/json")
++			req.Header.Set("If-Match", "*")
++			resp, err := http.DefaultClient.Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			body, err := io.ReadAll(resp.Body)
++			resp.Body.Close()
++			if err != nil || resp.StatusCode != 200 {
++				t.Fatalf("set full Copy backend: %d %s (%v)", resp.StatusCode, body, err)
++			}
++			report := filepath.Join(t.TempDir(), "files.jsonl")
++			x.setAgentEnv("AGENTBUS_FAKE_BODY="+retryBody, "AGENTBUS_FAKE_FAIL_5XX=1",
++				"AGENTBUS_FAKE_FILES="+report, "AGENTBUS_FAKE_WRITE=draft.txt=unapplied work\n",
++				"AGENTBUS_FAKE_WAIT="+release, "AGENTBUS_FAKE_WAIT_S=180",
++				`AGENTBUS_FAKE_STDOUT={"type":"result","subtype":"success","result":"done","session_id":"close-retry"}`)
++			runner := x.startRunner(x.base, "far", folder)
++			waitWallReport(t, x, "far")
++			stop := func(cmd *exec.Cmd) {
++				t.Helper()
++				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
++					t.Fatal(err)
++				}
++				done := make(chan error, 1)
++				go func() { done <- cmd.Wait() }()
++				select {
++				case err := <-done:
++					if err != nil {
++						t.Fatalf("process did not stop cleanly: %v", err)
++					}
++				case <-time.After(15 * time.Second):
++					_ = cmd.Process.Kill()
++					<-done
++					t.Fatal("process did not stop within 15s")
++				}
++			}
++			type turn struct {
++				ID      string        `json:"id"`
++				State   string        `json:"state"`
++				Error   string        `json:"error"`
++				Asked   *time.Time    `json:"asked"`
++				Started time.Time     `json:"started"`
++				Ended   *time.Time    `json:"ended"`
++				Stopped bool          `json:"stopped"`
++				Origin  *event.Origin `json:"origin"`
++			}
++			readTurn := func(id string) turn {
++				t.Helper()
++				code, raw := x.get("/api/v0/turns/" + id)
++				var one struct {
++					Turn turn `json:"turn"`
++				}
++				if code != 200 || json.Unmarshal(raw, &one) != nil {
++					t.Fatalf("turn: %d %s", code, raw)
++				}
++				return one.Turn
++			}
++			type seen struct {
++				Cwd   string            `json:"cwd"`
++				Files map[string]string `json:"files"`
++			}
++			reports := func() []seen {
++				t.Helper()
++				fh, err := os.Open(report)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer fh.Close()
++				var out []seen
++				sc := bufio.NewScanner(fh)
++				for sc.Scan() {
++					var s seen
++					if err := json.Unmarshal(sc.Bytes(), &s); err != nil {
++						t.Fatal(err)
++					}
++					out = append(out, s)
++				}
++				if err := sc.Err(); err != nil {
++					t.Fatal(err)
++				}
++				return out
++			}
++			f := x.folders()[0]
++			code, first := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
++				"machine": f.Machine, "isolate": true, "prompt": "prepare the copy"})
++			if code/100 != 2 || first.Session == "" {
++				t.Fatalf("prepare: %d %+v", code, first)
++			}
++			waitForN(t, "preparation finished", retryWait, func() bool { return readTurn(first.Turn).State == "finished" })
++			initial := reports()
++			if len(initial) != 1 || initial[0].Cwd == folder || !v.isDown() {
++				t.Fatal("copy and actual vendor outage were not established")
++			}
++			copyDir := initial[0].Cwd
++			if b, err := os.ReadFile(filepath.Join(copyDir, "draft.txt")); err != nil || string(b) != "unapplied work\n" {
++				t.Fatal("preparation left no unapplied draft")
++			}
++			if err := os.Remove(release); err != nil {
++				t.Fatal(err)
++			}
++			code, raw := x.get("/api/v0/sessions/" + first.Session)
++			var session struct {
++				Session struct {
++					Workspace string `json:"workspace"`
++				} `json:"session"`
++			}
++			if code != 200 || json.Unmarshal(raw, &session) != nil || session.Session.Workspace == "" {
++				t.Fatalf("session: %d %s", code, raw)
++			}
++			ws := session.Session.Workspace
++			closed := func() bool {
++				t.Helper()
++				code, raw := x.get("/api/v0/workspaces/" + ws)
++				var w struct {
++					Closed *time.Time `json:"closed"`
++				}
++				if code != 200 || json.Unmarshal(raw, &w) != nil {
++					t.Fatalf("workspace: %d %s", code, raw)
++				}
++				return w.Closed != nil
++			}
++			code, failed := x.startTurnX(map[string]any{"session": first.Session, "agent": "claude", "prompt": "continue the work"})
++			if code/100 != 2 {
++				t.Fatalf("outage: %d %+v", code, failed)
++			}
++			var retry string
++			waitForN(t, "failed turn and queued continuation", retryWait, func() bool {
++				rs := x.retries(first.Session)
++				if readTurn(failed.Turn).State != "failed" || len(rs) != 1 {
++					return false
++				}
++				retry = rs[0].ID
++				return rs[0].State == "queued" && rs[0].Origin.Turn == failed.Turn
++			})
++			waiting := readTurn(retry)
++			if waiting.Asked == nil || !waiting.Started.IsZero() {
++				t.Fatal("did not capture retry waiting")
++			}
++			due := waiting.Asked.Add(backoff) // fixture clock, not an API ETA
++			snapshot := func(phase string) {
++				t.Helper()
++				b, err := json.Marshal(map[string]any{"mode": mode, "baseline": baseline, "phase": phase,
++					"binary_version": strings.TrimSpace(string(version)), "turn": readTurn(retry),
++					"workspace_closed": closed(), "vendor_calls": v.calls(), "file_reports": len(reports()),
++					"captured_at": time.Now(), "fixture_due": due})
++				if err != nil {
++					t.Fatal(err)
++				}
++				t.Logf("CLOSE_RETRY %s", b)
++			}
++			snapshot("waiting")
++			var closeEvent event.Event
++			switch mode {
++			case "close_restart":
++				closeEvent = x.act(ws, "close", nil)
++				if closeEvent.Kind != event.WorkspaceClosed || !closed() {
++					t.Fatal("explicit Close did not succeed")
++				}
++				if !baseline {
++					// workspace.closed is recorded before End commits;
++					// poll the durable job state, then restart both owners.
++					waitForN(t, "retry stopped after Close", retryWait, func() bool {
++						r := readTurn(retry)
++						return r.State == "stopped" && r.Error == "workspace_closed" && r.Stopped && r.Ended != nil
++					})
++				}
++				snapshot("after_close")
++				stop(runner)
++				stop(control)
++				_, control = x.spawnCmd(t, "control restarted", []string{"server", "-listen", addr}, control.Env, reListening)
++				_, runner = x.spawnCmd(t, "runner restarted", runner.Args[1:], runner.Env, reRunnerReady)
++				waitWallReport(t, x, "far")
++				snapshot("after_restart")
++			case "failed_close":
++				// newAside must make .removing before moving any part of
++				// the copy. An exclusive regular file there makes that
++				// fail reliably, even as root, without changing its data.
++				blocker := filepath.Join(filepath.Dir(copyDir), ".removing")
++				file, err := os.OpenFile(blocker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++				if err != nil {
++					t.Fatal(err)
++				}
++				file.Close()
++				t.Cleanup(func() { _ = os.Remove(blocker) })
++				closeEvent = x.act(ws, "close", nil)
++				if closeEvent.Kind != event.WorkspaceFailed || closeEvent.Failed == nil ||
++					closeEvent.Failed.Action != "close" || closed() || readTurn(retry).State != "queued" {
++					t.Fatalf("failed Close changed the retry or workspace: %+v", closeEvent)
++				}
++				if b, err := os.ReadFile(filepath.Join(copyDir, "draft.txt")); err != nil || string(b) != "unapplied work\n" {
++					t.Fatal("failed Close damaged the copy")
++				}
++				if err := os.Remove(blocker); err != nil {
++					t.Fatal(err)
++				}
++				snapshot("after_failed_close")
++			}
++			write(filepath.Join(folder, "base.txt"), "edited during outage\n")
++			v.back()
++			if !time.Now().Before(due) {
++				t.Fatal("fixture missed backoff before recovery/restart")
++			}
++			if mode == "close_restart" && !baseline {
++				// Stay live past eligibility: observing stopped once is
++				// not proof that a restarted runner will never claim it.
++				for time.Now().Before(due.Add(2 * time.Second)) {
++					r := readTurn(retry)
++					if r.State != "stopped" || r.Error != "workspace_closed" || !r.Started.IsZero() || !closed() ||
++						v.calls() != 1 || len(reports()) != 1 {
++						t.Fatal("closed retry resumed after restart")
++					}
++					time.Sleep(100 * time.Millisecond)
++				}
++				if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
++					t.Fatal("retry recreated the closed copy")
++				}
++				// The existing reconciler must record the same durable
++				// reason, including after both processes restart.
++				request, err := http.NewRequest("GET", x.base+"/api/v0/events", nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				request.Header.Set("Authorization", "Bearer "+x.tok)
++				stream, err := http.DefaultClient.Do(request)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer stream.Body.Close()
++				if stream.StatusCode != 200 {
++					t.Fatalf("events: %d", stream.StatusCode)
++				}
++				found := false
++				sc := bufio.NewScanner(stream.Body)
++				sc.Buffer(make([]byte, 4096), 1<<20)
++				for sc.Scan() {
++					if !strings.HasPrefix(sc.Text(), "data: ") {
++						continue
++					}
++					var e event.Event
++					if err := json.Unmarshal([]byte(strings.TrimPrefix(sc.Text(), "data: ")), &e); err != nil {
++						t.Fatal(err)
++					}
++					if e.Kind != event.TurnEnded || e.Turn != retry {
++						continue
++					}
++					if e.State != "stopped" || e.Error != "workspace_closed" || e.Session != "" {
++						t.Fatalf("recorded retry stop: %+v", e)
++					}
++					b, _ := json.Marshal(e)
++					t.Logf("CLOSE_RETRY_EVENT %s", b)
++					found = true
++					break
++				}
++				stream.Body.Close()
++				if !found {
++					t.Fatalf("no recorded retry stop after restart: %v", sc.Err())
++				}
++			} else {
++				waitForN(t, "recovered retry running", backoff+retryWait, func() bool {
++					return readTurn(retry).State == "running" && len(reports()) == 2
++				})
++				snapshot("running")
++				var closeID string
++				if mode == "retry_active" {
++					// Enqueue Close without waiting for it, while the
++					// harness is held. It must not interrupt the turn.
++					code, raw := x.post("/api/v0/workspaces/"+ws+"/close", nil)
++					var queued struct {
++						Event string `json:"event"`
++					}
++					if code != 202 || json.Unmarshal(raw, &queued) != nil || queued.Event == "" {
++						t.Fatalf("active Close: %d %s", code, raw)
++					}
++					closeID = queued.Event
++					time.Sleep(300 * time.Millisecond)
++					if readTurn(retry).State != "running" || closed() {
++						t.Fatal("Close interrupted an active retry")
++					}
++					snapshot("close_waiting_for_active_retry")
++				}
++				write(release, "retry may finish")
++				waitForN(t, "retry finished", retryWait, func() bool { return readTurn(retry).State == "finished" })
++				if mode == "retry_active" {
++					waitForN(t, "Close after active retry", retryWait, closed)
++					code, raw := x.get("/api/v0/workspaces/" + ws + "/outcome?event=" + closeID)
++					if code != 200 || !strings.Contains(string(raw), `"workspace.closed"`) {
++						t.Fatalf("active Close outcome: %d %s", code, raw)
++					}
++				}
++				after := reports()
++				if v.calls() != 2 || len(after) != 2 || after[1].Cwd != copyDir {
++					t.Fatal("expected exactly one successful recovery")
++				}
++				if mode == "close_restart" {
++					if after[1].Files["base.txt"] != "edited during outage\n" || after[1].Files["draft.txt"] != "" || closed() {
++						t.Fatal("baseline did not recreate a fresh copy after Close")
++					}
++				} else if after[1].Files["base.txt"] != "before outage\n" || after[1].Files["draft.txt"] != "unapplied work\n" {
++					t.Fatal("retry lost the existing copy's unapplied work")
++				}
++			}
++			if b, err := os.ReadFile(filepath.Join(folder, "base.txt")); err != nil || string(b) != "edited during outage\n" {
++				t.Fatal("person's edit changed")
++			}
++			if _, err := os.Stat(filepath.Join(folder, "draft.txt")); !os.IsNotExist(err) {
++				t.Fatal("unapplied draft reached the person's folder")
++			}
++			if len(x.turnsIn(first.Session)) != 3 || len(x.retries(first.Session)) != 1 {
++				t.Fatal("unexpected extra turn or retry")
++			}
++			snapshot("outcome")
++		})
++	}
++}
