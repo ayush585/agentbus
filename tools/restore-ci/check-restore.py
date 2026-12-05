@@ -5,10 +5,8 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 names = [
-    "documented_young_backup",
-    "documented_aged_backup",
-    "aged_backup_without_upgrade_control",
-    "aged_backup_cold_cache_diagnostic",
+    "builtin_young_backup",
+    "builtin_aged_backup",
 ]
 summary = {}
 invalid = []
@@ -33,7 +31,7 @@ for repeat in range(1, 4):
             invalid.append(f"{repeat}: infrastructure failure {marker}")
     repetition_failed = False
     for name in names:
-        full = "TestPackagedCopyRestore/" + name
+        full = "TestPackagedBuiltinCopyRestore/" + name
         action = terminal.get(full, [])
         text = output.get(full, "")
         if len(action) != 1 or action[0] == "skip":
@@ -46,6 +44,8 @@ for repeat in range(1, 4):
                        "target Apply:", "final folder a.txt", "final folder b.txt",
                        "final folder c.txt", "final folder d.txt", "final folder handwritten.txt",
                        "post-backup e.txt in person's folder after Apply:",
+                       "actual up child pid=", "runner/events.db.lock released",
+                       "target built-in cache startup sweep completed",
                        "model calls before final replacement="):
             if marker not in text:
                 invalid.append(f"{repeat}/{name}: missing {marker}")
@@ -58,7 +58,7 @@ for repeat in range(1, 4):
         failed |= action[0] == "fail"
         repetition_failed |= action[0] == "fail"
     want = "fail" if repetition_failed else "pass"
-    for parent in ("TestPackagedCopyRestore", ""):
+    for parent in ("TestPackagedBuiltinCopyRestore", ""):
         if terminal.get(parent) != [want]:
             invalid.append(f"{repeat}: incomplete or inconsistent parent/package result {parent!r}")
     if go_exit != int(repetition_failed):

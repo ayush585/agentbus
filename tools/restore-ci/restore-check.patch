@@ -50,10 +50,10 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..fc6becb
+index 0000000..61f53c1
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,991 @@
+@@ -0,0 +1,1127 @@
 +//go:build integration
 +
 +package main
@@ -75,6 +75,7 @@ index 0000000..fc6becb
 +	"regexp"
 +	"runtime"
 +	"slices"
++	"strconv"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
@@ -157,6 +158,7 @@ index 0000000..fc6becb
 +type packageRestore struct {
 +	middle                string
 +	agedBackup, coldCache bool
++	builtin               bool
 +}
 +
 +// These primary cases follow README at 02cdf22: only control's complete home
@@ -176,13 +178,40 @@ index 0000000..fc6becb
 +		name string
 +		plan packageRestore
 +	}{
-+		{"documented_young_backup", packageRestore{to, false, false}},
-+		{"documented_aged_backup", packageRestore{to, true, false}},
-+		{"aged_backup_without_upgrade_control", packageRestore{from, true, false}},
-+		{"aged_backup_cold_cache_diagnostic", packageRestore{to, true, true}},
++		{"documented_young_backup", packageRestore{middle: to}},
++		{"documented_aged_backup", packageRestore{middle: to, agedBackup: true}},
++		{"aged_backup_without_upgrade_control", packageRestore{middle: from, agedBackup: true}},
++		{"aged_backup_cold_cache_diagnostic", packageRestore{middle: to, agedBackup: true, coldCache: true}},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			packagedCopyLifecycle(t, from, from, true, true, true, &tc.plan, nil)
++		})
++	}
++}
++
++// Actual up starts a separate built-in runner in the same home. The documented
++// full-home backup includes its record and cache, but not the sibling copies.
++// The aged case changes only archived blob/cache mtimes; no cache is deleted.
++func TestPackagedBuiltinCopyRestore(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("the actual built-in process check uses Linux /proc")
++	}
++	from, to := os.Getenv("AGENTBUS_PACKAGE_FROM"), os.Getenv("AGENTBUS_PACKAGE_TO")
++	if from == "" && to == "" {
++		t.Skip("set both installed package paths")
++	}
++	for _, bin := range []string{from, to} {
++		if err := packageBundlePresent(bin); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, tc := range []struct {
++		name string
++		aged bool
++	}{{"builtin_young_backup", false}, {"builtin_aged_backup", true}} {
++		t.Run(tc.name, func(t *testing.T) {
++			plan := packageRestore{middle: to, agedBackup: tc.aged, builtin: true}
++			packagedCopyLifecycle(t, from, from, true, true, true, &plan, nil)
 +		})
 +	}
 +}
@@ -258,10 +287,28 @@ index 0000000..fc6becb
 +	}
 +
 +	x := &xproc{t: t, serverHome: t.TempDir()}
++	builtin := restore != nil && restore.builtin
++	if builtin {
++		runnerHome = x.serverHome
++	}
++	runnerEnv := append(os.Environ(), "AGENTBUS_HOME="+runnerHome,
++		"PATH="+fakeAgentOnlyDir(t, "claude")+string(os.PathListSeparator)+os.Getenv("PATH"),
++		"AGENTBUS_FAKE_AGENT=1", "AGENTBUS_FAKE_STEPS="+string(raw),
++		"AGENTBUS_TEST_UPSTREAM="+upstream.URL, "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=",
++		"CODEX_HOME="+t.TempDir())
++	runnerEnv = append(runnerEnv, fakeLoginVars(t)...)
 +	controlEnv := append(os.Environ(), "AGENTBUS_HOME="+x.serverHome, "HOME="+t.TempDir(),
 +		"AGENTBUS_TEST_UPSTREAM="+upstream.URL)
-+	addr, stopControl := startPackageProcess(t, from, "source control", controlEnv, reListening,
-+		"server", "-listen", "127.0.0.1:0")
++	controlMode := "server"
++	var controlExtra []string
++	if builtin {
++		controlEnv, controlMode, controlExtra = runnerEnv, "up", []string{"-folder", folder}
++		t.Log("default up layout: control and separate built-in runner share home; sibling copies and person's folder are outside backup")
++	}
++	controlArgs := func(addr string) []string {
++		return append([]string{controlMode, "-listen", addr}, controlExtra...)
++	}
++	addr, stopControl := startPackageProcess(t, from, "source control", controlEnv, reListening, controlArgs("127.0.0.1:0")...)
 +	x.base, x.tok = "http://"+addr, readToken(t, x.serverHome)
 +	checkPackageVersion(t, x, from)
 +	// update_files needs the full copy's checkpoints, not the Linux overlay.
@@ -271,15 +318,16 @@ index 0000000..fc6becb
 +	a, b := filepath.Join(folder, "a.txt"), filepath.Join(folder, "b.txt")
 +	write(a, "original a\n")
 +	write(b, "original b\n")
-+	signInRunner(t, x.base, x.tok, runnerHome, "packaged")
-+	runnerEnv := append(os.Environ(), "AGENTBUS_HOME="+runnerHome,
-+		"PATH="+fakeAgentOnlyDir(t, "claude")+string(os.PathListSeparator)+os.Getenv("PATH"),
-+		"AGENTBUS_FAKE_AGENT=1", "AGENTBUS_FAKE_STEPS="+string(raw),
-+		"AGENTBUS_TEST_UPSTREAM="+upstream.URL, "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=",
-+		"CODEX_HOME="+t.TempDir())
-+	runnerEnv = append(runnerEnv, fakeLoginVars(t)...)
++	if !builtin {
++		signInRunner(t, x.base, x.tok, runnerHome, "packaged")
++	}
 +	runnerArgs := []string{"runner", "-server", x.base, "-name", "packaged", "-folder", folder}
-+	stopRunner := startPackageRunner(t, from, "source runner", runnerHome, runnerEnv, runnerArgs...)
++	var stopRunner func()
++	if builtin {
++		stopRunner = observePackageBuiltin(t, from, "source runner", runnerHome, nil, stopControl)
++	} else {
++		stopRunner = startPackageRunner(t, from, "source runner", runnerHome, runnerEnv, runnerArgs...)
++	}
 +	x.waitFolders(1)
 +	folders := x.folders()
 +	code, body := x.postWorkspace(map[string]any{
@@ -408,7 +456,7 @@ index 0000000..fc6becb
 +	if restore != nil {
 +		backupPackageHome(t, x.serverHome)
 +		if restore.agedBackup {
-+			agePackageBackup(t, x.serverHome+".bak")
++			agePackageBackup(t, x.serverHome+".bak", builtin)
 +		}
 +		restarts = []packageRestart{{restore.middle, "after backup", false}}
 +	}
@@ -455,7 +503,11 @@ index 0000000..fc6becb
 +				t.Log("DIAGNOSTIC ONLY: empty runner cache after restoring control; not a README step")
 +				emptyPackageCache(t, runnerHome)
 +			} else {
-+				t.Log("documented restore preserves runner home/cache and person's folder")
++				if builtin {
++					t.Log("documented restore restores shared runner home/cache; sibling physical copies and person's folder stay unchanged")
++				} else {
++					t.Log("documented restore preserves runner home/cache and person's folder")
++				}
 +			}
 +		}
 +		before := packageBlobInventory(t, x.serverHome)
@@ -475,7 +527,16 @@ index 0000000..fc6becb
 +		if err != nil {
 +			t.Fatal(err)
 +		}
-+		_, stopControl = startPackageProcess(t, stage.bin, stage.name+" control", controlEnv, reListening, "server", "-listen", addr)
++		var runnerLogBefore []byte
++		var cacheSwept func() bool
++		if builtin {
++			runnerLogBefore, err = os.ReadFile(filepath.Join(runnerHome, "logs", "runner.log"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			cacheSwept = packageDirectorySweepCanary(t, runnerHome, cacheDir)
++		}
++		_, stopControl = startPackageProcess(t, stage.bin, stage.name+" control", controlEnv, reListening, controlArgs(addr)...)
 +		checkPackageVersion(t, x, stage.bin)
 +		if swept != nil {
 +			waitForN(t, stage.name+" completed startup sweep", 20*time.Second, func() bool {
@@ -499,7 +560,17 @@ index 0000000..fc6becb
 +			}
 +		}
 +		t.Logf("%s control blobs: before=%v after=%v removed=%v", stage.name, before, after, removed)
-+		stopRunner = startPackageRunner(t, stage.bin, stage.name+" runner", runnerHome, runnerEnv, runnerArgs...)
++		if builtin {
++			stopRunner = observePackageBuiltin(t, stage.bin, stage.name+" runner", runnerHome, runnerLogBefore, stopControl)
++			waitForN(t, stage.name+" completed built-in cache sweep", 20*time.Second, func() bool {
++				logAfter, err := os.ReadFile(filepath.Join(runnerHome, "logs", "runner.log"))
++				return err == nil && bytes.HasPrefix(logAfter, runnerLogBefore) && cacheSwept() &&
++					regexp.MustCompile(`(?m) blobs\.cache_sweep removed=[0-9]+\n`).Match(logAfter[len(runnerLogBefore):])
++			})
++			t.Logf("%s built-in cache startup sweep completed and reclaimed only-test canary before Preview", stage.name)
++		} else {
++			stopRunner = startPackageRunner(t, stage.bin, stage.name+" runner", runnerHome, runnerEnv, runnerArgs...)
++		}
 +		x.waitFolders(1)
 +		t.Logf("%s Preview follows", stage.name)
 +		checkPreview(true, wantPaths)
@@ -629,6 +700,61 @@ index 0000000..fc6becb
 +		t.Fatalf("%s did not select its own tools bundle", tag)
 +	}
 +	t.Logf("%s selected its own checked tools bundle", tag)
++	return stop
++}
++
++// Observe the runner up actually spawned; do not start a replacement runner.
++// Stop up first so its supervisor cannot respawn the child, then wait for the
++// child's process and record lock before the offline backup can begin.
++func observePackageBuiltin(t *testing.T, bin, tag, home string, before []byte, stopUp func()) func() {
++	t.Helper()
++	path := filepath.Join(home, "logs", "runner.log")
++	var pid int
++	waitForN(t, tag+" built-in process and bundle", 30*time.Second, func() bool {
++		log, err := os.ReadFile(path)
++		if err != nil || !packageBundleSince(log, before) {
++			return false
++		}
++		m := regexp.MustCompile(`(?m) service\.start mode=runner listen=\S+ pid=([0-9]+)\n`).FindSubmatch(log[len(before):])
++		if m == nil {
++			return false
++		}
++		pid, err = strconv.Atoi(string(m[1]))
++		return err == nil && pid > 1
++	})
++	executable, err := os.Stat(bin)
++	if err != nil {
++		t.Fatal(err)
++	}
++	running, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
++	if err != nil || !os.SameFile(executable, running) {
++		t.Fatalf("%s built-in PID %d differs from installed package: %v", tag, pid, err)
++	}
++	t.Logf("%s selected its own checked tools bundle; actual up child pid=%d executable matches installed package", tag, pid)
++	var once sync.Once
++	stop := func() {
++		t.Helper()
++		once.Do(func() {
++			stopUp()
++			process, err := os.FindProcess(pid)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = process.Signal(syscall.SIGTERM)
++			defer process.Release()
++			waitForN(t, tag+" built-in process stopped and record unlocked", 30*time.Second, func() bool {
++				stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
++				exited := os.IsNotExist(err)
++				if err == nil {
++					_, after, ok := strings.Cut(string(stat), ") ")
++					exited = ok && strings.HasPrefix(after, "Z ")
++				}
++				return exited && !held(filepath.Join(home, builtinDir, "events.db.lock"))
++			})
++			t.Logf("%s exited and runner/events.db.lock released (pid %d)", tag, pid)
++		})
++	}
++	t.Cleanup(stop)
 +	return stop
 +}
 +
@@ -1009,29 +1135,39 @@ index 0000000..fc6becb
 +	return b
 +}
 +
-+func agePackageBackup(t *testing.T, home string) {
++func agePackageBackup(t *testing.T, home string, builtin bool) {
 +	t.Helper()
 +	old := time.Now().Add(-2 * jobs.SweepGrace)
-+	n := 0
-+	err := filepath.WalkDir(filepath.Join(home, "blobs"), func(path string, d fs.DirEntry, err error) error {
-+		if err != nil {
-+			return err
-+		}
-+		if d.Type().IsRegular() && blobs.Valid(d.Name()) {
-+			n++
-+			return os.Chtimes(path, old, old)
-+		}
-+		return nil
-+	})
-+	if err != nil || n == 0 {
-+		t.Fatalf("age backup: count=%d err=%v", n, err)
++	dirs := []string{"blobs"}
++	if builtin {
++		dirs = append(dirs, cacheDir)
 +	}
-+	t.Logf("TEST INSTRUMENTATION: aged %d archived blobs past unchanged %s grace; live home/cache unchanged", n, jobs.SweepGrace)
++	for _, dir := range dirs {
++		n := 0
++		err := filepath.WalkDir(filepath.Join(home, dir), func(path string, d fs.DirEntry, err error) error {
++			if err != nil {
++				return err
++			}
++			if d.Type().IsRegular() && blobs.Valid(d.Name()) {
++				n++
++				return os.Chtimes(path, old, old)
++			}
++			return nil
++		})
++		if err != nil || n == 0 {
++			t.Fatalf("age backup %s: count=%d err=%v", dir, n, err)
++		}
++		t.Logf("TEST INSTRUMENTATION: aged %d archived %s blobs past unchanged %s grace; live home/cache unchanged", n, dir, jobs.SweepGrace)
++	}
 +}
 +
 +func packageSweepCanary(t *testing.T, home string) func() bool {
++	return packageDirectorySweepCanary(t, home, "blobs")
++}
++
++func packageDirectorySweepCanary(t *testing.T, home, dir string) func() bool {
 +	t.Helper()
-+	st, err := blobs.Open(filepath.Join(home, "blobs"))
++	st, err := blobs.Open(filepath.Join(home, dir))
 +	if err != nil {
 +		t.Fatal(err)
 +	}
