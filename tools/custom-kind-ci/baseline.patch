@@ -1,0 +1,141 @@
+diff --git a/api/custom_kind_selection_test.go b/api/custom_kind_selection_test.go
+new file mode 100644
+index 0000000..c69d992
+--- /dev/null
++++ b/api/custom_kind_selection_test.go
+@@ -0,0 +1,135 @@
++package api
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/url"
++	"strings"
++	"testing"
++)
++
++// Exercise the public write and page routes together: a program must be able
++// to select the event kind control accepted, including its existing bounds.
++func TestWritableCustomKindCanBeSelected(t *testing.T) {
++	for _, kind := range []string{
++		"x.review.sent",
++		"x.review-bot.ready",
++		"x.review_bot.check-done",
++		"x.review.note.item.deep",
++		"x.review.note..done",
++		"x.review.note.",
++		"x." + strings.Repeat("a", 32) + "." + strings.Repeat("b", 64),
++	} {
++		t.Run(kind, func(t *testing.T) {
++			e := newEnv(t)
++			code, written, raw := postEvent(t, e, fmt.Sprintf(`{"kind":%q,"session":"default"}`, kind))
++			if code != http.StatusCreated {
++				t.Fatalf("POST custom event: %d %s", code, raw)
++			}
++			// Neither another kind nor another session may leak through.
++			if code, _, raw := postEvent(t, e, `{"kind":"x.other.ignored","session":"default"}`); code != http.StatusCreated {
++				t.Fatalf("POST other kind: %d %s", code, raw)
++			}
++			other := seenSession(t, e)
++			if code, _, raw := postEvent(t, e, fmt.Sprintf(`{"kind":%q,"session":%q}`, kind, other)); code != http.StatusCreated {
++				t.Fatalf("POST other session: %d %s", code, raw)
++			}
++			query := url.Values{"kind": {kind}, "store": {e.store.ID()}, "after": {"0"}}
++			resp, body := do(t, e.req(t, "GET", "/api/v0/sessions/default/events?"+query.Encode(), nil))
++			t.Logf("kind=%s POST=%d GET-kind=%d", kind, code, resp.StatusCode)
++			if resp.StatusCode != http.StatusOK {
++				t.Fatalf("a writable custom kind cannot be selected: %d %s", resp.StatusCode, body)
++			}
++			var page struct {
++				Events []struct {
++					ID      string
++					Kind    string
++					Session string
++				}
++			}
++			if err := json.Unmarshal([]byte(body), &page); err != nil {
++				t.Fatal(err)
++			}
++			if len(page.Events) != 1 || page.Events[0].ID != written["id"] ||
++				page.Events[0].Kind != kind || page.Events[0].Session != "default" {
++				t.Fatalf("selected events = %+v, want exactly the event written in default", page.Events)
++			}
++		})
++	}
++}
++
++func TestKindSelectionCompatibility(t *testing.T) {
++	e := newEnv(t)
++	for _, tc := range []struct {
++		name, value string
++		status      int
++	}{
++		{"framework", "turn.completed", 200},
++		{"unknown framework shape", "unknown.foo_bar", 200},
++		{"old selector beyond custom write bounds", "x." + strings.Repeat("a", 33) + ".name", 200},
++		{"old selector four segments", "a.b.c.d", 200},
++		{"framework deeper than old grammar", "a.b.c.d.e", 400},
++		{"framework with hyphen", "turn.work-done", 400},
++		{"framework uppercase", "Turn.completed", 400},
++		{"custom uppercase", "x.Review.done", 400},
++		{"custom program exceeds bound with hyphen", "x." + strings.Repeat("a", 32) + "-.done", 400},
++		{"custom name exceeds bound with hyphen", "x.a." + strings.Repeat("b", 64) + "-", 400},
++		{"wildcard", "*", 400},
++		{"prefix wildcard", "x.review.*", 400},
++		{"empty", "", 400},
++		{"empty entry", "turn.completed,", 400},
++		{"space", "turn.completed, x.review.done", 400},
++		{"newline", "x.review.done\n", 400},
++		{"repeated kind names", "turn.completed,turn.completed", 200},
++		{"sixteen", strings.TrimSuffix(strings.Repeat("turn.completed,", 16), ","), 200},
++		{"seventeen", strings.TrimSuffix(strings.Repeat("turn.completed,", 17), ","), 400},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			query := url.Values{"kind": {tc.value}, "store": {e.store.ID()}, "after": {"0"}}
++			resp, raw := do(t, e.req(t, "GET", "/api/v0/sessions/default/events?"+query.Encode(), nil))
++			if resp.StatusCode != tc.status {
++				t.Fatalf("kind=%q: %d %s, want %d", tc.value, resp.StatusCode, raw, tc.status)
++			}
++		})
++	}
++	// Existing session-page behavior takes the first repeated query value.
++	// This fix must not silently impose the stream prototype's stricter rule.
++	for _, values := range [][]string{{"turn.completed", "*"}, {"*", "turn.completed"}} {
++		query := url.Values{"kind": values, "store": {e.store.ID()}, "after": {"0"}}
++		resp, raw := do(t, e.req(t, "GET", "/api/v0/sessions/default/events?"+query.Encode(), nil))
++		want := 200
++		if values[0] == "*" {
++			want = 400
++		}
++		if resp.StatusCode != want {
++			t.Errorf("repeated values %q: %d %s, want %d", values, resp.StatusCode, raw, want)
++		}
++	}
++}
++
++func TestKindSelectionSixteenMixedNames(t *testing.T) {
++	e := newEnv(t)
++	kinds := []string{"turn.started"}
++	for i := 0; i < 15; i++ {
++		kind := fmt.Sprintf("x.review-bot.step-%d", i)
++		kinds = append(kinds, kind)
++		if code, _, raw := postEvent(t, e, fmt.Sprintf(`{"kind":%q,"session":"default"}`, kind)); code != http.StatusCreated {
++			t.Fatalf("POST kind %s: %d %s", kind, code, raw)
++		}
++	}
++	query := url.Values{"kind": {strings.Join(kinds, ",")}, "store": {e.store.ID()}, "after": {"0"}}
++	resp, raw := do(t, e.req(t, "GET", "/api/v0/sessions/default/events?"+query.Encode(), nil))
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("sixteen mixed kinds: %d %s", resp.StatusCode, raw)
++	}
++	var page Page
++	if err := json.Unmarshal([]byte(raw), &page); err != nil || len(page.Events) != 15 {
++		t.Fatalf("selected events = %d, err = %v, want all 15 written events", len(page.Events), err)
++	}
++	query.Set("kind", query.Get("kind")+",turn.completed")
++	resp, raw = do(t, e.req(t, "GET", "/api/v0/sessions/default/events?"+query.Encode(), nil))
++	if resp.StatusCode != http.StatusBadRequest {
++		t.Fatalf("seventeen mixed kinds: %d %s, want 400", resp.StatusCode, raw)
++	}
++}

@@ -1,0 +1,108 @@
+name: Custom event write and select contract
+
+on:
+  push:
+    branches: [codex/custom-kind-contract-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      BASELINE_TREE: a78772596d0dc296d8d49870910ee0402643def5
+      CANDIDATE_TREE: 6a53a539fd0ab02e742c3deccc01353abb3c68f5
+      GOTOOLCHAIN: local
+      EVIDENCE: ${{ github.workspace }}/custom-kind-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct exact baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          payload="$GITHUB_WORKSPACE/tools/custom-kind-ci"
+          printf '%s  %s\n' 04f54c9f05100279a180804cacf239d0462a8e7d3f36e05c1ef11124dc97bbb4 "$payload/baseline.patch" | sha256sum -c -
+          printf '%s  %s\n' e3dce4d64eecc0958c53637ba931f8dd186e4b4f175c02c760f58ade518dbadf "$payload/candidate.patch" | sha256sum -c -
+          for side in baseline candidate; do
+            dest="$RUNNER_TEMP/custom-kind-$side"
+            git -c core.autocrlf=false worktree add --detach "$dest" "$BASE_SHA"
+            git -C "$dest" apply --index "$payload/$side.patch"
+            git -C "$dest" diff --cached --check
+            git -C "$dest" diff --exit-code
+          done
+          test "$(git -C "$RUNNER_TEMP/custom-kind-baseline" write-tree)" = "$BASELINE_TREE"
+          test "$(git -C "$RUNNER_TEMP/custom-kind-candidate" write-tree)" = "$CANDIDATE_TREE"
+          {
+            printf 'carrier=%s\nbase=%s\nbaseline_tree=%s\ncandidate_tree=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$BASELINE_TREE" "$CANDIDATE_TREE"
+            sha256sum "$payload"/*.patch
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$EVIDENCE/provenance.log"
+      - name: Main accepts writes but rejects selecting the same kind
+        shell: bash
+        working-directory: ${{ runner.temp }}/custom-kind-baseline
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -count=3 -timeout=5m -json -run '^(TestWritableCustomKindCanBeSelected|TestKindSelectionCompatibility|TestKindSelectionSixteenMixedNames|TestCustomEventRefusals)$' ./api 2>&1 | tee "$EVIDENCE/baseline.jsonl"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$EVIDENCE/baseline.exit"
+          test "$code" -eq 1
+          python3 "$GITHUB_WORKSPACE/tools/custom-kind-ci/check-baseline.py" "$EVIDENCE/baseline.jsonl"
+      - name: Candidate contract and compatibility checks three times
+        id: focused
+        working-directory: ${{ runner.temp }}/custom-kind-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=3 -timeout=5m -json -run '^(TestWritableCustomKindCanBeSelected|TestKindSelectionCompatibility|TestKindSelectionSixteenMixedNames|TestCustomEventRefusals)$' ./api 2>&1 | tee "$EVIDENCE/candidate.jsonl"
+          git diff --exit-code
+          test "$(git write-tree)" = "$CANDIDATE_TREE"
+      - name: Full candidate make gate
+        id: gate
+        working-directory: ${{ runner.temp }}/custom-kind-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/candidate-gate.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$EVIDENCE/candidate-gate.exit"
+          if [ "$code" -ne 0 ]; then exit "$code"; fi
+          git diff --exit-code
+          test "$(git write-tree)" = "$CANDIDATE_TREE"
+          ./agentbus version | tee "$EVIDENCE/candidate-version.log"
+      - name: Compare unchanged main if candidate gate fails
+        if: failure() && steps.gate.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/custom-kind-clean-main" "$BASE_SHA"
+          cd "$RUNNER_TEMP/custom-kind-clean-main"
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/main-gate.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$EVIDENCE/main-gate.exit"
+          exit "$code"
+      - name: Keep evidence including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: custom-kind-${{ github.run_id }}-${{ github.run_attempt }}
+          path: custom-kind-evidence/
+          if-no-files-found: error
