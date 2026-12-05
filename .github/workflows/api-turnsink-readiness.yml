@@ -1,0 +1,81 @@
+name: API completion predicate diagnostic
+
+on:
+  push:
+    branches: [codex/api-turnsink-readiness]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: main
+            revision: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+            tree: ef6375ac5c27d1e603ae3c816c47226fec7b9aae
+          - variant: pr254
+            revision: 0a6e71b11a4371d7f15b82b43cf4e1e56e780978
+            tree: 5f970c3e4f848d15de8d8c647e75d89dbc31d350
+    env:
+      SOURCE_REVISION: ${{ matrix.revision }}
+      DIAGNOSTIC_TREE: ${{ matrix.tree }}
+      PATCH_SHA256: 2fdea24b02383a9c74e6be95cbf1bbacaa7d5f0d9803a57db92508f90fa1ef36
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/api-turnsink-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct exact source plus the same additive diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/api-turnsink-ci/diagnostic.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$SOURCE_REVISION"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/api-turnsink" "$SOURCE_REVISION"
+          git -C "$RUNNER_TEMP/api-turnsink" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/api-turnsink" write-tree)" = "$DIAGNOSTIC_TREE"
+          git -C "$RUNNER_TEMP/api-turnsink" diff --exit-code
+          {
+            printf 'carrier=%s\nsource=%s\ndiagnostic_tree=%s\npatch_sha256=%s\n' \
+              "$GITHUB_SHA" "$SOURCE_REVISION" "$DIAGNOSTIC_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Prove the held-launch and exact-turn completion controls three times
+        working-directory: ${{ runner.temp }}/api-turnsink
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -json -race -tags integration -count=3 -timeout=5m \
+            -run '^TestTurnSinkReadinessDiagnostic$' ./api \
+            > "$LOGS/focused.jsonl" 2> "$LOGS/focused.stderr"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/focused.exit"
+          git diff --exit-code
+          test "$(git write-tree)" = "$DIAGNOSTIC_TREE"
+          python3 "$GITHUB_WORKSPACE/tools/api-turnsink-ci/check.py" "$LOGS"
+      - name: Preserve raw evidence including unexpected failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: api-turnsink-${{ matrix.variant }}-${{ github.run_id }}
+          path: api-turnsink-logs
+          if-no-files-found: error

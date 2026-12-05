@@ -1,0 +1,237 @@
+diff --git a/api/turnsink_readiness_diagnostic_integration_test.go b/api/turnsink_readiness_diagnostic_integration_test.go
+new file mode 100644
+index 0000000..4c03c8d
+--- /dev/null
++++ b/api/turnsink_readiness_diagnostic_integration_test.go
+@@ -0,0 +1,231 @@
++//go:build integration
++
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/run"
++	"github.com/staysup/agentbus/store"
++)
++
++// Private diagnostic, not a production fix. The wire barrier forces the
++// pre-launch schedule that the old session-wide completion predicate accepts.
++// Control and runner use stackEnv's HTTP fixture in one test process; the
++// harness is a real shell child, with no model call or installed vendor agent.
++func TestTurnSinkReadinessDiagnostic(t *testing.T) {
++	type launchGate struct {
++		baseURL string
++		release chan struct{}
++	}
++	entered := make(chan launchGate, 1)
++	abort := make(chan struct{})
++	e := resumableEnv(t, func(_ string, baseURL string, _ run.Access) (run.Launch, error) {
++		g := launchGate{baseURL: baseURL, release: make(chan struct{})}
++		select {
++		case entered <- g:
++		case <-abort:
++			return run.Launch{}, run.ErrNotFound
++		}
++		select {
++		case <-g.release:
++		case <-abort:
++			return run.Launch{}, run.ErrNotFound
++		}
++		return run.Launch{Path: "/bin/sh", Args: []string{"-c", "exit 0"}}, nil
++	})
++	// Registered after stackEnv: release a blocked Wire before stack teardown
++	// waits for the runner. This also covers a failed assertion while held.
++	t.Cleanup(func() { close(abort) })
++	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
++	defer cancel()
++
++	folder := t.TempDir()
++	session := e.newSession(t, folder, false)
++	created, err := e.store.Continuation(session)
++	if err != nil || !created.Known || created.Ran || created.Open {
++		t.Fatalf("new session: %+v, err=%v; want known, never ran, not open", created, err)
++	}
++	recs, err := e.store.After(0, store.Filter{Session: session, Only: true}, 100)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var sessionCreated int
++	for _, rec := range recs {
++		switch rec.Kind {
++		case event.SessionCreated:
++			sessionCreated++
++		case event.RunStarted, event.RunEnded:
++			t.Fatalf("new session already has %s", rec.Kind)
++		}
++	}
++	if sessionCreated != 1 {
++		t.Fatalf("new session has %d session.created records, want 1", sessionCreated)
++	}
++	t.Logf("phase=created session=%s old_ready=%t ran=%t run_records=0",
++		session, created.Known && !created.Open, created.Ran)
++
++	var previous Started
++	for n := 1; n <= 2; n++ {
++		submitted := startTurn(t, e, `{"session":"`+session+`","agent":"codex","prompt":"hi"}`)
++		if submitted.Session != session || submitted.Turn == "" || submitted.State != "queued" {
++			t.Fatalf("submission %d: %+v", n, submitted)
++		}
++		var gate launchGate
++		select {
++		case gate = <-entered:
++		case <-ctx.Done():
++			t.Fatalf("submission %d never reached Wire: %v", n, ctx.Err())
++		}
++		if want := e.srv.URL + "/s/" + session + "/t/" + submitted.Turn; gate.baseURL != want {
++			t.Fatalf("Wire reached %q, want exact submitted turn %q", gate.baseURL, want)
++		}
++		before := readTurnSinkReadiness(t, e, submitted)
++		if !before.Known || before.Open || before.TurnEnded || before.RunEnd.Closed ||
++			len(before.Starts) != 0 || len(before.Ends) != 0 || len(before.Terminals) != 0 {
++			t.Fatalf("held before launch: %+v; want old predicate true and no exact-turn run/end", before)
++		}
++		if before.Ran != (n == 2) {
++			t.Fatalf("submission %d Ran=%t; want false for first, true from prior turn for second", n, before.Ran)
++		}
++		if n == 2 {
++			done, err := e.store.TurnEnded(previous.Turn)
++			if err != nil || !done || previous.Turn == submitted.Turn {
++				t.Fatalf("prior turn control: first=%q second=%q ended=%t err=%v",
++					previous.Turn, submitted.Turn, done, err)
++			}
++		}
++		logTurnSinkReadiness(t, "held", n, submitted, before)
++		// The old loop would break on its first read here, although Wire has
++		// not returned and this child cannot yet have started or exited.
++		wantAgent, wantFolder := "", ""
++		if n == 2 {
++			wantAgent, wantFolder = "codex", folder
++		}
++		probeTurnSinkReadiness(t, e, "held", submitted, wantAgent, wantFolder)
++
++		// Subscribe before both release and first read: a terminal write can
++		// neither precede the subscription nor fall between read and wait.
++		notify, unsubscribe := e.store.Notify()
++		close(gate.release)
++		for {
++			done, err := e.store.TurnEnded(submitted.Turn)
++			if err != nil {
++				unsubscribe()
++				t.Fatal(err)
++			}
++			if done {
++				break
++			}
++			select {
++			case <-notify:
++			case <-ctx.Done():
++				unsubscribe()
++				t.Fatalf("turn %s has no terminal record: %v", submitted.Turn, ctx.Err())
++			}
++		}
++		unsubscribe()
++		after := readTurnSinkReadiness(t, e, submitted)
++		if !after.TurnEnded || !after.RunEnd.Closed || after.RunEnd.ExitCode == nil ||
++			*after.RunEnd.ExitCode != 0 || after.RunEnd.Error != "" || after.RunEnd.Stopped ||
++			len(after.Starts) != 1 || len(after.Ends) != 1 || len(after.Terminals) != 1 {
++			t.Fatalf("exact turn did not finish with a real exit-0 run: %+v", after)
++		}
++		start, end, terminal := after.Starts[0], after.Ends[0], after.Terminals[0]
++		if start.Session != session || end.Session != session || start.Harness != "codex" || start.Folder != folder ||
++			start.Seq >= end.Seq || end.Seq >= terminal.Seq ||
++			end.ExitCode == nil || *end.ExitCode != 0 || terminal.State != store.TurnFinished {
++			t.Fatalf("unexpected exact-turn record sequence: start=%+v end=%+v terminal=%+v", start, end, terminal)
++		}
++		var public OneTurn
++		if code := getJSON(t, e, "/api/v0/turns/"+submitted.Turn, &public); code != http.StatusOK ||
++			public.Turn.ID != submitted.Turn || public.Turn.Session != session ||
++			public.Turn.State != store.TurnFinished || public.Turn.Ended == nil {
++			t.Fatalf("public exact-turn completion: status=%d turn=%+v", code, public.Turn)
++		}
++		logTurnSinkReadiness(t, "finished", n, submitted, after)
++		probeTurnSinkReadiness(t, e, "finished", submitted, "codex", folder)
++		previous = submitted
++	}
++	probeTurnSinkReadiness(t, e, "unknown", Started{Session: "byhand", Turn: "t_unknown"}, "", "")
++}
++
++type turnSinkReadiness struct {
++	Known, Ran, Open bool
++	TurnEnded        bool
++	RunEnd           store.TurnEnd
++	Starts           []event.Event
++	Ends             []event.Event
++	Terminals        []event.Event
++}
++
++func readTurnSinkReadiness(t *testing.T, e *env, submitted Started) turnSinkReadiness {
++	t.Helper()
++	c, err := e.store.Continuation(submitted.Session)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := turnSinkReadiness{Known: c.Known, Ran: c.Ran, Open: c.Open}
++	s.TurnEnded, err = e.store.TurnEnded(submitted.Turn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.RunEnd, err = e.store.TurnEnd(submitted.Session, submitted.Turn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// turn.ended has no session; a session filter would silently miss it.
++	recs, more, err := e.store.Page(0, store.Filter{Turn: submitted.Turn}, 100, store.PageBytes)
++	if err != nil || more {
++		t.Fatalf("exact-turn records: more=%t err=%v", more, err)
++	}
++	for _, rec := range recs {
++		var ev event.Event
++		if err := json.Unmarshal(rec.Data, &ev); err != nil {
++			t.Fatal(err)
++		}
++		switch ev.Kind {
++		case event.RunStarted:
++			s.Starts = append(s.Starts, ev)
++		case event.RunEnded:
++			s.Ends = append(s.Ends, ev)
++		case event.TurnEnded:
++			s.Terminals = append(s.Terminals, ev)
++		}
++	}
++	return s
++}
++
++func logTurnSinkReadiness(t *testing.T, phase string, n int, submitted Started, s turnSinkReadiness) {
++	t.Helper()
++	exit := "absent"
++	if s.RunEnd.ExitCode != nil {
++		b, _ := json.Marshal(*s.RunEnd.ExitCode)
++		exit = string(b)
++	}
++	var sequences []int64
++	for _, evs := range [][]event.Event{s.Starts, s.Ends, s.Terminals} {
++		for _, ev := range evs {
++			sequences = append(sequences, ev.Seq)
++		}
++	}
++	t.Logf("phase=%s submission=%d session=%s turn=%s old_ready=%t ran=%t exact_terminal=%t run_closed=%t exit=%s start_end_terminal_seqs=%v",
++		phase, n, submitted.Session, submitted.Turn, s.Known && !s.Open, s.Ran, s.TurnEnded, s.RunEnd.Closed, exit, sequences)
++}
++
++func probeTurnSinkReadiness(t *testing.T, e *env, phase string, submitted Started, agent, folder string) {
++	t.Helper()
++	var got event.Memory
++	e.eng.TurnSink(&got).Emit(event.Event{ID: "evt_probe_" + phase + "_" + submitted.Turn,
++		Kind: event.TurnStarted, Time: time.Now().UTC(), Session: submitted.Session, Turn: "probe_" + submitted.Turn, Text: "late"})
++	evs := got.Events()
++	if len(evs) != 1 || evs[0].Harness != agent || evs[0].Folder != folder {
++		t.Fatalf("phase=%s TurnSink enrichment: %+v, want harness=%q folder=%q", phase, evs, agent, folder)
++	}
++	t.Logf("phase=%s enrichment_session=%s harness=%q folder=%q", phase, submitted.Session, evs[0].Harness, evs[0].Folder)
++}
