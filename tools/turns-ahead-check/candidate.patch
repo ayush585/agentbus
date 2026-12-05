@@ -70,6 +70,49 @@ index 26bfaaf..c8e76f4 100644
  }
  
  // TurnList is a page of turns.
+diff --git a/cmd/agentbus/messages_integration_test.go b/cmd/agentbus/messages_integration_test.go
+index 8bc63ed..7a90b28 100644
+--- a/cmd/agentbus/messages_integration_test.go
++++ b/cmd/agentbus/messages_integration_test.go
+@@ -164,10 +164,10 @@ func waitClosedN(t *testing.T, svc *service, session string, n int) []runEvent {
+ 	return c
+ }
+ 
+-// startRun runs agent with the fake printing stdout, waits for it to close,
+-// and returns the session id and base URL. The fake waits for a release until
+-// the reply says running: one that exits at once can end its turn between
+-// two of postTurn's polls, and the reply then says finished.
++// startRun runs agent with the fake printing stdout, waits for its record
++// and job to end, and returns the session id and base URL. The fake waits for
++// a release until the reply says running: one that exits at once can end its
++// turn between two of postTurn's polls, and the reply then says finished.
+ func startRun(t *testing.T, svc *service, tok, agent, stdout string) (string, string) {
+ 	t.Helper()
+ 	return startRunIn(t, svc, tok, agent, stdout, true)
+@@ -193,6 +193,23 @@ func startRunIn(t *testing.T, svc *service, tok, agent, stdout string, isolate b
+ 	t.Setenv("AGENTBUS_FAKE_WAIT", "")
+ 	id := out["session"].(string)
+ 	waitClosed(t, svc.store, id)
++	// run.ended can arrive while the runner's job still holds the workspace.
++	// Tests that seed a completed turn need the public terminal state too.
++	waitFor(t, "the seed turn's job to end", func() bool {
++		code, raw := getAPI(t, svc, tok, "/api/v0/turns/"+out["turn"].(string))
++		var reply struct {
++			Turn struct {
++				State string `json:"state"`
++			} `json:"turn"`
++		}
++		if code != http.StatusOK || json.Unmarshal([]byte(raw), &reply) != nil {
++			t.Fatalf("seed turn: %d %s, want a turn", code, raw)
++		}
++		if reply.Turn.State == "failed" || reply.Turn.State == "stopped" {
++			t.Fatalf("seed turn: %s, want finished", raw)
++		}
++		return reply.Turn.State == "finished"
++	})
+ 	return id, out["base_url"].(string)
+ }
+ 
 diff --git a/cmd/agentbus/turnahead_xprocess_integration_test.go b/cmd/agentbus/turnahead_xprocess_integration_test.go
 new file mode 100644
 index 0000000..241de10

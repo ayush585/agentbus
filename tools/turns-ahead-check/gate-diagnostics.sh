@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT=$(pwd)
 BASE=2af2b56eecb68052a6544989c189bd77c61a2293
-EXPECTED_TREE=9d8d6013f36f9a017e9be250a07a5f5059bf8b0c
+EXPECTED_TREE=e906bdbbac6972bd3d9270d3230dcbe4575f8c8b
 export GOTOOLCHAIN=local
 mkdir -p "$ROOT/diagnostic-evidence"
 git rev-parse HEAD > "$ROOT/diagnostic-evidence/carrier.txt"
@@ -23,7 +23,7 @@ for variant in main candidate; do
   test "$(git -C "$source" write-tree)" = "$EXPECTED_TREE"
   if [ "$variant" = main ]; then
     git -C "$source" restore --source="$BASE" --staged --worktree api/routes.go api/runs.go api/turnview.go
-    test "$(git -C "$source" write-tree)" = 9bdfac305b4904df00eb3af3163f6dcba86c18bd
+    test "$(git -C "$source" write-tree)" = 13d51653c76c387ed62bef91415d1feda57cc2ac
   fi
   out="$ROOT/diagnostic-evidence/$variant"
   mkdir -p "$out"
