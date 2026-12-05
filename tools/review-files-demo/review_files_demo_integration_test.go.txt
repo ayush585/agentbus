@@ -1,0 +1,194 @@
+//go:build integration
+
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// This is a capture companion, not a production change. The real control and
+// separate runner keep their normal API. The browser reads them directly.
+func TestXProcReviewFilesClientDemo(t *testing.T) {
+	private, out, bin := os.Getenv("REVIEW_DEMO_PRIVATE"), os.Getenv("REVIEW_DEMO_OUT"), os.Getenv("REVIEW_DEMO_BINARY")
+	scenario, build := os.Getenv("REVIEW_DEMO_CASE"), os.Getenv("REVIEW_DEMO_BUILD")
+	if !filepath.IsAbs(private) || !filepath.IsAbs(out) || !filepath.IsAbs(bin) ||
+		(scenario != "empty" && scenario != "unreadable") || (build != "main" && build != "combined") {
+		t.Fatal("run with tools/review-files-demo/run.sh")
+	}
+	unreadable := scenario == "unreadable"
+	http.DefaultClient.Timeout = 10 * time.Second
+	xbinOnce.Do(func() { xbinPath = bin })
+	write := func(path string, v any) {
+		t.Helper()
+		raw, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path+".tmp", raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folder := t.TempDir()
+	if err := os.Mkdir(filepath.Join(folder, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "data", "seed.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, release := filepath.Join(private, "agent-report.json"), filepath.Join(private, "release")
+	x := startServer(t)
+	x.setAgentEnv("AGENTBUS_FAKE_OUT="+report, "AGENTBUS_FAKE_WAIT="+release, "AGENTBUS_FAKE_WAIT_S=180",
+		`AGENTBUS_FAKE_STDOUT={"type":"result","subtype":"success","session_id":"review-files-demo","result":"The simulated agent has finished."}`)
+	if unreadable {
+		x.setAgentEnv("AGENTBUS_FAKE_WRITE=edit.txt=work still in the copy\n")
+	}
+	rn := x.startCopyRunner(t, "review-files-runner", folder)
+	f := x.folders()[0]
+	prompt := "Review this workspace without changing any files"
+	if unreadable {
+		prompt = "Make an edit — simulated checkpoint read failure"
+	}
+	code, turn := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
+		"machine": f.Machine, "prompt": prompt, "isolate": true})
+	if code != 202 || turn.Turn == "" {
+		t.Fatalf("start turn: %d %+v", code, turn)
+	}
+	var copyDir string
+	waitFor(t, "fake agent to write and pause", func() bool {
+		raw, err := os.ReadFile(report)
+		var v struct{ Cwd string }
+		if err != nil || json.Unmarshal(raw, &v) != nil {
+			return false
+		}
+		copyDir = v.Cwd
+		return copyDir != ""
+	})
+	copies, err := filepath.EvalSymlinks(rn.copies())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyDir, err = filepath.EvalSymlinks(copyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(copies, copyDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatal("fake agent did not run in the runner's copy")
+	}
+	locked := filepath.Join(copyDir, "data")
+	t.Cleanup(func() {
+		_ = os.Chmod(locked, 0o755)
+		_ = os.WriteFile(release, nil, 0o600)
+	})
+	if unreadable {
+		raw, err := os.ReadFile(filepath.Join(copyDir, "edit.txt"))
+		if err != nil || string(raw) != "work still in the copy\n" {
+			t.Fatalf("fake agent did not make the edit: %q %v", raw, err)
+		}
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadDir(locked); err == nil {
+			t.Fatal("simulated unreadable folder is still readable; refusing a false demonstration")
+		}
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	get := func(suffix string) map[string]any {
+		t.Helper()
+		code, raw := x.get("/api/v0/turns/" + turn.Turn + suffix)
+		var v map[string]any
+		if code != 200 || json.Unmarshal(raw, &v) != nil {
+			t.Fatalf("read turn%s: %d %s", suffix, code, raw)
+		}
+		return v
+	}
+	var diff, files map[string]any
+	waitFor(t, "final file outcome on control", func() bool {
+		diff = get("/diff")
+		files, _ = diff["files"].(map[string]any)
+		return files != nil
+	})
+	detail, changes, record := get(""), get("/changes"), get("/record")
+	one, ok := detail["turn"].(map[string]any)
+	if !ok {
+		t.Fatal("detail has no turn")
+	}
+	recordFiles, ok := record["files"].([]any)
+	if !ok || len(recordFiles) != 0 || files["count"] != float64(0) || changes["count"] != float64(0) {
+		t.Fatal("expected zero recorded files")
+	}
+	if one["exit_code"] != float64(0) {
+		t.Fatal("simulated agent did not exit successfully")
+	}
+	expectedState := "finished"
+	if unreadable {
+		expectedState = "failed"
+	}
+	if one["state"] != expectedState {
+		t.Fatalf("detail state: %v, want %s", one["state"], expectedState)
+	}
+	reviewState := expectedState
+	if unreadable && build == "main" {
+		reviewState = "finished"
+	}
+	if diff["state"] != reviewState || record["state"] != reviewState {
+		t.Fatalf("review states: diff=%v record=%v want=%s", diff["state"], record["state"], reviewState)
+	}
+	const why = "the workspace could not be read at the end"
+	if unreadable && changes["error"] != why {
+		t.Fatal("the expected recorded checkpoint failure did not occur")
+	}
+	if unreadable && build == "combined" {
+		if files["error"] != why || record["files_error"] != why {
+			t.Fatal("combined build lost the recorded file warning")
+		}
+	} else if files["error"] != nil || record["files_error"] != nil {
+		t.Fatal("unexpected file warning in this build/scenario")
+	}
+	if !unreadable && changes["error"] != nil {
+		t.Fatal("readable no-change control has an error")
+	}
+	checkFiles := func() {
+		t.Helper()
+		if unreadable {
+			raw, err := os.ReadFile(filepath.Join(copyDir, "edit.txt"))
+			if err != nil || string(raw) != "work still in the copy\n" {
+				t.Fatal("unrecorded edit no longer exists in runner copy")
+			}
+		}
+		if _, err := os.Stat(filepath.Join(folder, "edit.txt")); !os.IsNotExist(err) {
+			t.Fatal("agent wrote into person's original folder")
+		}
+		raw, err := os.ReadFile(filepath.Join(folder, "data", "seed.txt"))
+		if err != nil || string(raw) != "base\n" {
+			t.Fatal("person's original file changed")
+		}
+	}
+	checkFiles()
+	observation := map[string]any{"build": build, "scenario": scenario, "captured_at": time.Now(),
+		"turn": turn.Turn, "session": turn.Session, "detail": detail, "diff": diff, "changes": changes,
+		"record": record, "edit_in_runner_copy": unreadable, "original_folder_unchanged": true,
+		"simulation": "fake agent; unreadable scenario removes read permission from a seeded folder after the edit"}
+	write(filepath.Join(out, "api.json"), observation)
+	// The throwaway credential remains in private temp storage, never evidence.
+	write(filepath.Join(private, "connection.json"), map[string]string{"address": x.base, "token": x.tok,
+		"session": turn.Session, "turn": turn.Turn})
+	waitForN(t, "browser captured stock Cockpit", 120*time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(private, "done"))
+		return err == nil
+	})
+	checkFiles()
+	t.Logf("review-files-demo: build=%s scenario=%s detail=%v diff=%v record=%v diff_warning=%v record_warning=%v original_folder_unchanged=true",
+		build, scenario, one["state"], diff["state"], record["state"], files["error"], record["files_error"])
+}

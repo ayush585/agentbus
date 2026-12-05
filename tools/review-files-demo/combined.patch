@@ -1,0 +1,734 @@
+diff --git a/api/files_summary_test.go b/api/files_summary_test.go
+new file mode 100644
+index 0000000..e33255d
+--- /dev/null
++++ b/api/files_summary_test.go
+@@ -0,0 +1,35 @@
++package api
++
++import (
++	"encoding/json"
++	"testing"
++
++	"github.com/staysup/agentbus/event"
++)
++
++// An unreadable checkpoint and a measured empty diff both have count zero,
++// but only the latter says the turn made no edits.
++func TestFilesSummaryPreservesReadError(t *testing.T) {
++	if filesSummary(nil) != nil {
++		t.Fatal("a missing record must stay absent")
++	}
++	for _, why := range []string{"", "the workspace could not be read at the end"} {
++		t.Run(why, func(t *testing.T) {
++			got := filesSummary(&event.TurnChanges{Error: why})
++			if got.Error != why || got.Count != 0 {
++				t.Fatalf("summary %+v, want the recorded error %q", got, why)
++			}
++			raw, err := json.Marshal(got)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var wire map[string]any
++			if err := json.Unmarshal(raw, &wire); err != nil {
++				t.Fatal(err)
++			}
++			if value, present := wire["error"]; present != (why != "") || present && value != why {
++				t.Fatalf("error on the wire: %s", raw)
++			}
++		})
++	}
++}
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..ab24d4a 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -317,7 +317,7 @@ var routes = slices.Concat([]route{
+ 		tag:     "Turns",
+ 		summary: "Get a turn's diff summary",
+ 		doc: "What one turn did, in summary: its agent and timing, how many files it changed and its model and tool call counts (with usage, cost and per-model counts), and whether its changes were applied. Each list is on its own paged route, so none is cut here.\n\n" +
+-			"files is the summary of the changed files (isolated, the checkpoints, the count); the files themselves page at GET /api/v0/turns/{id}/changes. model_calls summarises the model calls (count, usage, cost, per-model); they page at GET /api/v0/turns/{id}/calls. tools is the tool call count; they page at GET /api/v0/turns/{id}/tools, each with the commands it ran. files is null while the turn runs, for a turn that has not started (queued, or ended before it started, such as one that could not start), and for a turn this service did not run.",
++			"files is the summary of the changed files (isolated, the checkpoints, the count); the files themselves page at GET /api/v0/turns/{id}/changes. If the workspace could not be read at the end, files.error preserves the recorded reason: count 0 does not mean the turn made no edits. model_calls summarises the model calls (count, usage, cost, per-model); they page at GET /api/v0/turns/{id}/calls. tools is the tool call count; they page at GET /api/v0/turns/{id}/tools, each with the commands it ran. files is null while the turn runs, for a turn that has not started (queued, or ended before it started, such as one that could not start), and for a turn this service did not run.",
+ 		query:     []param{{name: "session", doc: turnSessionDoc}},
+ 		replies:   []reply{ok(200, TurnDiff{}, "The turn's diff summary."), badRequest, fail(404, "No such turn."), storeFailed},
+ 		at:        atTurn,
+@@ -375,6 +375,7 @@ var routes = slices.Concat([]route{
+ 		summary: "Read a turn's record",
+ 		doc: "One turn's two halves in a single read, from the one event log: its machine half and its agent half, joined by the turn id.\n\n" +
+ 			"The machine half leads, in review order: files is the changeset the turn made (a sandbox checkpoint; a direct-mode turn records commands only, so files is empty), without the per-file diffs that page at GET /api/v0/turns/{id}/changes; commands is each shell command the turn ran, as its tool calls reported it (a refused call is left out: it never ran), oldest first, with its output (the start inline up to a cap, the whole output on the tool call's tool.completed in the turn's events); network is each host it was refused when closed off. Then the agent half: model_calls, the turn's model calls in summary with their cost, paging at GET /api/v0/turns/{id}/calls.\n\n" +
++			"If the workspace could not be read at the end, files_error preserves the recorded reason: an empty files list does not mean the turn made no edits. This warning is separate from the turn's own failure or stopped state.\n\n" +
+ 			"The files are the changeset and each command's output is capped, so the read stays small; stream more from the store and seq. This reads the record, so it needs no runner and works after the turn's session is gone.",
+ 		query:     []param{{name: "session", doc: turnSessionDoc}},
+ 		replies:   []reply{ok(200, TurnRecord{}, "The turn's record."), badRequest, fail(404, "No such turn."), storeFailed},
+diff --git a/api/turn_review_state_test.go b/api/turn_review_state_test.go
+new file mode 100644
+index 0000000..d6c7c58
+--- /dev/null
++++ b/api/turn_review_state_test.go
+@@ -0,0 +1,179 @@
++package api
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/jobs"
++	"github.com/staysup/agentbus/queue"
++	"github.com/staysup/agentbus/workspace"
++)
++
++// The review routes describe the turn's outcome, not just its agent's exit.
++// In particular, an agent that exited 0 can still have a failed turn because
++// its changes could not be kept. A job still sending its outcome remains
++// running, while a person's stop is visible before that send finishes.
++func TestTurnReviewStateMatchesDetail(t *testing.T) {
++	for _, tc := range []struct {
++		name, finish, want string
++		queued, stopped    bool
++		exit               int
++	}{
++		{name: "queued", queued: true, want: "queued"},
++		{name: "agent exited but job is still finishing", want: "running"},
++		{name: "successful agent but failed checkpoint", finish: queue.Failed, want: "failed"},
++		{name: "agent failed", exit: 7, finish: queue.Failed, want: "failed"},
++		{name: "stopped before job finish", stopped: true, exit: 143, want: "stopped"},
++		{name: "stopped job", stopped: true, exit: 143, finish: queue.Cancelled, want: "stopped"},
++		{name: "finished", finish: queue.Finished, want: "finished"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e := newJobsEnv(t)
++			e.q.ReadAppliedWith(e.store.Applied)
++			j, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Prompt: "edit"}, queue.Links{})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !tc.queued {
++				r, err := e.q.RegisterRunner(queue.DefaultTeam, "runner", nil, queue.HashToken(queue.NewID("tok_")), nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				taken, attempt, ok, _, err := e.q.Take(r.ID, time.Minute, queue.LaneInteractive)
++				if err != nil || !ok || taken.ID != j.ID {
++					t.Fatalf("take: %+v %v %v", taken, ok, err)
++				}
++				if _, _, err := e.q.Start(r.ID, attempt.ID, attempt.Number, time.Minute); err != nil {
++					t.Fatal(err)
++				}
++				now := time.Now().UTC().Add(-time.Second)
++				const hold = "hold_0123456789abcdef"
++				agentError := ""
++				if tc.exit == 7 {
++					agentError = "Error: simulated agent failure"
++				}
++				appendAll(t, e.store,
++					event.Event{ID: "evt_start", Kind: event.TurnStarted, Time: now, Session: j.Session, Turn: j.Turn, Harness: "claude"},
++					event.Event{ID: "evt_run", Kind: event.RunStarted, Time: now, Session: j.Session, Turn: j.Turn, Hold: hold, Harness: "claude"},
++					event.Event{ID: "evt_end", Kind: event.RunEnded, Time: now.Add(time.Second), Session: j.Session,
++						Turn: j.Turn, Hold: hold, ExitCode: &tc.exit, Stopped: tc.stopped, Error: agentError})
++				if tc.finish != "" {
++					reason := ""
++					res := queue.Result{Session: j.Session, State: queue.TurnState(tc.finish), ExitCode: &tc.exit, Error: agentError}
++					if tc.finish == queue.Failed && tc.exit == 0 {
++						reason = "changes_not_kept"
++						res.Error = "The turn's changes could not be recorded; keep the copy."
++					}
++					raw, err := json.Marshal(res)
++					if err != nil {
++						t.Fatal(err)
++					}
++					if _, err := jobs.EndAs(e.store, e.q, r.ID, attempt.ID, attempt.Number, taken,
++						queue.Finish{Status: tc.finish, Reason: reason, Session: j.Session, Result: raw}); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++			for _, query := range []string{"", "?session=" + j.Session} {
++				var detail OneTurn
++				if code := getJSON(t, e, "/api/v0/turns/"+j.Turn+query, &detail); code != http.StatusOK || detail.Turn.State != tc.want {
++					t.Fatalf("detail: %d %+v, want %s", code, detail, tc.want)
++				}
++				var diff TurnDiff
++				if code := getJSON(t, e, "/api/v0/turns/"+j.Turn+"/diff"+query, &diff); code != http.StatusOK {
++					t.Fatalf("diff: %d", code)
++				}
++				if diff.State != detail.Turn.State {
++					t.Errorf("diff state %q, detail state %q", diff.State, detail.Turn.State)
++				}
++				if (diff.Ended == nil) != (detail.Turn.Ended == nil) ||
++					(diff.Ended != nil && !diff.Ended.Equal(*detail.Turn.Ended)) {
++					t.Errorf("diff ended %v, detail ended %v", diff.Ended, detail.Turn.Ended)
++				}
++				if (diff.DurationMS == nil) != (detail.Turn.Ended == nil || detail.Turn.Started.IsZero()) {
++					t.Errorf("diff duration %v for turn %+v", diff.DurationMS, detail.Turn)
++				}
++				var record TurnRecord
++				if code := getJSON(t, e, "/api/v0/turns/"+j.Turn+"/record"+query, &record); code != http.StatusOK {
++					t.Fatalf("record: %d", code)
++				}
++				if record.State != detail.Turn.State {
++					t.Errorf("record state %q, detail state %q", record.State, detail.Turn.State)
++				}
++				if record.Seq != e.store.Last() {
++					t.Errorf("record seq %d, store seq %d", record.Seq, e.store.Last())
++				}
++			}
++		})
++	}
++}
++
++// Older review results can name a session other than the job's session and
++// keep changes inline. Resolving state must not remove that existing file
++// view, or lend its files to another session with the same turn id.
++func TestTurnReviewKeepsResultSessionFiles(t *testing.T) {
++	e := newJobsEnv(t)
++	e.q.ReadAppliedWith(e.store.Applied)
++	r, err := e.q.RegisterRunner(queue.DefaultTeam, "runner", nil, queue.HashToken(queue.NewID("tok_")), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Prompt: "review"}, queue.Links{}); err != nil {
++		t.Fatal(err)
++	}
++	j, a, ok, _, err := e.q.Take(r.ID, time.Minute, queue.LaneInteractive)
++	if err != nil || !ok {
++		t.Fatalf("take: %v %v", ok, err)
++	}
++	if _, _, err := e.q.Start(r.ID, a.ID, a.Number, time.Minute); err != nil {
++		t.Fatal(err)
++	}
++	const session = "s_review"
++	res := queue.Result{Session: session, State: "finished", Changes: &workspace.Changes{
++		Kind: workspace.KindSnapshot, From: "base", To: "end", Count: 1,
++		Files: []workspace.Change{{Path: "review.txt", Change: "added", SHA256: strings.Repeat("a", 64)}},
++	}}
++	raw, err := json.Marshal(res)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// End directly keeps the pre-0.5 inline result, without moving it to a
++	// turn.changed under the modern job's assigned session.
++	if _, err := e.q.End(r.ID, a.ID, a.Number, queue.Finish{Status: queue.Finished, Result: raw}); err != nil {
++		t.Fatal(err)
++	}
++	now, exit := time.Now().UTC(), 0
++	for i, sess := range []string{session, "s_other"} {
++		id := []string{"review", "other"}[i]
++		when := now.Add(-time.Duration(i) * time.Hour)
++		appendAll(t, e.store,
++			event.Event{ID: "start_" + id, Kind: event.TurnStarted, Time: when, Session: sess, Turn: j.Turn, Harness: "claude"},
++			event.Event{ID: "run_" + id, Kind: event.RunStarted, Time: when, Session: sess, Turn: j.Turn, Hold: "hold_" + id, Harness: "claude"},
++			event.Event{ID: "end_" + id, Kind: event.RunEnded, Time: when.Add(time.Second), Session: sess, Turn: j.Turn, Hold: "hold_" + id, ExitCode: &exit})
++	}
++	for _, sess := range []string{session, "s_other"} {
++		path := "/api/v0/turns/" + j.Turn
++		var diff TurnDiff
++		if code := getJSON(t, e, path+"/diff?session="+sess, &diff); code != http.StatusOK {
++			t.Fatalf("diff: %d", code)
++		}
++		var record TurnRecord
++		if code := getJSON(t, e, path+"/record?session="+sess, &record); code != http.StatusOK {
++			t.Fatalf("record: %d", code)
++		}
++		if diff.State != "finished" || record.State != "finished" {
++			t.Errorf("%s states: diff %q, record %q", sess, diff.State, record.State)
++		}
++		if sess == session {
++			if diff.Files == nil || diff.Files.Count != 1 || len(record.Files) != 1 || record.Files[0].Path != "review.txt" {
++				t.Errorf("the result session lost its files: diff %+v, record %+v", diff.Files, record.Files)
++			}
++		} else if diff.Files != nil || len(record.Files) != 0 {
++			t.Errorf("another session got the result's files: diff %+v, record %+v", diff.Files, record.Files)
++		}
++	}
++}
+diff --git a/api/turndiff.go b/api/turndiff.go
+index 124c551..f38fc5e 100644
+--- a/api/turndiff.go
++++ b/api/turndiff.go
+@@ -35,7 +35,7 @@ type TurnDiff struct {
+ 	Agent      string        `json:"agent" doc:"The harness that ran the turn, from its turn.started."`
+ 	AgentID    string        `json:"agent_id,omitempty" doc:"The saved agent that ran the turn, from its turn.started."`
+ 	Model      string        `json:"model" doc:"The model the turn's last call asked for. Empty when it made no calls."`
+-	State      string        `json:"state" doc:"running, finished, failed or stopped, as GET /api/v0/turns/{id} says."`
++	State      string        `json:"state" doc:"queued, running, finished, failed or stopped, as GET /api/v0/turns/{id} says. A turn's final state is its job's outcome, including a failure after its agent exited."`
+ 	Started    time.Time     `json:"started"`
+ 	Ended      *time.Time    `json:"ended,omitempty" doc:"Absent while running."`
+ 	DurationMS *int64        `json:"duration_ms" doc:"From started to ended. Null while running."`
+@@ -51,8 +51,9 @@ type FilesSummary struct {
+ 	Isolated bool   `json:"isolated" doc:"The turn ran in an isolated copy, between two checkpoints: POST /api/v0/workspaces/{id}/apply can put its changes in the person's folder."`
+ 	From     string `json:"from,omitempty" doc:"The checkpoint the turn started from. In an isolated copy only."`
+ 	To       string `json:"to,omitempty" doc:"The checkpoint the turn ended with. The same as from: the turn changed nothing."`
+-	Kind     string `json:"kind" doc:"Always snapshot: the files were compared by their SHA-256."`
+-	Count    int    `json:"count" doc:"The files the turn added, modified or deleted."`
++	Kind     string `json:"kind" doc:"Always snapshot: file comparison by SHA-256. With error, the comparison could not be completed."`
++	Count    int    `json:"count" doc:"The files the turn added, modified or deleted. With error, the changes could not be measured: zero does not mean no edits."`
++	Error    string `json:"error,omitempty" doc:"Why the workspace could not be read at the end of the turn, from its turn.changed. With error, count is not evidence that the turn made no edits."`
+ }
+ 
+ // FileChange is one changed file.
+@@ -152,9 +153,10 @@ type TurnRecord struct {
+ 	Turn    string `json:"turn"`
+ 	Session string `json:"session"`
+ 	Agent   string `json:"agent" doc:"The harness that ran the turn."`
+-	State   string `json:"state" doc:"running, finished, failed or stopped."`
++	State   string `json:"state" doc:"queued, running, finished, failed or stopped, as GET /api/v0/turns/{id} says. A turn's final state is its job's outcome, including a failure after its agent exited."`
+ 	// The machine half, files first.
+-	Files          []FileChange     `json:"files" doc:"The files the turn changed, the changeset without per-file diffs. Empty for a turn with no checkpoint (a direct-mode turn, which records commands only), or while it runs."`
++	Files          []FileChange     `json:"files" doc:"The files the turn changed, the changeset without per-file diffs. Empty for a turn with no checkpoint (a direct-mode turn, which records commands only), or while it runs. With files_error, an empty list does not mean no edits."`
++	FilesError     string           `json:"files_error,omitempty" doc:"Why the workspace could not be read at the end of the turn, from its turn.changed. The file list could not be measured; the turn's state and its original failure remain unchanged."`
+ 	FilesTruncated bool             `json:"files_truncated,omitempty" doc:"The file list was cut; the whole list pages at GET /api/v0/turns/{id}/changes."`
+ 	Commands       []CommandRecord  `json:"commands" doc:"Each shell command the turn ran, oldest first, with its output, as the agent's tool calls reported them. A tool call the gateway refused is left out: it never ran."`
+ 	Network        []NetworkRefusal `json:"network" doc:"Each host the turn was refused when closed off from the network, oldest first."`
+@@ -198,16 +200,16 @@ func (a *API) turnDiff(w http.ResponseWriter, r *http.Request, id string) {
+ 		Started: t.Started, Ended: t.Ended, Apply: ApplyState{State: "none"},
+ 		ModelCalls: CallsSummary{Count: t.ModelCalls, Usage: t.Usage, CostUSD: t.CostUSD, CostComplete: t.CostComplete,
+ 			Models: []ModelCount{}}}
+-	if t.Ended != nil && !t.Started.IsZero() {
+-		ms := t.Ended.Sub(t.Started).Milliseconds()
+-		d.DurationMS = &ms
+-	}
+ 	if a.cfg.Queue != nil {
+ 		j, err := a.cfg.Queue.JobByTurn(queue.DefaultTeam, id)
+ 		switch {
+ 		case err == nil:
+ 			res, _ := queue.ReadResult(j.Result)
+ 			if j.Session == t.Session || res.Session == t.Session {
++				// The same lifecycle rule as GET /turns/{id}: the agent's
++				// exit is not the job's final outcome.
++				v := a.view(t, &j)
++				d.State, d.Ended = v.State, v.Ended
+ 				if j.Ended != nil {
+ 					c, err := jobs.Changes(a.cfg.Store, j)
+ 					if err != nil {
+@@ -216,11 +218,6 @@ func (a *API) turnDiff(w http.ResponseWriter, r *http.Request, id string) {
+ 					}
+ 					d.Files = filesSummary(c)
+ 				}
+-				if j.Ended == nil && d.State != queue.TurnStopped && d.State != queue.TurnQueued {
+-					// As GET /api/v0/turns/{id}: running until its job has
+-					// ended, unless it was stopped or has not started.
+-					d.State, d.Ended, d.DurationMS = queue.TurnRunning, nil, nil
+-				}
+ 				if st, err := a.applyState(id); err != nil {
+ 					a.internal(w)
+ 					return
+@@ -233,6 +230,10 @@ func (a *API) turnDiff(w http.ResponseWriter, r *http.Request, id string) {
+ 			return
+ 		}
+ 	}
++	if d.Ended != nil && !d.Started.IsZero() {
++		ms := d.Ended.Sub(d.Started).Milliseconds()
++		d.DurationMS = &ms
++	}
+ 	act, err := a.buildActivity(d.Turn, d.Session)
+ 	if err != nil {
+ 		a.internal(w)
+@@ -276,31 +277,36 @@ func (a *API) turnRecord(w http.ResponseWriter, r *http.Request, id string) {
+ 		Files: []FileChange{}, Commands: []CommandRecord{}, Network: []NetworkRefusal{},
+ 		ModelCalls: CallsSummary{Count: t.ModelCalls, Usage: t.Usage, CostUSD: t.CostUSD,
+ 			CostComplete: t.CostComplete, Models: []ModelCount{}}}
+-	// Running until the job has ended, unless it was stopped, as
+-	// GET /api/v0/turns/{id} and /diff say. Files are the turn's changeset, but
+-	// only an isolated one: a sandbox checkpoint. A direct-mode turn records
+-	// commands only, so its (non-isolated) changeset is not shown as files.
++	// The same lifecycle rule as GET /turns/{id}. Files are the turn's
++	// changeset, but only an isolated one: a sandbox checkpoint. A direct-mode
++	// turn records commands only, so its changeset is not shown as files.
+ 	if haveJob {
+ 		res, _ := queue.ReadResult(j.Result)
+ 		if j.Session == t.Session || res.Session == t.Session {
+-			if j.Ended == nil {
+-				if rec.State != queue.TurnStopped && rec.State != queue.TurnQueued {
+-					rec.State = queue.TurnRunning
+-				}
+-			} else if c, err := jobs.Changes(a.cfg.Store, j); err != nil {
+-				a.internal(w)
+-				return
+-			} else if c != nil && c.Isolated {
+-				changes, truncated, _, _, _ := fileChanges(c)
+-				// The per-file diffs and content page at /changes; the record
+-				// lists the changeset itself, so it stays bounded.
+-				for i := range changes {
+-					changes[i].Diff, changes[i].Content = nil, nil
++			rec.State = a.view(t, &j).State
++			if j.Ended != nil {
++				c, err := jobs.Changes(a.cfg.Store, j)
++				if err != nil {
++					a.internal(w)
++					return
+ 				}
+-				if changes != nil {
+-					rec.Files = changes
++				if c != nil {
++					// An unreadable end checkpoint has an error but no isolated
++					// diff. Keep that warning even when there are no files to list.
++					rec.FilesError = c.Error
++					if c.Isolated {
++						changes, truncated, _, _, _ := fileChanges(c)
++						// The per-file diffs and content page at /changes; the record
++						// lists the changeset itself, so it stays bounded.
++						for i := range changes {
++							changes[i].Diff, changes[i].Content = nil, nil
++						}
++						if changes != nil {
++							rec.Files = changes
++						}
++						rec.FilesTruncated = truncated
++					}
+ 				}
+-				rec.FilesTruncated = truncated
+ 			}
+ 		}
+ 	}
+@@ -318,7 +324,7 @@ func filesSummary(c *event.TurnChanges) *FilesSummary {
+ 	if c == nil {
+ 		return nil
+ 	}
+-	return &FilesSummary{Isolated: c.Isolated, From: c.From, To: c.To, Kind: workspace.KindSnapshot, Count: c.Count}
++	return &FilesSummary{Isolated: c.Isolated, From: c.From, To: c.To, Kind: workspace.KindSnapshot, Count: c.Count, Error: c.Error}
+ }
+ 
+ // fileChanges is a turn's changes as the changes route lists them: the full
+diff --git a/cmd/agentbus/review_state_xprocess_integration_test.go b/cmd/agentbus/review_state_xprocess_integration_test.go
+new file mode 100644
+index 0000000..5f8afdb
+--- /dev/null
++++ b/cmd/agentbus/review_state_xprocess_integration_test.go
+@@ -0,0 +1,125 @@
++//go:build integration
++
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The agent exits 0, but its copy cannot be checkpointed. Control correctly
++// ends the turn failed: the two review views must not report that it finished.
++// This is the real server and a separate runner, with the existing fake agent.
++func TestXProcTurnReviewUsesFinalJobState(t *testing.T) {
++	probe := filepath.Join(t.TempDir(), "unreadable")
++	if err := os.Mkdir(probe, 0); err != nil {
++		t.Fatal(err)
++	}
++	_, readErr := os.ReadDir(probe)
++	if err := os.Chmod(probe, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if readErr == nil {
++		t.Skip("this process can read folders without read permission")
++	}
++	folder := t.TempDir()
++	if err := os.Mkdir(filepath.Join(folder, "data"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(folder, "data", "seed.txt"), []byte("base\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	signals := t.TempDir()
++	report, release := filepath.Join(signals, "report"), filepath.Join(signals, "release")
++	x := startServer(t)
++	x.setAgentEnv("AGENTBUS_FAKE_OUT="+report, "AGENTBUS_FAKE_WAIT="+release,
++		"AGENTBUS_FAKE_WRITE=edit.txt=unrecorded work\n", "AGENTBUS_FAKE_EXIT=0")
++	rn := x.startCopyRunner(t, "review-state-runner", folder)
++	f := x.folders()[0]
++	code, turn := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
++		"machine": f.Machine, "prompt": "edit the copy", "isolate": true})
++	if code != 202 || turn.Turn == "" {
++		t.Fatalf("start: %d %+v", code, turn)
++	}
++	var copyDir string
++	waitFor(t, "the agent to write its edit and pause", func() bool {
++		raw, err := os.ReadFile(report)
++		var v struct{ Cwd string }
++		if err != nil || json.Unmarshal(raw, &v) != nil {
++			return false
++		}
++		copyDir = v.Cwd
++		return copyDir != ""
++	})
++	copies, err := filepath.EvalSymlinks(rn.copies())
++	if err != nil {
++		t.Fatal(err)
++	}
++	copyDir, err = filepath.EvalSymlinks(copyDir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rel, err := filepath.Rel(copies, copyDir)
++	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++		t.Fatalf("the agent did not run in this runner's copy: %q", copyDir)
++	}
++	locked := filepath.Join(copyDir, "data")
++	t.Cleanup(func() {
++		_ = os.Chmod(locked, 0o755)
++		_ = os.WriteFile(release, nil, 0o600)
++	})
++	if err := os.Chmod(locked, 0); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.ReadDir(locked); err == nil {
++		t.Fatal("the copy's folder remained readable")
++	}
++	if err := os.WriteFile(release, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	get := func(suffix string) map[string]any {
++		t.Helper()
++		code, raw := x.get("/api/v0/turns/" + turn.Turn + suffix)
++		var v map[string]any
++		if code != 200 || json.Unmarshal(raw, &v) != nil {
++			t.Fatalf("turn%s: %d %s", suffix, code, raw)
++		}
++		return v
++	}
++	var diff map[string]any
++	waitFor(t, "the job's file outcome on control", func() bool {
++		diff = get("/diff")
++		return diff["files"] != nil
++	})
++	changes, record, one := get("/changes"), get("/record"), get("")
++	detail, ok := one["turn"].(map[string]any)
++	if !ok {
++		t.Fatalf("no turn detail: %+v", one)
++	}
++	const why = "the workspace could not be read at the end"
++	if changes["error"] != why || detail["state"] != "failed" || detail["exit_code"] != float64(0) {
++		t.Fatalf("the successful agent did not fail checkpointing: changes %+v, detail %+v", changes, detail)
++	}
++	evidence, err := json.Marshal(map[string]any{
++		"changes_error": changes["error"], "exit_code": detail["exit_code"],
++		"detail_state": detail["state"], "diff_state": diff["state"], "record_state": record["state"],
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Logf("review-state-evidence: %s", evidence)
++	for route, state := range map[string]any{"/diff": diff["state"], "/record": record["state"]} {
++		if state != detail["state"] {
++			t.Errorf("review state disagrees with detail: %s has %v, want %v", route, state, detail["state"])
++		}
++	}
++	if raw, err := os.ReadFile(filepath.Join(copyDir, "edit.txt")); err != nil || string(raw) != "unrecorded work\n" {
++		t.Fatalf("the unrecorded edit is not in the copy: %q %v", raw, err)
++	}
++	if _, err := os.Stat(filepath.Join(folder, "edit.txt")); !os.IsNotExist(err) {
++		t.Fatalf("the turn wrote into the person's folder: %v", err)
++	}
++}
+diff --git a/cmd/agentbus/unreadable_files_xprocess_integration_test.go b/cmd/agentbus/unreadable_files_xprocess_integration_test.go
+new file mode 100644
+index 0000000..f933d40
+--- /dev/null
++++ b/cmd/agentbus/unreadable_files_xprocess_integration_test.go
+@@ -0,0 +1,202 @@
++//go:build integration
++
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++// A copy that could not be read did not report "no files changed". Its
++// existing turn.changed error must reach both summary routes, just as it
++// reaches /changes, without replacing why the agent failed or was stopped.
++// Control and the runner are separate real processes; the fake agent writes
++// a file and waits while the test makes a seeded folder unreadable.
++func TestXProcUnreadableTurnFilesStayVisible(t *testing.T) {
++	probe := filepath.Join(t.TempDir(), "unreadable")
++	if err := os.Mkdir(probe, 0); err != nil {
++		t.Fatal(err)
++	}
++	_, readErr := os.ReadDir(probe)
++	if err := os.Chmod(probe, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if readErr == nil {
++		t.Skip("this process can read folders without read permission")
++	}
++
++	for _, tc := range []struct {
++		name       string
++		exit       int
++		stop       bool
++		unreadable bool
++		state      string
++	}{
++		{name: "agent succeeds but files cannot be read", unreadable: true, state: "failed"},
++		{name: "agent fails and files cannot be read", exit: 7, unreadable: true, state: "failed"},
++		{name: "agent stopped and files cannot be read", stop: true, unreadable: true, state: "stopped"},
++		{name: "readable copy with no changes", state: "finished"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			folder := t.TempDir()
++			if err := os.Mkdir(filepath.Join(folder, "data"), 0o755); err != nil {
++				t.Fatal(err)
++			}
++			if err := os.WriteFile(filepath.Join(folder, "data", "seed.txt"), []byte("base\n"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			signalDir := t.TempDir()
++			report, release := filepath.Join(signalDir, "report"), filepath.Join(signalDir, "release")
++			x := startServer(t)
++			x.setAgentEnv("AGENTBUS_FAKE_OUT="+report, "AGENTBUS_FAKE_WAIT="+release,
++				"AGENTBUS_FAKE_EXIT="+strconv.Itoa(tc.exit))
++			if tc.unreadable {
++				x.setAgentEnv("AGENTBUS_FAKE_WRITE=edit.txt=work still in the copy\n")
++			}
++			const agentError = "Error: simulated agent failure"
++			if tc.exit != 0 {
++				x.setAgentEnv("AGENTBUS_FAKE_STDERR=" + agentError + "\n")
++			}
++			rn := x.startCopyRunner(t, "files-runner", folder)
++			f := x.folders()[0]
++			code, turn := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
++				"machine": f.Machine, "prompt": "make a change", "isolate": true})
++			if code != 202 || turn.Turn == "" {
++				t.Fatalf("start turn: %d %+v", code, turn)
++			}
++			var copyDir string
++			waitFor(t, "the fake agent to write and pause", func() bool {
++				raw, err := os.ReadFile(report)
++				var v struct{ Cwd string }
++				if err != nil || json.Unmarshal(raw, &v) != nil {
++					return false
++				}
++				copyDir = v.Cwd
++				return copyDir != ""
++			})
++			copies, err := filepath.EvalSymlinks(rn.copies())
++			if err != nil {
++				t.Fatal(err)
++			}
++			copyDir, err = filepath.EvalSymlinks(copyDir)
++			if err != nil {
++				t.Fatal(err)
++			}
++			rel, err := filepath.Rel(copies, copyDir)
++			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++				t.Fatalf("the agent did not run in this runner's copy: %q", copyDir)
++			}
++			locked := filepath.Join(copyDir, "data")
++			t.Cleanup(func() {
++				// Runs before the runner and its temp folder are removed,
++				// including when an assertion fails on the unpatched build.
++				_ = os.Chmod(locked, 0o755)
++				_ = os.WriteFile(release, nil, 0o600)
++			})
++			if tc.unreadable {
++				if raw, err := os.ReadFile(filepath.Join(copyDir, "edit.txt")); err != nil || string(raw) != "work still in the copy\n" {
++					t.Fatalf("the fake agent did not write its edit: %q %v", raw, err)
++				}
++				if err := os.Chmod(locked, 0); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := os.ReadDir(locked); err == nil {
++					t.Fatal("the copy's folder remained readable")
++				}
++			}
++			if tc.stop {
++				if code, raw := x.post("/api/v0/turns/"+turn.Turn+"/stop", nil); code != 202 {
++					t.Fatalf("stop turn: %d %s", code, raw)
++				}
++			} else if err := os.WriteFile(release, nil, 0o600); err != nil {
++				t.Fatal(err)
++			}
++			get := func(path string) map[string]any {
++				t.Helper()
++				code, raw := x.get("/api/v0/turns/" + turn.Turn + path)
++				var v map[string]any
++				if code != 200 || json.Unmarshal(raw, &v) != nil {
++					t.Fatalf("read turn%s: %d %s", path, code, raw)
++				}
++				return v
++			}
++			// Stopped is visible before its runner has sent the checkpoint.
++			// A non-null files summary says that the job's end is on control.
++			var diff, files map[string]any
++			waitFor(t, "control to hold the turn's file outcome", func() bool {
++				diff = get("/diff")
++				files, _ = diff["files"].(map[string]any)
++				return files != nil
++			})
++			changes, record := get("/changes"), get("/record")
++			one := get("")
++			ended, ok := one["turn"].(map[string]any)
++			if !ok {
++				t.Fatalf("turn has no state: %+v", one)
++			}
++			recordFiles, ok := record["files"].([]any)
++			if !ok {
++				t.Fatalf("record has no files list: %+v", record)
++			}
++			evidence, err := json.Marshal(map[string]any{
++				"case":       tc.name,
++				"turn":       map[string]any{"state": ended["state"], "exit_code": ended["exit_code"], "error": ended["error"]},
++				"changes":    map[string]any{"count": changes["count"], "error": changes["error"]},
++				"diff_files": files,
++				"record":     map[string]any{"state": record["state"], "files_count": len(recordFiles), "files_error": record["files_error"]},
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Logf("unreadable-files-evidence: %s", evidence)
++			if ended["state"] != tc.state {
++				t.Errorf("turn state = %v, want %s", ended["state"], tc.state)
++			}
++			if tc.exit != 0 && (ended["exit_code"] != float64(tc.exit) || ended["error"] != agentError) {
++				t.Errorf("the original agent failure changed: %+v", ended)
++			}
++			if tc.stop && ended["stopped"] != true {
++				t.Errorf("the turn no longer records the person's stop: %+v", ended)
++			}
++			if tc.exit != 0 || tc.stop {
++				if diff["state"] != tc.state || record["state"] != tc.state {
++					t.Errorf("the summaries changed the agent's failed/stopped state: diff %v, record %v", diff["state"], record["state"])
++				}
++			}
++			if changes["count"] != float64(0) || files["count"] != float64(0) || len(recordFiles) != 0 {
++				t.Fatalf("expected no recorded file list: changes %+v, files %+v, record %+v", changes, files, recordFiles)
++			}
++			if tc.unreadable {
++				const why = "the workspace could not be read at the end"
++				if changes["error"] != why {
++					t.Fatalf("the unreadable checkpoint did not reach control: %+v", changes)
++				}
++				if files["error"] != why {
++					t.Errorf("missing recorded files warning in /diff: got %v, want %q", files["error"], why)
++				}
++				if record["files_error"] != why {
++					t.Errorf("missing recorded files warning in /record: got %v, want %q", record["files_error"], why)
++				}
++				if raw, err := os.ReadFile(filepath.Join(copyDir, "edit.txt")); err != nil || string(raw) != "work still in the copy\n" {
++					t.Fatalf("the unrecorded edit did not survive in the copy: %q %v", raw, err)
++				}
++			} else {
++				for label, view := range map[string]map[string]any{"changes": changes, "diff files": files} {
++					if _, present := view["error"]; present {
++						t.Errorf("%s reports an error for a readable unchanged copy: %+v", label, view)
++					}
++				}
++				if _, present := record["files_error"]; present {
++					t.Errorf("record reports an error for a readable unchanged copy: %+v", record)
++				}
++			}
++			if _, err := os.Stat(filepath.Join(folder, "edit.txt")); !os.IsNotExist(err) {
++				t.Fatalf("the turn wrote into the person's folder: %v", err)
++			}
++		})
++	}
++}
