@@ -50,10 +50,10 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..5087f44
+index 0000000..0bea525
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,443 @@
 +//go:build integration
 +
 +package main
@@ -284,11 +284,46 @@ index 0000000..5087f44
 +	write(b, "original b\n")
 +	write(permitFinish, "go")
 +	waitTurn(second)
++	type preview struct {
++		Unapplied bool
++		Files     []struct{ Path string }
++		Conflicts []json.RawMessage
++	}
++	wantPaths := []string{"d.txt"}
++	if age {
++		wantPaths = []string{"c.txt", "d.txt"}
++	}
 +	previewPath := "/api/v0/workspaces/" + ws.Workspace + "/changes?fresh=true"
 +	code, body = x.get(previewPath)
 +	t.Logf("source Preview, workspace %s, turn %s: HTTP %d %s", ws.Workspace, second, code, body)
++	var source preview
++	if code != 200 || json.Unmarshal(body, &source) != nil || !source.Unapplied || len(source.Conflicts) != 0 {
++		t.Fatalf("source Preview must work before the upgrade: HTTP %d %s", code, body)
++	}
++	var sourcePaths []string
++	for _, f := range source.Files {
++		// The source may already have #211's extra a.txt. Let the target
++		// assertions decide whether the candidate fixes it; never allow it
++		// to hide a missing file from the second turn's own work.
++		if update && !applyBefore && f.Path == "a.txt" {
++			continue
++		}
++		sourcePaths = append(sourcePaths, f.Path)
++	}
++	slices.Sort(sourcePaths)
++	if !slices.Equal(sourcePaths, wantPaths) {
++		t.Fatalf("source Preview has %v, want unapplied work %v", sourcePaths, wantPaths)
++	}
 +	stopRunner()
 +	stopControl()
++	callsAtStop := modelCalls.Load()
++	defer func() {
++		calls := modelCalls.Load()
++		t.Logf("model calls at source stop=%d, after target Preview/Apply=%d", callsAtStop, calls)
++		if calls != callsAtStop {
++			t.Errorf("a model turn ran after restart: calls before=%d after=%d", callsAtStop, calls)
++		}
++	}()
 +
 +	var swept func() bool
 +	if age {
@@ -302,21 +337,15 @@ index 0000000..5087f44
 +	}
 +	startPackageProcess(t, to, "target runner", runnerEnv, reRunnerReady, runnerArgs...)
 +	x.waitFolders(1)
-+	wantPaths := []string{"d.txt"}
 +	wantContent := map[string]string{"a.txt": "original a\n", "b.txt": "original b\n", "d.txt": "second turn\n"}
 +	if age {
-+		wantPaths = []string{"c.txt", "d.txt"}
 +		wantContent["c.txt"] = "before the update\n"
 +	}
 +	checkPreview := func(unapplied bool, want []string) {
 +		t.Helper()
 +		code, body := x.get(previewPath)
 +		t.Logf("target Preview: HTTP %d %s", code, body)
-+		var p struct {
-+			Unapplied bool
-+			Files     []struct{ Path string }
-+			Conflicts []json.RawMessage
-+		}
++		var p preview
 +		if code != 200 || json.Unmarshal(body, &p) != nil {
 +			t.Errorf("Preview after upgrade failed: HTTP %d %s", code, body)
 +			return
