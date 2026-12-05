@@ -56,7 +56,8 @@ func TestXProcRetryClientDemo(t *testing.T) {
 		}
 		return value.Turn
 	}
-	v := newAwayVendor(t, "prepare the demo")
+	const preparePrompt = "Prepare the retry visibility demo"
+	v := newAwayVendor(t, preparePrompt)
 	x := startServerEnv(t, []string{"AGENTBUS_TEST_UPSTREAM=" + v.url(), "AGENTBUS_TEST_RETRY_MS=20000"}, "claude")
 	release := filepath.Join(dir, "release")
 	write(release, true)
@@ -67,7 +68,7 @@ func TestXProcRetryClientDemo(t *testing.T) {
 	waitWallReport(t, x, "demo-runner")
 	f := x.folders()[0]
 	code, first := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
-		"machine": f.Machine, "isolate": true, "prompt": "Prepare the retry visibility demo"})
+		"machine": f.Machine, "isolate": true, "prompt": preparePrompt})
 	if code/100 != 2 {
 		t.Fatalf("prepare: %d", code)
 	}
