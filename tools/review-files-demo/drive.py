@@ -112,7 +112,7 @@ for build in ("main", "combined"):
                     pw("screenshot", "--filename=" + str(evidence / "stock-cockpit.png"))
                     label = ("BEFORE: core main f443e93" if build == "main" else
                         "AFTER: main + two core patches (combined experiment 770652b)")
-                    detail = ("READABLE COPY: no edits made" if scenario == "empty" else
+                    detail = ("READABLE FULL COPY: no edits made" if scenario == "empty" else
                         "SIMULATED CHECKPOINT FAILURE: fake agent made an edit; seeded folder became unreadable")
                     pw("run-code", """async page => {
                         await page.evaluate(text => {
@@ -121,7 +121,7 @@ for build in ("main", "combined"):
                             Object.assign(b.style,{position:'fixed',top:'0',left:'0',right:'0',zIndex:'99999',
                                 background:'#14233b',color:'white',padding:'12px',font:'bold 15px system-ui'});
                             document.body.append(b); document.body.style.paddingTop='60px';
-                        }, """ + json.dumps(label + " | UNMODIFIED Cockpit 540502be | " + detail) + """);
+                    }, """ + json.dumps(label + " | UNMODIFIED Cockpit 540502be | COPY BACKEND SELECTED IN SETTINGS | " + detail) + """);
                     }""")
                     pw("snapshot", save="stock-cockpit.snapshot.txt")
                     pw("screenshot", "--filename=" + str(evidence / "labelled-cockpit.png"))
@@ -187,11 +187,13 @@ for row in summary:
 <style>body{font:16px system-ui;max-width:1100px;margin:30px auto;padding:20px}img{width:100%;border:1px solid #ccc}
 pre{white-space:pre-wrap;background:#f5f5f5;padding:16px}section{margin:40px 0}h1{font-size:28px}</style>
 <h1>No edits versus changes AgentBus could not read</h1>
-<p>Real control and separate runner; throwaway Copy workspace; fake agent. Main f443e93 and the same main with
+<p>Real control and separate runner; throwaway Copy workspace using the copy backend selected through
+the settings API; fake agent. Main f443e93 and the same main with
 the warning and state patches combined for this experiment. Cockpit 540502be is unchanged.</p>
 <p>The patched API distinguishes zero measured edits from an unreadable checkpoint and reports the final failed state.
 Stock Cockpit still says “this turn changed no files” in both cases: it does not yet consume those warnings.
 The API display below is diagnostic evidence, not a new Cockpit feature.</p>
 <p>The edit remains in the live runner copy at capture. This does not verify retention after cleanup, restart,
-Discard, or Close, and does not claim Preview/Apply can recover an unrecorded edit.</p>""" + "\n".join(cards))
+Discard, or Close, and does not claim Preview/Apply can recover an unrecorded edit. This permission-failure
+simulation does not cover an overlay inside the runner's mount namespace.</p>""" + "\n".join(cards))
 server.shutdown()

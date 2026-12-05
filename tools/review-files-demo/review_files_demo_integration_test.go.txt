@@ -46,6 +46,22 @@ func TestXProcReviewFilesClientDemo(t *testing.T) {
 	}
 	report, release := filepath.Join(private, "agent-report.json"), filepath.Join(private, "release")
 	x := startServer(t)
+	// Select the user's copy backend through the settings API on both builds,
+	// retaining the other policy values. A host chmod does not simulate the
+	// same failure for an overlay inside the runner's mount namespace.
+	code, rawPolicy := x.get("/api/v0/settings/permissions")
+	var policy map[string]any
+	if code != 200 || json.Unmarshal(rawPolicy, &policy) != nil {
+		t.Fatal("read current permissions")
+	}
+	policy["isolation"] = "copy"
+	if code, raw := x.do("PUT", "/api/v0/settings/permissions", policy); code != 200 {
+		t.Fatalf("select copy backend: %d %s", code, raw)
+	}
+	code, rawPolicy = x.get("/api/v0/settings/permissions")
+	if code != 200 || json.Unmarshal(rawPolicy, &policy) != nil || policy["isolation"] != "copy" {
+		t.Fatal("copy backend setting did not read back")
+	}
 	x.setAgentEnv("AGENTBUS_FAKE_OUT="+report, "AGENTBUS_FAKE_WAIT="+release, "AGENTBUS_FAKE_WAIT_S=180",
 		`AGENTBUS_FAKE_STDOUT={"type":"result","subtype":"success","session_id":"review-files-demo","result":"The simulated agent has finished."}`)
 	if unreadable {
@@ -179,7 +195,8 @@ func TestXProcReviewFilesClientDemo(t *testing.T) {
 	observation := map[string]any{"build": build, "scenario": scenario, "captured_at": time.Now(),
 		"turn": turn.Turn, "session": turn.Session, "detail": detail, "diff": diff, "changes": changes,
 		"record": record, "edit_in_runner_copy": unreadable, "original_folder_unchanged": true,
-		"simulation": "fake agent; unreadable scenario removes read permission from a seeded folder after the edit"}
+		"simulation":        "fake agent; copy backend selected through settings API; unreadable scenario removes read permission from a seeded folder after the edit",
+		"isolation_setting": policy["isolation"]}
 	write(filepath.Join(out, "api.json"), observation)
 	// The throwaway credential remains in private temp storage, never evidence.
 	write(filepath.Join(private, "connection.json"), map[string]string{"address": x.base, "token": x.tok,
