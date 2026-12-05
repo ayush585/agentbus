@@ -98,7 +98,27 @@ const (
 	// ReasonUnreachable: no turn continues it: the tries ran out, or its
 	// session can take no turn.
 	ReasonUnreachable = "unreachable"
+	// ReasonWorkspaceClosed: an explicit Close succeeded while this
+	// automatic continuation was still queued.
+	ReasonWorkspaceClosed = "workspace_closed"
 )
+
+// stopClosedRetries runs in the successful explicit Close's End transaction.
+// The workspace lane holds every other turn while Close is taken/running;
+// ending Close and cancelling its queued retries in one write leaves no gap
+// in which Take could claim one. A retry taken first keeps the existing lane
+// order: Close waits for it. Failed closes, manual turns and put-aways do not
+// come through here. The ordinary turn-end reconciler records these stops.
+func stopClosedRetries(tx *sql.Tx, j Job, now time.Time) error {
+	_, err := tx.Exec(`UPDATE jobs SET state = ?, cancel = 1, reason = ?, updated = ?, ended = ?
+		WHERE team = ? AND kind = 'turn' AND state = 'queued'
+		AND json_extract(links, '$.retry') IS NOT NULL AND `+jobWorkspace+` = ?`,
+		Cancelled, ReasonWorkspaceClosed, nanos(now), nanos(now), j.Team, string(CopyKey(j.Spec.Workspace, j.Session)))
+	if err != nil {
+		return fmt.Errorf("queue: stop closed workspace retries: %w", err)
+	}
+	return nil
+}
 
 // ContinuePrompt is the prompt of a turn that continues one whose vendor
 // could not be reached. Fixed wording: the history before it says what the

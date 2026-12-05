@@ -120,7 +120,7 @@ func (a *API) waiting(j queue.Job) Turn {
 	if j.Ended != nil {
 		t.Ended = j.Ended
 		res, _ := queue.ReadResult(j.Result)
-		t.Error = firstNonEmpty(res.Refused, res.Error)
+		t.Error = firstNonEmpty(firstNonEmpty(res.Refused, res.Error), j.Reason)
 		if t.State == queue.TurnStopped {
 			t.Stopped = true
 		}
