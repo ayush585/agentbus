@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   paired:
+    if: github.repository == 'ayush585/agentbus'
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:

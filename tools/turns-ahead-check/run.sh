@@ -5,6 +5,7 @@ BASE=2af2b56eecb68052a6544989c189bd77c61a2293
 EXPECTED_TREE=24879aa8e49f84426f956e06d1b36e2fa74c3d08
 export GOTOOLCHAIN=local CGO_ENABLED=1
 mkdir -p "$ROOT/evidence"
+go mod download > "$ROOT/evidence/modules.log" 2>&1
 for variant in main patched; do
   source=$(mktemp -d)
   git clone -q --no-hardlinks "$ROOT" "$source"
@@ -23,6 +24,9 @@ for variant in main patched; do
     go test -race -tags integration -count=3 -timeout=10m -json -run '^TestXProcAheadUntilRunnerFinishAccepted$' ./cmd/agentbus
   ) > "$ROOT/evidence/$variant/test.jsonl" 2>&1 && code=0 || code=$?
   echo "$code" > "$ROOT/evidence/$variant/exit.txt"
+  git -C "$source" diff --exit-code > "$ROOT/evidence/$variant/unstaged-after.diff"
+  git -C "$source" write-tree > "$ROOT/evidence/$variant/tree-after.txt"
+  cmp "$ROOT/evidence/$variant/tree.txt" "$ROOT/evidence/$variant/tree-after.txt"
   python3 "$ROOT/tools/turns-ahead-check/check.py" "$ROOT/evidence/$variant" "$variant"
   if [ "$variant" = patched ]; then
     (
@@ -34,6 +38,7 @@ for variant in main patched; do
       "$ROOT/evidence/agentbus" version
     ) > "$ROOT/evidence/patched/related.log" 2>&1
     git -C "$source" write-tree > "$ROOT/evidence/patched/tree-after.txt"
+    git -C "$source" diff --exit-code > "$ROOT/evidence/patched/unstaged-after.diff"
     cmp "$ROOT/evidence/patched/tree.txt" "$ROOT/evidence/patched/tree-after.txt"
   fi
 done
