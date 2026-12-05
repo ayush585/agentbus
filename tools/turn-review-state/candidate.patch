@@ -1,9 +1,9 @@
 diff --git a/api/turn_review_state_test.go b/api/turn_review_state_test.go
 new file mode 100644
-index 0000000..8005a5c
+index 0000000..d6c7c58
 --- /dev/null
 +++ b/api/turn_review_state_test.go
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,179 @@
 +package api
 +
 +import (
@@ -39,6 +39,7 @@ index 0000000..8005a5c
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			e := newJobsEnv(t)
++			e.q.ReadAppliedWith(e.store.Applied)
 +			j, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Prompt: "edit"}, queue.Links{})
 +			if err != nil {
 +				t.Fatal(err)
@@ -122,6 +123,7 @@ index 0000000..8005a5c
 +// view, or lend its files to another session with the same turn id.
 +func TestTurnReviewKeepsResultSessionFiles(t *testing.T) {
 +	e := newJobsEnv(t)
++	e.q.ReadAppliedWith(e.store.Applied)
 +	r, err := e.q.RegisterRunner(queue.DefaultTeam, "runner", nil, queue.HashToken(queue.NewID("tok_")), nil)
 +	if err != nil {
 +		t.Fatal(err)

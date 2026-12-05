@@ -18,6 +18,17 @@ cases = [
 ]
 summary = {}
 
+# Print the original Go output before classifying anything, including on a
+# failed fixture, so reviewers can inspect every assertion and helper log.
+for stem in ("main-api", "candidate-api", "main", "candidate"):
+    rows = [json.loads(line) for line in (root / f"{stem}.jsonl").read_text().splitlines()]
+    text = "".join(row.get("Output", "") for row in rows)
+    stderr = (root / f"{stem}.stderr").read_text()
+    print(f"RAW GO OUTPUT BEGIN {stem}", flush=True)
+    print(text, end="", flush=True)
+    print(stderr, end="", flush=True)
+    print(f"RAW GO OUTPUT END {stem}", flush=True)
+
 for variant in ("main", "candidate"):
     summary[variant] = {}
     for kind in ("api", "process"):
@@ -38,6 +49,15 @@ for variant in ("main", "candidate"):
                 allowed = ("diff state ", "record state ") if kind == "api" else (marker, "review state disagrees with detail")
                 if not any(message in output for message in allowed):
                     unexpected_errors.append(output)
+        full_output = "".join(e.get("Output", "") for e in events) + (root / f"{stem}.stderr").read_text()
+        for diagnostic in ("WARNING: DATA RACE", "race detected during execution", "panic:", "fatal error:", "[build failed]", "test timed out"):
+            assert diagnostic not in full_output, (variant, kind, diagnostic)
+        expected_assertions = 0 if variant == "candidate" else 12 if kind == "api" else 6
+        if kind == "api":
+            assertions = sum("turn_review_state_test.go:" in e.get("Output", "") and any(s in e.get("Output", "") for s in ("diff state ", "record state ")) for e in events)
+        else:
+            assertions = sum("review_state_xprocess_integration_test.go:" in e.get("Output", "") and "review state disagrees with detail" in e.get("Output", "") for e in events)
+        assert assertions == expected_assertions, (variant, kind, assertions, expected_assertions)
         assert not unexpected_errors, (variant, kind, unexpected_errors)
         assert sum(v["skip"] for v in outcomes.values()) == 0, (variant, kind, outcomes)
         expected = "fail" if variant == "main" else "pass"
