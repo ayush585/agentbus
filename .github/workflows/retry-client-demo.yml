@@ -28,7 +28,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: retry-client-evidence-${{ github.run_id }}
+          name: retry-client-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: retry-client-evidence
           retention-days: 14
           if-no-files-found: error

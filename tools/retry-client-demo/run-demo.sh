@@ -29,7 +29,7 @@ git -C "$WORK/cockpit" config core.autocrlf false
 git -C "$WORK/cockpit" checkout -q --detach "$COCKPIT"
 git -C "$WORK/cockpit" apply --index "$PACKET/cockpit.patch"
 mkdir -p "$OUT/client"
-(cd "$WORK/cockpit" && npm ci --no-audit --no-fund && npm run build && npm test -- --reporter=dot) > "$OUT/client/build-tests.log" 2>&1
+(cd "$WORK/cockpit" && npm ci --no-audit --no-fund && npm run build && npm test -- --reporter=dot --maxWorkers=1) > "$OUT/client/build-tests.log" 2>&1
 git -C "$WORK/cockpit" write-tree > "$OUT/client/tree.txt"
 # The CLI drives the real browser. The client never receives synthetic API data.
 npx --yes --package @playwright/cli@0.1.25 playwright-cli --version > "$OUT/client/playwright-version.txt"
