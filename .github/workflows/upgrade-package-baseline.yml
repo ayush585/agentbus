@@ -1,15 +1,15 @@
-name: PR254 revised packaged upgrade and fresh checks
+name: PR257 exact packaged upgrade and fresh checks
 
 on:
   push:
-    branches: [codex/pr254-a744-upgrade-check]
+    branches: [codex/pr257-bd5-package-check]
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: pr254-a744-upgrade-${{ github.ref }}
+  group: pr257-bd5-upgrade-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -20,14 +20,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      BASE_SHA: a744e093a069dd44b02b0007e1c6d7d514b8a678
-      CHECK_TREE: 8c869af8049bebee8f8821b569ca61c9424f44e4
+      BASE_SHA: bd5b0b427a16c96eb86d60a823ac0054a075d1ca
+      CHECK_TREE: 50ec38db3629a4cf03a44249e29bf35780ebdb54
       PATCH_SHA256: 1c82b97f3a771fecdd7ff75a37eb1afdee546aeb8db70b11d9655a50781e5aa2
       SOURCE_SHA: ab80ec540b824bf52d40cd27fa7f92665d9e2a5c
       SOURCE_ARTIFACT: '15891885063'
       SOURCE_DIGEST: 1ad966ab9aecb84421b0f0b124aa634e898dffd321cb4c48015e1e7c42a58a1d
       COCKPIT_SHA: 540502be81c88d9c0fd21723a214b8a1dc26b559
-      TARGET_VERSION: 0.6.12-pr254-a744e09
+      TARGET_VERSION: 0.6.12-pr257-bd5b0b4
       EVIDENCE: ${{ github.workspace }}/upgrade-evidence
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
@@ -74,14 +74,14 @@ jobs:
             printf 'source=unpublished official v0.6.11 CI candidate\nsource_commit=%s\n' "$SOURCE_SHA"
             printf 'source_artifact=%s\nsource_artifact_sha256=%s\n' "$SOURCE_ARTIFACT" "$SOURCE_DIGEST"
             printf 'check_source_commit=00f28a5d0423c235028d2c2f0029ca0419cb3c18\ncheck_patch_sha256=%s\n' "$PATCH_SHA256"
-            printf 'target=packaged unmerged PR254 candidate for #248; #211 still pending\n'
+            printf 'target=packaged unmerged PR257 candidate for #211 and #248; acceptance results pending\n'
             printf 'target_version=%s\ncockpit_commit=%s\n' "$TARGET_VERSION" "$COCKPIT_SHA"
             uname -a
             go version
             node --version
           } | tee "$EVIDENCE/provenance.log"
 
-      - name: Package the exact PR254 candidate
+      - name: Package the exact PR257 candidate
         id: package
         working-directory: ${{ runner.temp }}/upgrade-check
         shell: bash
@@ -125,7 +125,7 @@ jobs:
       - name: Preserve the exact candidate package for reuse
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr254-a744-package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr257-bd5-package-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/target-release
           compression-level: 0
           retention-days: 14
@@ -172,8 +172,8 @@ jobs:
             done
           done
           {
-            echo 'Official unpublished v0.6.11 CI package -> packaged PR254 commit a744e09.'
-            echo 'This is an unmerged #248 candidate; #211 is still pending.'
+            echo 'Official unpublished v0.6.11 CI package -> packaged PR257 commit bd5b0b4.'
+            echo 'This is an unmerged candidate for #211 and #248; the checks decide acceptance.'
             printf 'Launch upgrade check exit code: **%s**.\n' "$status"
           } >> "$GITHUB_STEP_SUMMARY"
           test "${pipeline_status[1]}" -eq 0
@@ -229,7 +229,7 @@ jobs:
             fi
             {
               printf '### Packaged %s acceptance checks\n' "$history"
-              echo 'Candidate: PR254 a744e09 (#248); #211 remains pending.'
+              echo 'Candidate: PR257 bd5b0b4 (#211 and #248); results below are the observed acceptance outcome.'
               echo 'Upgrade starts on unpublished v0.6.11; fresh starts on the candidate. Both restart on the candidate.'
               if ! jq -r 'select(.Test and (.Action == "pass" or .Action == "fail" or .Action == "skip")) |
                   "- \(.Test): **\(.Action)**"' "$EVIDENCE/$history-tests.json"; then
@@ -246,7 +246,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr254-a744-upgrade-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr257-bd5-upgrade-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.EVIDENCE }}
           retention-days: 14
           if-no-files-found: error
