@@ -1,0 +1,29 @@
+name: Turns ahead gate failure comparison
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/turns-ahead-gate-diagnostics]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare the three additional gate failures without changing tests
+        run: bash tools/turns-ahead-check/gate-diagnostics.sh
+      - name: Retain every test outcome
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: turns-ahead-gate-diagnostics
+          path: diagnostic-evidence
