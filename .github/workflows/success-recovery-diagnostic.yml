@@ -1,0 +1,65 @@
+name: Committed delivery recovery diagnostic
+
+on:
+  push:
+    branches: [codex/154-success-recovery-diagnostic]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Compare identical diagnostic on main, prior PR and published revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/success-recovery-evidence"
+          mkdir -p "$evidence"
+          testfile="$GITHUB_WORKSPACE/tools/success-recovery-ci/committed_delivery_recovery_test.go.txt"
+          printf '%s  %s\n' 7080e72a03595c3879dc59e482ead145309e4418b72fbe8fb8172b9ec9d1cca3 "$testfile" | sha256sum -c -
+          {
+            echo "carrier=$GITHUB_SHA"
+            sha256sum "$testfile"
+            go version
+            uname -a
+          } > "$evidence/provenance.log"
+          for spec in main:d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a previous:157f14a9e7c67e83d7a43b039d77226527c11c03 published:4c177bcddc44392aff9fef42526e9bed0d089cfa; do
+            label=${spec%%:*}
+            commit=${spec#*:}
+            dest="$RUNNER_TEMP/recovery-$label"
+            git -c core.autocrlf=false worktree add --detach "$dest" "$commit"
+            cp "$testfile" "$dest/queue/committed_delivery_recovery_test.go"
+            git -C "$dest" add queue/committed_delivery_recovery_test.go
+            printf '%s commit=%s diagnostic_tree=%s\n' "$label" "$commit" "$(git -C "$dest" write-tree)" | tee -a "$evidence/provenance.log"
+            set +e
+            (cd "$dest" && go test -race -count=3 -timeout=3m -v -run '^TestDoneCommittedDeliverySurvivesChangedPolicy$' ./queue) 2>&1 | tee "$evidence/$label.log"
+            code=${PIPESTATUS[0]}
+            set -e
+            printf '%s\n' "$code" > "$evidence/$label.exit"
+            test "$code" -eq 1
+            test "$(grep -c 'COMMITTED_DELIVERY_RECLASSIFIED:' "$evidence/$label.log")" -eq 3
+            test "$(grep -c '^--- FAIL: TestDoneCommittedDeliverySurvivesChangedPolicy' "$evidence/$label.log")" -eq 3
+            if grep -q 'WARNING: DATA RACE' "$evidence/$label.log"; then exit 1; fi
+            git -C "$dest" diff --exit-code
+          done
+          printf '%s\n' 'Expected defect reproduced three times on each commit; no fix or full gate claimed.' > "$evidence/result.txt"
+      - name: Keep full diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: success-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: success-recovery-evidence/
+          if-no-files-found: error

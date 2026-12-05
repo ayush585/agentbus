@@ -1,0 +1,76 @@
+package queue
+
+import (
+	"database/sql"
+	"strings"
+	"testing"
+)
+
+// Private diagnostic for the inherited success-recovery gap. Uses helpers
+// available on d9fe2e4, 157f14a and 4c177bc; no new refusal API is required.
+func TestDoneCommittedDeliverySurvivesChangedPolicy(t *testing.T) {
+	x := newReportRig(t, OnReportDone)
+	a := x.start(x.builder)
+	x.end(a, x.builder, Finished)
+
+	// Fail only the scheduling acknowledgement. The delivery's createAt
+	// transaction has already committed when releaseHeld clears this hold.
+	// The acknowledgement transaction rolls back its on_fires update too.
+	if _, err := x.q.db.Exec(`CREATE TRIGGER fail_delivery_ack BEFORE UPDATE OF held ON ons
+		WHEN OLD.held IS NOT NULL AND NEW.held IS NULL
+		BEGIN SELECT RAISE(ABORT, 'injected delivery acknowledgement failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "injected delivery acknowledgement failure") {
+		t.Fatalf("did not stop at the acknowledgement boundary: %v", err)
+	}
+	heard := x.heard()
+	if len(heard) != 1 {
+		t.Fatalf("cut must leave one committed delivery, got %d", len(heard))
+	}
+	key := ResultKey(x.on.ID, x.builder.ID, x.coord.Session)
+	var keyed string
+	if err := x.q.db.QueryRow(`SELECT id FROM jobs WHERE team = ? AND idem_key = ?`, DefaultTeam, key).Scan(&keyed); err != nil || keyed != heard[0].ID {
+		t.Fatalf("delivery is not durable under its result key: %q, %v", keyed, err)
+	}
+	var held sql.NullString
+	var delivered, why string
+	readOutcome := func() {
+		t.Helper()
+		if err := x.q.db.QueryRow(`SELECT held FROM ons WHERE id = ?`, x.on.ID).Scan(&held); err != nil {
+			t.Fatal(err)
+		}
+		if err := x.q.db.QueryRow(`SELECT job, error FROM on_fires WHERE on_id = ? AND key = ?`,
+			x.on.ID, x.builder.Turn).Scan(&delivered, &why); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readOutcome()
+	if held.String != x.builder.Turn || delivered != "" || why != "" {
+		t.Fatalf("wrong crash boundary: held=%v job=%q error=%q", held, delivered, why)
+	}
+	if _, err := x.q.db.Exec(`DROP TRIGGER fail_delivery_ack`); err != nil {
+		t.Fatal(err)
+	}
+	x.reopen()
+
+	// A saved agent can be removed while control is stopped. This must not
+	// turn a delivery already accepted into a contradictory refused result.
+	calls := 0
+	refuse := func(Spec) (Spec, string) {
+		calls++
+		return Spec{}, "the saved agent was removed after delivery"
+	}
+	if _, err := x.q.FireWatchOns(DefaultTeam, x.read, nil, nil, refuse); err != nil {
+		t.Fatal(err)
+	}
+	readOutcome()
+	if again := x.heard(); len(again) != 1 || again[0].ID != keyed {
+		t.Fatalf("recovery changed the committed delivery: %+v", again)
+	}
+	if held.Valid || delivered != keyed || why != "" {
+		t.Fatalf("COMMITTED_DELIVERY_RECLASSIFIED: durable job=%q fire.job=%q fire.error=%q held=%v policy_calls=%d",
+			keyed, delivered, why, held, calls)
+	}
+}
