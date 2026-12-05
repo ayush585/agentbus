@@ -1,0 +1,170 @@
+name: Committed result recovery Linux gate
+
+on:
+  push:
+    branches: [codex/result-recovery-gate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: result-recovery-linux-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      EXPECTED_TREE: ff1f92a853e557d3b1ed73b2aabcaf06453fabf2
+      PATCH_SHA256: 5a1aff432aafbed82d0c39d65c92cc7b080f5f6ffe02df1baf2344de04ea428d
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      GATE_LOG_DIR: ${{ github.workspace }}/result-recovery-logs
+    steps:
+      # Same checkout and Go setup pins as upstream's CI.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Reconstruct the exact candidate tree
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GATE_LOG_DIR"
+          patch="$GITHUB_WORKSPACE/tools/result-recovery-ci/candidate.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          candidate="$RUNNER_TEMP/agentbus-result-recovery-candidate"
+          git -c core.autocrlf=false worktree add --detach "$candidate" "$BASE_SHA"
+          git -C "$candidate" apply --index "$patch"
+          actual_tree=$(git -C "$candidate" write-tree)
+          test "$actual_tree" = "$EXPECTED_TREE"
+          git -C "$candidate" diff --exit-code
+          {
+            printf 'carrier_commit=%s\n' "$GITHUB_SHA"
+            printf 'base_commit=%s\ncandidate_tree=%s\npatch_sha256=%s\n' "$BASE_SHA" "$actual_tree" "$PATCH_SHA256"
+            date -u
+            uname -a
+            go version
+            go env GOOS GOARCH CGO_ENABLED GOTOOLCHAIN
+            gcc --version
+            make --version
+          } | tee "$GATE_LOG_DIR/provenance.log"
+          printf 'Validated candidate tree `%s` on base `%s`.\n' "$actual_tree" "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Main reconsiders a committed delivery after acknowledgement failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$GITHUB_WORKSPACE/tools/result-recovery-ci/baseline.patch"
+          printf '%s  %s\n' bc09603478d248368f0e9e90e33b7650a7f857c107971ab6d92c9814a2c6d483 "$payload" | sha256sum -c -
+          baseline="$RUNNER_TEMP/agentbus-result-recovery-recovery-baseline"
+          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
+          git -C "$baseline" apply --index "$payload"
+          test "$(git -C "$baseline" write-tree)" = e14e47ff79c39fb56a0ab0b2ce94f86c7f823dbb
+          cd "$baseline"
+          set +e
+          go test -race -count=3 -timeout=3m -json -run '^TestCommittedResultRecovery$' ./queue 2>&1 | tee "$GATE_LOG_DIR/recovery-baseline.jsonl"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$GATE_LOG_DIR/recovery-baseline.exit"
+          test "$code" -eq 1
+          python3 "$GITHUB_WORKSPACE/tools/result-recovery-ci/check-baseline.py" "$GATE_LOG_DIR/recovery-baseline.jsonl"
+
+      - name: Committed result recovery and existing delivery contract race tests
+        id: focused
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/agentbus-result-recovery-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -tags integration -timeout 10m -run '^(TestCommittedResultRecovery|TestResultRecoveryScopeAndNewDeliveryGuard|TestResultRecoveryKeepsSettledRefusal|TestCreateIdempotent|TestDeliverKeyIsOurs|TestDeliveryKeyAvoidsStandaloneOnCollision|TestDone.*|TestCheckIdempotencyKey|TestIdempotencyKey)$' -count=3 -v ./queue ./api 2>&1 | tee "$GATE_LOG_DIR/focused.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$GATE_LOG_DIR/focused-exit-code.txt"
+          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          printf 'Focused race tests exit code: **%s**.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Candidate make gate
+        if: ${{ !cancelled() && steps.focused.outcome == 'success' }}
+        id: candidate
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/agentbus-result-recovery-candidate
+        shell: bash
+        run: |
+          set +e
+          make gate 2>&1 | tee "$GATE_LOG_DIR/candidate-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$GATE_LOG_DIR/candidate-exit-code.txt"
+          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          printf 'Candidate `make gate` exit code: **%s**.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Check source stayed unchanged
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/agentbus-result-recovery-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+
+      - name: Run the built candidate
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/agentbus-result-recovery-candidate
+        shell: bash
+        run: ./agentbus version | tee "$GATE_LOG_DIR/candidate-version.log"
+
+      - name: Base make gate on the same runner after a candidate failure
+        id: baseline
+        if: ${{ !cancelled() && steps.candidate.outcome == 'failure' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/agentbus-result-recovery-baseline"
+          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
+          cd "$baseline"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git diff --exit-code
+          set +e
+          make gate 2>&1 | tee "$GATE_LOG_DIR/baseline-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$GATE_LOG_DIR/baseline-exit-code.txt"
+          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          printf 'Base `make gate` exit code: **%s** (same runner, run after candidate).\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Preserve logs even after failure
+        if: always()
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: result-recovery-linux-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.GATE_LOG_DIR }}
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Preserve the candidate gate failure
+        if: ${{ always() && !cancelled() }}
+        env:
+          CANDIDATE_EXIT: ${{ steps.candidate.outputs.exit_code }}
+        shell: bash
+        run: |
+          if [[ "$CANDIDATE_EXIT" != "0" ]]; then
+            echo "Candidate gate did not pass (exit code: ${CANDIDATE_EXIT:-not completed})."
+            exit 1
+          fi

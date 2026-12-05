@@ -1,0 +1,266 @@
+diff --git a/queue/result_recovery_test.go b/queue/result_recovery_test.go
+new file mode 100644
+index 0000000..e2f3f5d
+--- /dev/null
++++ b/queue/result_recovery_test.go
+@@ -0,0 +1,260 @@
++package queue
++
++import (
++	"database/sql"
++	"errors"
++	"strings"
++	"testing"
++)
++
++func resultRecoveryRig(t *testing.T, mode string) (*reportRig, func(AgentOf, func(string) string) (int, error)) {
++	t.Helper()
++	report := mode
++	if mode == "once" {
++		report = OnReportDone
++	}
++	x := newReportRig(t, report)
++	// Both turns name saved agents, so removal and display-name edits are
++	// actual inputs control may observe differently after a restart.
++	x.coord.Spec.AgentID, x.builder.Spec.AgentID = "a_coordinator", "a_builder"
++	for _, j := range []Job{x.coord, x.builder} {
++		if _, err := x.q.db.Exec(`UPDATE jobs SET spec = json_set(spec, '$.agent_id', ?) WHERE id = ?`,
++			j.Spec.AgentID, j.ID); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if mode == "once" {
++		if err := x.q.RemoveOn(DefaultTeam, x.on.ID); err != nil {
++			t.Fatal(err)
++		}
++		var err error
++		x.on, err = x.q.RegisterOn(DefaultTeam, OnTurnCompleted, x.builder.Turn, x.coord.Session, "",
++			Maker{Session: x.coord.Session, Turn: x.coord.Turn})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	a := x.start(x.builder)
++	x.end(a, x.builder, Finished)
++	return x, func(agent AgentOf, name func(string) string) (int, error) {
++		if mode == "once" {
++			return x.q.FireOns(DefaultTeam, jobEnded(x.q), nil, name, agent)
++		}
++		return x.q.FireWatchOns(DefaultTeam, x.read, nil, name, agent)
++	}
++}
++
++// The delivery commits before its fire/cursor/hold acknowledgement. After a
++// failure there and a reopen, policy is for new work, not the already-made job.
++func TestCommittedResultRecovery(t *testing.T) {
++	for _, mode := range []string{"once", OnReportEvery, OnReportDone} {
++		for _, change := range []string{"removed_agent", "renamed_agent", "unreadable_reply"} {
++			t.Run(mode+"/"+change, func(t *testing.T) {
++				x, schedule := resultRecoveryRig(t, mode)
++				trigger := `CREATE TRIGGER fail_result_ack BEFORE INSERT ON on_fires
++					WHEN NEW.job != ''
++					BEGIN SELECT RAISE(ABORT, 'injected result acknowledgement failure'); END`
++				if mode == OnReportDone {
++					trigger = `CREATE TRIGGER fail_result_ack BEFORE UPDATE OF held ON ons
++						WHEN OLD.held IS NOT NULL AND NEW.held IS NULL
++						BEGIN SELECT RAISE(ABORT, 'injected result acknowledgement failure'); END`
++				}
++				if _, err := x.q.db.Exec(trigger); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := schedule(nil, nil); err == nil || !strings.Contains(err.Error(), "injected result acknowledgement failure") {
++					t.Fatalf("did not reach the acknowledgement cut: %v", err)
++				}
++				heard := x.heard()
++				if len(heard) != 1 {
++					t.Fatalf("cut left %d result jobs, want one", len(heard))
++				}
++				key := ResultKey(x.on.ID, x.builder.ID, x.coord.Session)
++				var original string
++				if err := x.q.db.QueryRow(`SELECT id FROM jobs WHERE team = ? AND idem_key = ?`,
++					DefaultTeam, key).Scan(&original); err != nil || original != heard[0].ID {
++					t.Fatalf("result was not committed under its exact key: %q %v", original, err)
++				}
++				var held sql.NullString
++				var off sql.NullInt64
++				var fires int
++				if err := x.q.db.QueryRow(`SELECT held, off FROM ons WHERE id = ?`, x.on.ID).Scan(&held, &off); err != nil {
++					t.Fatal(err)
++				}
++				if err := x.q.db.QueryRow(`SELECT COUNT(*) FROM on_fires WHERE on_id = ? AND key = ?`,
++					x.on.ID, x.builder.Turn).Scan(&fires); err != nil {
++					t.Fatal(err)
++				}
++				if off.Valid || (mode == OnReportDone && (held.String != x.builder.Turn || fires != 1)) ||
++					(mode != OnReportDone && fires != 0) {
++					t.Fatalf("wrong acknowledgement cut: held=%v off=%v fires=%d", held, off, fires)
++				}
++				if _, err := x.q.db.Exec(`DROP TRIGGER fail_result_ack`); err != nil {
++					t.Fatal(err)
++				}
++				x.reopen()
++				calls := 0
++				agent := func(s Spec) (Spec, string) {
++					calls++
++					if s.AgentID != "a_coordinator" {
++						t.Fatalf("delivery did not resolve its saved agent: %+v", s)
++					}
++					if change == "removed_agent" {
++						return Spec{}, "the saved agent was removed after delivery"
++					}
++					return s, ""
++				}
++				var name func(string) string
++				if change == "renamed_agent" {
++					name = func(id string) string {
++						calls++
++						if id != "a_builder" {
++							t.Fatalf("result did not name its saved agent: %q", id)
++						}
++						return "the renamed builder"
++					}
++				}
++				if change == "unreadable_reply" {
++					x.q.ReadReplyWith(func(string, string) (string, error) {
++						calls++
++						return "", errors.New("the old reply is unavailable")
++					})
++				}
++				for range 2 {
++					if _, err := schedule(agent, name); err != nil {
++						t.Fatalf("COMMITTED_DELIVERY_RECOVERY: rebuilt mutable inputs after commit: %v", err)
++					}
++				}
++				var delivered, why string
++				if err := x.q.db.QueryRow(`SELECT job, error FROM on_fires WHERE on_id = ? AND key = ?`,
++					x.on.ID, x.builder.Turn).Scan(&delivered, &why); err != nil {
++					t.Fatal(err)
++				}
++				if err := x.q.db.QueryRow(`SELECT held, off FROM ons WHERE id = ?`, x.on.ID).Scan(&held, &off); err != nil {
++					t.Fatal(err)
++				}
++				if again := x.heard(); len(again) != 1 || again[0].ID != original {
++					t.Fatalf("recovery changed the original delivery: %+v", again)
++				}
++				if delivered != original || why != "" || held.Valid || calls != 0 || (mode == "once" && !off.Valid) {
++					t.Fatalf("COMMITTED_DELIVERY_RECOVERY: original=%q fire=%q refusal=%q held=%v off=%v mutable_calls=%d",
++						original, delivered, why, held, off, calls)
++				}
++			})
++		}
++	}
++}
++
++// Only the exact internal result identity may bypass reconstruction. A miss
++// still consults current policy; the normal create transaction still guards
++// a genuinely new delivery.
++func TestResultRecoveryScopeAndNewDeliveryGuard(t *testing.T) {
++	x, _ := resultRecoveryRig(t, OnReportDone)
++	original, why, err := x.q.deliverResult(DefaultTeam, x.on.ID, x.coord.Session, x.coord.Turn,
++		x.builder, nil, nil, nil, nil, nil)
++	if err != nil || why != "" || original == "" {
++		t.Fatalf("initial delivery: %q %q %v", original, why, err)
++	}
++	// Recovery must not need any of these mutable readers or a new-job guard.
++	x.q.ReadReplyWith(func(string, string) (string, error) {
++		t.Error("recovery rebuilt the reply")
++		return "", errors.New("unavailable")
++	})
++	to := func(string) (DeliverTo, bool, error) {
++		t.Error("recovery resolved the destination again")
++		return DeliverTo{}, false, errors.New("unavailable")
++	}
++	agent := func(Spec) (Spec, string) {
++		t.Error("recovery consulted policy again")
++		return Spec{}, "removed"
++	}
++	guard := func(*sql.Tx) error {
++		t.Error("recovery ran a new-delivery guard")
++		return errNotDue
++	}
++	got, why, err := x.q.deliverResult(DefaultTeam, x.on.ID, x.coord.Session, x.coord.Turn,
++		x.builder, to, nil, agent, nil, guard)
++	if err != nil || why != "" || got != original {
++		t.Fatalf("exact recovery: %q %q %v", got, why, err)
++	}
++	x.q.ReadReplyWith(func(string, string) (string, error) { return "reply", nil })
++	for _, scope := range []string{"team", "on", "source", "destination"} {
++		t.Run(scope, func(t *testing.T) {
++			team, on, destination, work := DefaultTeam, x.on.ID, x.coord.Session, x.builder
++			switch scope {
++			case "team":
++				team = "other-team"
++			case "on":
++				on += "-other"
++			case "source":
++				work.ID += "-other"
++			case "destination":
++				destination += "-other"
++			}
++			calls := 0
++			missing := errors.New("the new destination must be resolved")
++			place := func(string) (DeliverTo, bool, error) {
++				calls++
++				return DeliverTo{}, false, missing
++			}
++			id, why, err := x.q.deliverResult(team, on, destination, "", work, place, nil, nil, nil, nil)
++			if !errors.Is(err, missing) || id != "" || why != "" || calls != 1 {
++				t.Fatalf("scope miss reused a delivery: %q %q %v calls=%d", id, why, err, calls)
++			}
++		})
++	}
++	newOn, err := x.q.RegisterOn(DefaultTeam, OnTurnCompleted, x.builder.Turn, x.coord.Session, "",
++		Maker{Session: x.coord.Session, Turn: x.coord.Turn})
++	if err != nil {
++		t.Fatal(err)
++	}
++	policyCalls := 0
++	id, why, err := x.q.deliverResult(DefaultTeam, newOn.ID, x.coord.Session, x.coord.Turn,
++		x.builder, nil, nil, func(Spec) (Spec, string) {
++			policyCalls++
++			return Spec{}, "new delivery refused"
++		}, nil, nil)
++	if err != nil || id != "" || why != "new delivery refused" || policyCalls != 1 {
++		t.Fatalf("new delivery bypassed policy: %q %q %v calls=%d", id, why, err, policyCalls)
++	}
++	guardOn, err := x.q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: x.builder.Session},
++		x.coord.Session, OnReportEvery, "", Maker{Session: x.coord.Session, Turn: x.coord.Turn}, nil, x.last())
++	if err != nil {
++		t.Fatal(err)
++	}
++	guardCalls := 0
++	id, why, err = x.q.deliverResult(DefaultTeam, guardOn.ID, x.coord.Session, x.coord.Turn,
++		x.builder, nil, nil, nil, nil, func(*sql.Tx) error { guardCalls++; return errNotDue })
++	if id != "" || why != "" || !errors.Is(err, errNotDue) || guardCalls != 1 {
++		t.Fatalf("new delivery bypassed guard: %q %q %v calls=%d", id, why, err, guardCalls)
++	}
++	if jobs := x.heard(); len(jobs) != 1 || jobs[0].ID != original {
++		t.Fatalf("scope/guard checks added another delivery: %+v", jobs)
++	}
++}
++
++func TestResultRecoveryKeepsSettledRefusal(t *testing.T) {
++	for _, mode := range []string{"once", OnReportEvery, OnReportDone} {
++		t.Run(mode, func(t *testing.T) {
++			x, schedule := resultRecoveryRig(t, mode)
++			const reason = "the saved agent was removed"
++			if n, err := schedule(func(Spec) (Spec, string) { return Spec{}, reason }, nil); n != 0 || err != nil {
++				t.Fatalf("refusal: %d %v", n, err)
++			}
++			x.reopen()
++			for range 2 {
++				if n, err := schedule(nil, nil); n != 0 || err != nil {
++					t.Fatalf("settled refusal was reconsidered: %d %v", n, err)
++				}
++			}
++			var delivered, why string
++			if err := x.q.db.QueryRow(`SELECT job, error FROM on_fires WHERE on_id = ? AND key = ?`,
++				x.on.ID, x.builder.Turn).Scan(&delivered, &why); err != nil {
++				t.Fatal(err)
++			}
++			if delivered != "" || why != reason || len(x.heard()) != 0 {
++				t.Fatalf("settled refusal changed: job=%q reason=%q deliveries=%d", delivered, why, len(x.heard()))
++			}
++		})
++	}
++}
