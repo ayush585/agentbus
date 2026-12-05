@@ -1,0 +1,192 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 5acb074c66b5668e74745ffcbaed092a451ce7a4..d5213038cc0f970c8dab8b26d2d71cf70bdec931 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -399,7 +399,7 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+     }
+   }, [dataSource, shownId, queuedIds, queueView]);
+   const queuedRows: QueuedRow[] | undefined = queueView
+-    ? queuedAsked.map((t) => ({ id: t.id, key: t.idempotency_key, agent: t.agent_id ?? t.agent, ahead: t.ahead, prompt: queuedTexts[t.id], byOthers: !!t.origin }))
++    ? queuedAsked.map((t) => ({ id: t.id, key: t.idempotency_key, agent: t.agent_id ?? t.agent, ahead: t.ahead, prompt: queuedTexts[t.id], byOthers: !!t.origin, retry: t.retry }))
+     : undefined;
+   const loading = allSessions === null;
+   // A session's title, from the sessions the cockpit holds (GET /sessions).
+diff --git a/src/__tests__/retryVisibility.test.tsx b/src/__tests__/retryVisibility.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..604d6140d94a7bade873e52f9c24cdf31af9b843
+--- /dev/null
++++ b/src/__tests__/retryVisibility.test.tsx
+@@ -0,0 +1,26 @@
++// @vitest-environment jsdom
++import { expect, it } from 'vitest';
++import { RetryLine } from '../components/RetryLine';
++import { render } from './helpers';
++
++it('keeps the saved eligibility distinct from the actual start and finish', async () => {
++  const retry = { first_turn: 'failed-turn', try: 2, not_before: '2026-12-05T12:00:00Z' };
++  for (const state of ['queued', 'running', 'finished']) {
++    const r = await render(<RetryLine retry={retry} state={state} started="2026-12-05T12:00:07Z" ended="2026-12-05T12:00:11Z" />);
++    const text = r.container.textContent!;
++    const times = [...r.container.querySelectorAll('time')].map(t => t.dateTime);
++    expect(text).toContain('Automatic retry 2');
++    expect(text).not.toContain('starts in');
++    expect(times).toContain(retry.not_before);
++    if (state === 'queued') {
++      expect(text).toContain('waiting · not before');
++      expect(text).toContain('start time not guaranteed');
++      expect(times).toEqual([retry.not_before]);
++    } else {
++      expect(text).toContain(state);
++      expect(text).toContain('earliest eligibility');
++      expect(times[0]).toBe(state === 'running' ? '2026-12-05T12:00:07Z' : '2026-12-05T12:00:11Z');
++    }
++    r.unmount();
++  }
++});
+diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
+index 5d331b19f24395d40b8ee26910ac92a08c2759b3..c3dce3bf88f22d26911e0b0478c5911cfde09d7a 100644
+--- a/src/components/ConvoColumn.tsx
++++ b/src/components/ConvoColumn.tsx
+@@ -3,7 +3,8 @@ import { ArrowDown } from 'lucide-react';
+ import { formatElapsed, liveStatus, LiveTurn, RUNNER_WAIT_MS, steadyNow } from '../data/liveStatus';
+ import { harnessName, neverStarted, turnNotes } from '../data/turns';
+ import { programOf } from '../data/program';
+-import { Level, modeOf, QueuedTurn, SavedAgent, SessionDetail, SessionEventsOptions, ShellRun, Started, Turn, TurnDetail, Answer } from '../types';
++import { Level, modeOf, QueuedTurn, SavedAgent, SessionDetail, SessionEventsOptions, ShellRun, Started, Turn, TurnDetail, Answer, TurnRetry } from '../types';
++import { RetryLine } from './RetryLine';
+ import { useNow } from '../utils/useNow';
+ import { Markdown } from './Markdown';
+ import { formatCost, formatTokens, stateLabel, turnStateClass } from '../utils/format';
+@@ -283,6 +284,7 @@ export function editText(p: Pick<Pending, 'prompt' | 'agent' | 'fromRecord'>): s
+ // A message sent and not yet a turn on screen: sending, queued behind the
+ // session's earlier turns, or accepted and waiting for its turn to show.
+ export interface Pending {
++  retry?: TurnRetry;
+   key: string;
+   prompt: string;
+   turnsAtSend: number;
+@@ -360,6 +362,7 @@ export const TOO_LATE = 'It had already started, so it was not cancelled.';
+ // One queued turn as the record lists it. prompt is read from the turn when
+ // the list has none (it carries facts only).
+ export interface QueuedRow {
++  retry?: TurnRetry;
+   id: string;
+   key?: string;
+   agent?: string;
+@@ -661,6 +664,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+       agent: q.agent,
+       fromRecord: true,
+       byOthers: q.byOthers,
++      retry: q.retry,
+       cancelling: recordUi[q.id]?.cancelling,
+       cancelError: recordUi[q.id]?.cancelError,
+     });
+@@ -1015,7 +1019,9 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+       ) : (
+         <div className="tb-foot">
+           <span className="tb-state">
+-            {p.state === 'sending'
++            {p.retry && p.state === 'queued'
++              ? <RetryLine retry={p.retry} state="queued" />
++              : p.state === 'sending'
+               ? STATE.sending
+               : p.state === 'queued'
+                 ? p.ahead
+@@ -1302,6 +1308,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+                     )}
+                   </div>
+                   <OriginLine turn={turn} agents={agents} onOpenSession={onOpenSession} />
++                  {turn.retry && <div className="tb-foot"><RetryLine retry={turn.retry} state={turn.state} started={turn.startedAt} ended={turn.endedAt} /></div>}
+                   <div className={`m-user${turn.origin ? ' from-agent' : ''}`}>
+                     <div className={`bubble${turn.origin?.kind === 'result' ? ' delivered' : ''}`}>
+                       {turn.prompt}
+diff --git a/src/components/RetryLine.tsx b/src/components/RetryLine.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3c4cecf2891cd10a6e18cf7291269e5566156f1
+--- /dev/null
++++ b/src/components/RetryLine.tsx
+@@ -0,0 +1,25 @@
++import { TurnRetry } from '../types';
++
++// Only facts supplied by the service. Eligibility is a lower bound, even when
++// it is in the past; the actual start comes from the turn's started field.
++export function RetryLine({ retry, state, started, ended }: {
++  retry: TurnRetry;
++  state: string;
++  started?: string;
++  ended?: string;
++}) {
++  const at = (time: string) => (
++    <time dateTime={time} title={new Date(time).toISOString()}>
++      {new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' })}
++    </time>
++  );
++  return (
++    <span className="retry-line" data-retry-state={state} title={`First failed turn: ${retry.first_turn}`}>
++      Automatic retry {retry.try} · {state === 'queued' ? 'waiting' : state}
++      {state === 'running' && started && <> · started {at(started)}</>}
++      {state !== 'queued' && state !== 'running' && ended && <> · ended {at(ended)}</>}
++      {retry.not_before && <> · {state === 'queued' ? 'not before' : 'earliest eligibility'} {at(retry.not_before)}</>}
++      {state === 'queued' && <> · start time not guaranteed</>}
++    </span>
++  );
++}
+diff --git a/src/data/LiveDataSource.ts b/src/data/LiveDataSource.ts
+index 55fbe1aab2784c5478e02938eaf49f9e8563a4bb..627ff0c5d7f3236f8c41b7316e89c8bea3d9078b 100644
+--- a/src/data/LiveDataSource.ts
++++ b/src/data/LiveDataSource.ts
+@@ -106,6 +106,7 @@ function turnRow(t: ApiTurn, n: number): Turn {
+     folder: t.folder || undefined,
+     folderRef: t.folder_ref || undefined,
+     origin: turnOrigin(t.origin),
++    retry: t.retry,
+     state: t.state,
+     error: turnError((t as { error?: unknown }).error),
+     exitCode: typeof t.exit_code === 'number' ? t.exit_code : undefined,
+diff --git a/src/data/jobs.ts b/src/data/jobs.ts
+index 09f5237efdd0a67a7d237da112f7580961f02bfe..bc8ac3964496ab636f5d92185186e73f2f92a6f4 100644
+--- a/src/data/jobs.ts
++++ b/src/data/jobs.ts
+@@ -5,7 +5,7 @@ import { STATE } from '../words';
+ // stopped. agentbus's OpenAPI description (/api/v0/openapi.json) is the
+ // contract.
+ 
+-import { Usage } from '../types';
++import { Usage, TurnRetry } from '../types';
+ import type { ApiOrigin } from './turns';
+ 
+ export type QueueState = 'queued' | 'running' | 'finished' | 'failed' | 'stopped';
+@@ -25,6 +25,7 @@ export interface ApiTurn {
+   folder: string;
+   folder_ref?: string;
+   origin?: ApiOrigin;
++  retry?: TurnRetry;
+   // The whole prompt and reply are not on the list: GET /api/v0/turns/{id}
+   // serves them, read from the record. The list carries facts only.
+   prompt?: string;
+diff --git a/src/types.ts b/src/types.ts
+index 72d6e0a309f4050d7bfb73fc4fd886e507d756d4..bdc4af615b43897e0abaa3c8588653c021918ee2 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -84,6 +84,13 @@ export interface ToolCallPair {
+ export type TurnState = 'queued' | 'running' | 'finished' | 'failed' | 'stopped';
+ 
+ // One row of the turn list: what GET /api/v0/turns says about a turn.
++export interface TurnRetry {
++  first_turn: string;
++  try: number;
++  // Saved earliest eligibility, never a promised start time.
++  not_before?: string;
++}
++
+ export interface Turn {
+   id: string;
+   // 1-based, oldest first, within the session.
+@@ -127,6 +134,7 @@ export interface Turn {
+   // for, and the prompt is that result. kind asked: another session's turn
+   // asked for this one. Absent for a turn the person started.
+   origin?: TurnOrigin;
++  retry?: TurnRetry;
+   state: TurnState;
+   // Why the turn failed, in the service's own words, when it says.
+   error?: string;

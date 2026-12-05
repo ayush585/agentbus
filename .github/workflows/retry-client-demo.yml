@@ -1,0 +1,62 @@
+name: Retry visibility real client demo
+on:
+  push:
+    branches: [codex/retry-client-demo-ci]
+permissions:
+  contents: read
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+      - name: Run same Cockpit prototype against main and API patch
+        env:
+          RETRY_DEMO_OUTPUT: ${{ github.workspace }}/retry-client-evidence
+        run: bash tools/retry-client-demo/run-demo.sh
+      - name: Preserve actual screenshots, video, API responses and test output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retry-client-evidence-${{ github.run_id }}
+          path: retry-client-evidence
+          retention-days: 14
+          if-no-files-found: error
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Gate exact core tree without the demo companion
+        run: |
+          set -euo pipefail
+          mkdir gate-evidence
+          git worktree add --detach "$RUNNER_TEMP/core" 2af2b56eecb68052a6544989c189bd77c61a2293
+          git -C "$RUNNER_TEMP/core" apply --index "$GITHUB_WORKSPACE/tools/retry-client-demo/core.patch"
+          cd "$RUNNER_TEMP/core"
+          test "$(git write-tree)" = 752ccdd3eaf4ccbffa6b4e6cb1d30b396b09314e
+          make gate 2>&1 | tee "$GITHUB_WORKSPACE/gate-evidence/make-gate.log"
+          git diff --exit-code
+          test "$(git write-tree)" = 752ccdd3eaf4ccbffa6b4e6cb1d30b396b09314e
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retry-core-gate-${{ github.run_id }}
+          path: gate-evidence
+          retention-days: 14

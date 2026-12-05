@@ -1,0 +1,130 @@
+//go:build integration
+
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+)
+
+// The browser and the test coordinate only observations, not queue state.
+// Control and the separate runner use the real binary. Harness, vendor and
+// wall are test stand-ins. The person never contacts a real vendor.
+func TestXProcRetryClientDemo(t *testing.T) {
+	dir := os.Getenv("RETRY_CLIENT_PRIVATE")
+	out := os.Getenv("RETRY_CLIENT_OUT")
+	bin := os.Getenv("AGENTBUS_RETRY_DEMO_BINARY")
+	if !filepath.IsAbs(dir) || !filepath.IsAbs(out) || !filepath.IsAbs(bin) {
+		t.Fatal("run with run-demo.sh")
+	}
+	http.DefaultClient.Timeout = 10 * time.Second
+	xbinOnce.Do(func() { xbinPath = bin })
+	write := func(path string, value any) {
+		t.Helper()
+		b, err := json.MarshalIndent(value, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Rename makes every handshake/snapshot atomic to the browser driver.
+		if err := os.WriteFile(path+".tmp", b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	await := func(name string) {
+		t.Helper()
+		waitForN(t, "browser "+name, 90*time.Second, func() bool {
+			_, err := os.Stat(filepath.Join(dir, name))
+			return err == nil
+		})
+	}
+	read := func(x *xproc, id string) map[string]any {
+		t.Helper()
+		code, raw := x.get("/api/v0/turns/" + id)
+		var value struct {
+			Turn map[string]any `json:"turn"`
+		}
+		if code != 200 || json.Unmarshal(raw, &value) != nil {
+			t.Fatalf("turn read: %d", code)
+		}
+		return value.Turn
+	}
+	v := newAwayVendor(t, "prepare the demo")
+	x := startServerEnv(t, []string{"AGENTBUS_TEST_UPSTREAM=" + v.url(), "AGENTBUS_TEST_RETRY_MS=20000"}, "claude")
+	release := filepath.Join(dir, "release")
+	write(release, true)
+	x.setAgentEnv("AGENTBUS_FAKE_BODY="+retryBody, "AGENTBUS_FAKE_FAIL_5XX=1",
+		"AGENTBUS_FAKE_WAIT="+release, "AGENTBUS_FAKE_WAIT_S=180",
+		`AGENTBUS_FAKE_STDOUT={"type":"result","subtype":"success","result":"Recovered: the simulated vendor is available again.","session_id":"retry-client-demo"}`)
+	x.addRunner("demo-runner", t.TempDir())
+	waitWallReport(t, x, "demo-runner")
+	f := x.folders()[0]
+	code, first := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": f.Ref,
+		"machine": f.Machine, "isolate": true, "prompt": "Prepare the retry visibility demo"})
+	if code/100 != 2 {
+		t.Fatalf("prepare: %d", code)
+	}
+	waitForN(t, "preparation finished", retryWait, func() bool { return read(x, first.Turn)["state"] == "finished" })
+	if !v.isDown() {
+		t.Fatal("fake vendor must be unavailable before second turn")
+	}
+	if err := os.Remove(release); err != nil {
+		t.Fatal(err)
+	}
+	// Ephemeral test credential, private temporary directory, never uploaded.
+	write(filepath.Join(dir, "connection.json"), map[string]string{"address": x.base, "token": x.tok, "session": first.Session})
+	await("ready")
+	code, failed := x.startTurnX(map[string]any{"session": first.Session, "agent": "claude",
+		"prompt": "Continue my work — simulated vendor outage"})
+	if code/100 != 2 {
+		t.Fatalf("outage: %d", code)
+	}
+	var id string
+	waitForN(t, "failed person turn and queued retry", retryWait, func() bool {
+		rs := x.retries(first.Session)
+		if read(x, failed.Turn)["state"] != "failed" || len(rs) != 1 {
+			return false
+		}
+		id = rs[0].ID
+		return rs[0].State == "queued"
+	})
+	snapshot := func(phase string) map[string]any {
+		t.Helper()
+		got := read(x, id)
+		view := map[string]any{}
+		for _, key := range []string{"id", "session", "number", "state", "asked", "started", "ended", "origin", "retry", "error"} {
+			if value, ok := got[key]; ok {
+				view[key] = value
+			}
+		}
+		write(filepath.Join(out, phase+".json"), map[string]any{"captured_at": time.Now(), "turn": view, "failed_turn": failed.Turn})
+		return got
+	}
+	waiting := snapshot("waiting")
+	if waiting["state"] != "queued" {
+		t.Fatal("missed waiting state")
+	}
+	// Recover the vendor before eligibility; the saved backoff still governs.
+	v.back()
+	waitForN(t, "same retry running", 40*time.Second, func() bool { return read(x, id)["state"] == "running" })
+	running := snapshot("running")
+	if !reflect.DeepEqual(waiting["retry"], running["retry"]) {
+		t.Fatal("retry facts changed at start")
+	}
+	await("finish")
+	write(release, true)
+	waitForN(t, "same retry finished", retryWait, func() bool { return read(x, id)["state"] == "finished" })
+	done := snapshot("finished")
+	if !reflect.DeepEqual(waiting["retry"], done["retry"]) || len(x.turnsIn(first.Session)) != 3 ||
+		len(x.retries(first.Session)) != 1 || v.calls() != 2 {
+		t.Fatal("unexpected retry outcome")
+	}
+	await("done")
+}
