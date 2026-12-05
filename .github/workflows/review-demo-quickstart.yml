@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           zip="$GITHUB_WORKSPACE/tools/review-demo-quickstart-ci/agentbus-review-demo.zip"
-          printf '%s  %s\n' '5d9826378337ea0f29f07b686ce8355695edcbd02fc441cd8afccc87b882bfd9' "$zip" | sha256sum --check
+          printf '%s  %s\n' '85592be4c76d10cb11bf7cd4897bcc2158983d7f182dd87ebca1e31cfa559260' "$zip" | sha256sum --check
           mkdir "$RUNNER_TEMP/review-demo-quickstart"
           cd "$RUNNER_TEMP/review-demo-quickstart"
           unzip -q "$zip"
