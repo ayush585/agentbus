@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 120
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      EXPECTED_TREE: 92764208fcd96f454bb037115896693e273550fa
-      PATCH_SHA256: a0eb1ee15f8d70bfc3089eef550b42b1f34f6c7af5cfc5dca70ea46274a3c851
+      EXPECTED_TREE: 3cb469e1b3af01999fae457e230a6764595a7cd0
+      PATCH_SHA256: e1d8b02027fe4382dc69121d791fc4a147c7ecfa457791c0c2cd40034d035649
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       GATE_LOG_DIR: ${{ github.workspace }}/pr154-gate-logs
@@ -78,7 +78,7 @@ jobs:
           exit "$status"
 
       - name: Candidate make gate
-        if: ${{ steps.focused.outputs.exit_code == '0' }}
+        if: ${{ !cancelled() && steps.focused.outcome == 'success' }}
         id: candidate
         continue-on-error: true
         working-directory: ${{ runner.temp }}/agentbus-pr154-candidate
@@ -103,14 +103,14 @@ jobs:
           test "$(git write-tree)" = "$EXPECTED_TREE"
 
       - name: Run the built candidate
-        if: ${{ !cancelled() && steps.candidate.outputs.exit_code == '0' }}
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
         working-directory: ${{ runner.temp }}/agentbus-pr154-candidate
         shell: bash
         run: ./agentbus version | tee "$GATE_LOG_DIR/candidate-version.log"
 
       - name: Base make gate on the same runner after a candidate failure
         id: baseline
-        if: ${{ !cancelled() && steps.candidate.outputs.exit_code != '' && steps.candidate.outputs.exit_code != '0' }}
+        if: ${{ !cancelled() && steps.candidate.outcome == 'failure' }}
         continue-on-error: true
         shell: bash
         run: |

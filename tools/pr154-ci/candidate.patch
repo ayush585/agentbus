@@ -623,10 +623,10 @@ index 0000000..399a72f
 +}
 diff --git a/queue/refusal_test.go b/queue/refusal_test.go
 new file mode 100644
-index 0000000..da5e911
+index 0000000..718fd94
 --- /dev/null
 +++ b/queue/refusal_test.go
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,267 @@
 +package queue
 +
 +import (
@@ -635,6 +635,8 @@ index 0000000..da5e911
 +	"strings"
 +	"testing"
 +	"time"
++
++	"github.com/staysup/agentbus/ids"
 +)
 +
 +func refusalRig(t *testing.T, mode string) (*reportRig, func(AgentOf) (int, error)) {
@@ -797,6 +799,9 @@ index 0000000..da5e911
 +			t.Fatal(err)
 +		}
 +	}
++	if _, err := x.q.db.Exec(`INSERT INTO teams(id, created) VALUES('another-team', 0)`); err != nil {
++		t.Fatal(err)
++	}
 +	other, err := x.q.RegisterOn("another-team", OnTurnCompleted, "t_other", "s_other", "", Maker{})
 +	if err != nil {
 +		t.Fatal(err)
@@ -830,6 +835,38 @@ index 0000000..da5e911
 +	}
 +	if calls != 102 || notices != 101 {
 +		t.Fatalf("retry: calls=%d notices=%d; want 102 and 101", calls, notices)
++	}
++}
++
++// A refusal is an outcome of releasing a result, so it must obey the same
++// idle/latest-turn guard as a delivered turn. Work queued during the first
++// look still holds the result; no notice is owed until a result is due.
++func TestRefusalWaitsForWorkQueuedAsDoneReleases(t *testing.T) {
++	x, sweep := refusalRig(t, OnReportDone)
++	var next Job
++	x.q.idleSeen = func() {
++		var err error
++		next, _, err = x.q.CreateTurnLinked(DefaultTeam, "", Spec{Harness: "claude", Folder: "/x",
++			Session: ids.SessionID(x.builder.Session), Prompt: "new work"}, Links{}, testLimits, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	var notices []Refusal
++	x.q.ReportRefusedWith(func(n Refusal) error { notices = append(notices, n); return nil })
++	refuse := func(Spec) (Spec, string) { return Spec{}, "agent was removed" }
++	if n, err := sweep(refuse); err != nil || n != 0 || len(notices) != 0 {
++		t.Fatalf("work queued during release: deliveries=%d notices=%+v err=%v", n, notices, err)
++	}
++	x.q.idleSeen = nil
++	runEnd(t, x.q, x.r, next)
++	for range 2 {
++		if n, err := sweep(refuse); err != nil || n != 0 {
++			t.Fatalf("new work ended: %d %v", n, err)
++		}
++	}
++	if len(notices) != 1 || notices[0].Turn != next.Turn || len(x.heard()) != 0 {
++		t.Fatalf("want one refusal of the latest result and no delivery, got %+v", notices)
 +	}
 +}
 +
