@@ -1,0 +1,50 @@
+name: Turns ahead on f443e93
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/turns-ahead-f443e93-ci]
+permissions:
+  contents: read
+jobs:
+  paired:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compare counts with identical fixtures on both builds
+        run: bash tools/turns-ahead-check/run.sh
+      - name: Retain the before-and-after evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: turns-ahead-f443e93-paired
+          path: evidence
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run unchanged make gate on the exact source tree
+        run: bash tools/turns-ahead-check/full-gate.sh
+      - name: Retain full gate evidence including failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: turns-ahead-f443e93-gate
+          path: gate-evidence

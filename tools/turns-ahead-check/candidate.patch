@@ -1,0 +1,302 @@
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f981de0e8ea71aa251bfdebb5f577e6001d7..af3042515592aee46160db8814b8a1c2bdfaa889 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -197,7 +197,7 @@ var routes = slices.Concat([]route{
+ 			"A turn the main token sends is the person's: it is not counted against any limit, and it goes ahead of delegated turns of its workspace that have not started, since those hold no copy yet. No job passes a discard, update or close of the workspace. A turn a turn token sends is delegated work: " +
+ 			"one machine runs at most its turns at once of those at once (capacity in GET /api/v0/runners, which says how many are busy and waiting; by default what its runner reports), and the rest wait, oldest first.\n\n" +
+ 			"A session whose turn runs, or has turns waiting, is never refused: the new turn queues behind them and runs next, in order, " +
+-			"and ahead says how many of the session's turns are before it.\n\n" +
++			"and ahead says how many jobs currently block it in its workspace's lane: turns of any session and workspace actions. A turn's process exit does not free that lane until its job ends on control. Zero ahead does not promise a start; a runner and other scheduling conditions must also permit it.\n\n" +
+ 			"A session made by POST /api/v0/sessions can take its next turn whatever its turns ran (a shell turn alone too), unless it is closed: AgentBus builds each turn's context from its own record, by own replay or with the earlier turns as text before the prompt, never only from a vendor's resume id. The session's resumable says so. Its next turn can still end failed, with the reason: for one, when own replay waits for a model call of an earlier turn whose request or reply is not stored yet. " +
+ 			"A session first seen from a terminal (no POST /api/v0/sessions made it) continues only by the vendor's resume, once a run gave it a resume id. Until then its turn is still queued, and ends failed with the reason (this session cannot be continued from here), so the record says what was tried. A delivered result (an on) into such a session ends the same way.\n\n" +
+ 			"A session a turn token opened reports to the opening turn's session, whoever starts the turn: by default once, when the session has nothing of its own in flight, with its latest turn's reply (POST /api/v0/sessions, report); a turn here adds no second delivery. To have the reply delivered to another session too, register an on over its session first (POST /api/v0/ons, event turn.completed, filter.session). The delivery field was removed in 0.6.8: a body that sends it is 410.\n\n" +
+diff --git a/api/runs.go b/api/runs.go
+index df28b5d298d231125346f2f640f4a13539cf3bd0..f2551178055ebb78a65e61a046ab22f2722b7e65 100644
+--- a/api/runs.go
++++ b/api/runs.go
+@@ -62,12 +62,12 @@ type TurnRequest struct {
+ type Started struct {
+ 	Session string `json:"session" doc:"The turn's session: a new one, or the session sent. A review's is a session of its own."`
+ 	Turn    string `json:"turn" doc:"The turn's id. Every event of the turn carries it in turn; GET /api/v0/turns/{id} follows it from now on."`
+-	State   string `json:"state" doc:"running: a runner started it. queued: it waits behind the session's earlier turns (ahead says how many), or for a runner. It runs next, in order. A retry of a turn that has ended says how it ended: finished, failed or stopped."`
++	State   string `json:"state" doc:"running: a runner started it. queued: it waits for jobs ahead in its workspace (ahead says how many), or for a runner and other scheduling conditions. A retry of a turn that has ended says how it ended: finished, failed or stopped."`
+ 	BaseURL string `json:"base_url,omitempty" doc:"The address the agent uses, <service>/s/<session>/t/<turn>. Present only when this service runs the turn itself. Absent while queued, and since 0.6.7 on agentbus up too: every turn runs on a runner, and that runner serves its gateway (up's built-in runner is a process of its own)."`
+ 	// Existing marks the answer to a retry: the idempotency key had already
+ 	// made this turn.
+ 	Existing bool `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
+-	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
++	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many jobs currently block this turn in its workspace's lane, including turns of other sessions and queued workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; this does not promise a start, since a runner and other scheduling conditions must also permit it."`
+ }
+ 
+ // idempotencyKey is the shape of any idempotency_key a request sends. It
+@@ -368,22 +368,15 @@ func (a *API) endedState(j queue.Job, turn string) string {
+ 	return queue.TurnState(j.State)
+ }
+ 
+-// turnsAhead counts the turns the job waits behind: its session's earlier
+-// turn jobs that have not ended, less those whose turn the record shows
+-// ended, which are only finishing and free the session in a moment.
++// turnsAhead counts the jobs Take still waits for in the workspace lane.
++// A process that exited can still hold that lane while its runner finishes
++// the job, so only the queue decides when it stops blocking the next turn.
+ func (a *API) turnsAhead(job string) (int, error) {
+ 	jobs, err := a.cfg.Queue.TurnsAhead(queue.DefaultTeam, job)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-	n := 0
+-	for _, j := range jobs {
+-		if turn := startedTurn(j); turn != "" && a.turnEnded(turn) {
+-			continue
+-		}
+-		n++
+-	}
+-	return n, nil
++	return len(jobs), nil
+ }
+ 
+ // startedTurn is the job's turn once an attempt has started it, else "".
+diff --git a/api/turnview.go b/api/turnview.go
+index 26bfaaf22fdb2f6bd67c9d52801d8deca9930f9d..c8e76f48e283ac7452ae82eabf5452fb74b7c6de 100644
+--- a/api/turnview.go
++++ b/api/turnview.go
+@@ -31,7 +31,7 @@ type Turn struct {
+ 	Replies []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
+ 	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
+ 	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
+-	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
++	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many jobs currently block it in its workspace's lane, including other sessions' turns and workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; a runner and other scheduling conditions must also permit a start."`
+ }
+ 
+ // TurnList is a page of turns.
+diff --git a/cmd/agentbus/messages_integration_test.go b/cmd/agentbus/messages_integration_test.go
+index ee1dc828092fb4f05c68598b023cbb59eb15b83c..69db92e561bf9838ccd96f2154c096c69c719657 100644
+--- a/cmd/agentbus/messages_integration_test.go
++++ b/cmd/agentbus/messages_integration_test.go
+@@ -164,10 +164,10 @@ func waitClosedN(t *testing.T, svc *service, session string, n int) []runEvent {
+ 	return c
+ }
+ 
+-// startRun runs agent with the fake printing stdout, waits for it to close,
+-// and returns the session id and base URL. The fake waits for a release until
+-// the reply says running: one that exits at once can end its turn between
+-// two of postTurn's polls, and the reply then says finished.
++// startRun runs agent with the fake printing stdout, waits for its record
++// and job to end, and returns the session id and base URL. The fake waits for
++// a release until the reply says running: one that exits at once can end its
++// turn between two of postTurn's polls, and the reply then says finished.
+ func startRun(t *testing.T, svc *service, tok, agent, stdout string) (string, string) {
+ 	t.Helper()
+ 	return startRunIn(t, svc, tok, agent, stdout, true)
+@@ -193,6 +193,23 @@ func startRunIn(t *testing.T, svc *service, tok, agent, stdout string, isolate b
+ 	t.Setenv("AGENTBUS_FAKE_WAIT", "")
+ 	id := out["session"].(string)
+ 	waitClosed(t, svc.store, id)
++	// run.ended can arrive while the runner's job still holds the workspace.
++	// Tests that seed a completed turn need the public terminal state too.
++	waitFor(t, "the seed turn's job to end", func() bool {
++		code, raw := getAPI(t, svc, tok, "/api/v0/turns/"+out["turn"].(string))
++		var reply struct {
++			Turn struct {
++				State string `json:"state"`
++			} `json:"turn"`
++		}
++		if code != http.StatusOK || json.Unmarshal([]byte(raw), &reply) != nil {
++			t.Fatalf("seed turn: %d %s, want a turn", code, raw)
++		}
++		if reply.Turn.State == "failed" || reply.Turn.State == "stopped" {
++			t.Fatalf("seed turn: %s, want finished", raw)
++		}
++		return reply.Turn.State == "finished"
++	})
+ 	return id, out["base_url"].(string)
+ }
+ 
+diff --git a/cmd/agentbus/turnahead_xprocess_integration_test.go b/cmd/agentbus/turnahead_xprocess_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5603ac02633bc8ab0ffc111d2341668de8203a4
+--- /dev/null
++++ b/cmd/agentbus/turnahead_xprocess_integration_test.go
+@@ -0,0 +1,181 @@
++//go:build integration
++
++package main
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"net/http/httputil"
++	"net/url"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/staysup/agentbus/testwait"
++)
++
++// A finished agent can still hold its workspace while its runner's finish is
++// travelling to control. Ahead must describe that lane until the job ends on
++// control, as Take does, even after run.ended has reached the record.
++func TestXProcAheadUntilRunnerFinishAccepted(t *testing.T) {
++	x := startServer(t, "claude")
++	x.setAgentEnv("AGENTBUS_FAKE_STDOUT=done")
++	target, err := url.Parse(x.base)
++	if err != nil {
++		t.Fatal(err)
++	}
++	entered, release := make(chan struct{}), make(chan struct{})
++	var releaseOnce sync.Once
++	free := func() { releaseOnce.Do(func() { close(release) }) }
++	defer free()
++	t.Cleanup(free)
++	var held atomic.Bool
++	rp := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(target) }, FlushInterval: -1}
++	px := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v0/runner/attempts/") &&
++			strings.HasSuffix(r.URL.Path, "/finish") && held.CompareAndSwap(false, true) {
++			close(entered)
++			select {
++			case <-release:
++			case <-r.Context().Done():
++				return
++			}
++		}
++		rp.ServeHTTP(w, r)
++	}))
++	t.Cleanup(func() { free(); px.CloseClientConnections(); px.Close() })
++	x.addRunnerVia(px.URL, "far", t.TempDir())
++	fs := x.folders()
++	code, first := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": fs[0].Ref,
++		"machine": fs[0].Machine, "prompt": "first", "isolate": true})
++	if code != http.StatusAccepted || first.Turn == "" {
++		t.Fatalf("first: %d %+v", code, first)
++	}
++	testwait.Recv(t, "runner reaches finish", entered)
++	waitFor(t, "run.ended reaches control before finish", func() bool {
++		return hasKind(x.recordKinds(first.Session), "run.ended")
++	})
++	type view struct {
++		ID      string `json:"id"`
++		State   string `json:"state"`
++		Ahead   int    `json:"ahead"`
++		Session string `json:"session"`
++	}
++	read := func(id string) view {
++		t.Helper()
++		code, raw := x.get("/api/v0/turns/" + id)
++		var one struct {
++			Turn view `json:"turn"`
++		}
++		if code != 200 || json.Unmarshal(raw, &one) != nil {
++			t.Fatalf("read: %d %s", code, raw)
++		}
++		return one.Turn
++	}
++	if got := read(first.Turn); got.State != "running" {
++		t.Fatalf("finish not accepted: %+v, want running", got)
++	}
++	// A client can wait on this state for as long as finish transport stalls,
++	// rather than only the moment between process exit and queue completion.
++	code, raw := x.get("/api/v0/sessions/" + first.Session)
++	var session struct {
++		Session struct {
++			Workspace string `json:"workspace"`
++		} `json:"session"`
++	}
++	if code != 200 || json.Unmarshal(raw, &session) != nil || session.Session.Workspace == "" {
++		t.Fatalf("session workspace: %d %s", code, raw)
++	}
++	ws := session.Session.Workspace
++	code, raw = x.post("/api/v0/sessions", map[string]any{"workspace": ws})
++	var sibling struct {
++		Session string `json:"session"`
++	}
++	if code != 201 || json.Unmarshal(raw, &sibling) != nil || sibling.Session == "" {
++		t.Fatalf("sibling session: %d %s", code, raw)
++	}
++	post := func(session, prompt string, want int) string {
++		t.Helper()
++		code, raw := x.post("/api/v0/turns", map[string]any{"session": session, "agent": "claude", "prompt": prompt})
++		var out struct {
++			Turn  string `json:"turn"`
++			State string `json:"state"`
++			Ahead int    `json:"ahead"`
++		}
++		if code != 202 || json.Unmarshal(raw, &out) != nil || out.Turn == "" || out.State != "queued" {
++			t.Fatalf("post: %d %s", code, raw)
++		}
++		t.Logf("AHEAD post prompt=%q state=%s ahead=%d want=%d", prompt, out.State, out.Ahead, want)
++		if out.Ahead != want {
++			t.Errorf("AHEAD_FINISH_MISSING: post ahead=%d, want %d", out.Ahead, want)
++		}
++		got := read(out.Turn)
++		if got.State != "queued" || got.Ahead != want {
++			t.Errorf("AHEAD_FINISH_MISSING: detail %+v, want queued ahead=%d", got, want)
++		}
++		code, raw = x.get("/api/v0/turns?session=" + session)
++		var page struct {
++			Turns []view `json:"turns"`
++		}
++		if code != 200 || json.Unmarshal(raw, &page) != nil {
++			t.Fatalf("list: %d %s", code, raw)
++		}
++		found := false
++		for _, got := range page.Turns {
++			if got.ID == out.Turn {
++				found = true
++				if got.State != "queued" || got.Ahead != want {
++					t.Errorf("AHEAD_FINISH_MISSING: list %+v, want queued ahead=%d", got, want)
++				}
++			}
++		}
++		if !found {
++			t.Fatal("queued turn missing from list")
++		}
++		return out.Turn
++	}
++	same := post(first.Session, "same session", 1)
++	other := post(sibling.Session, "another session, same workspace", 2)
++	// A queued workspace action is a blocker too: clients must not describe
++	// this count as only the session's turns.
++	code, raw = x.post("/api/v0/workspaces/"+ws+"/close", nil)
++	if code != 202 {
++		t.Fatalf("queue close: %d %s", code, raw)
++	}
++	afterClose := post(sibling.Session, "manual turn after queued close", 4)
++	// Another workspace on the very same runner still makes progress while
++	// the first one's finish is held. No artificial global runner stall.
++	code, independent := x.startTurnX(map[string]any{"agent": "claude", "folder_ref": fs[0].Ref,
++		"machine": fs[0].Machine, "prompt": "independent", "isolate": true})
++	if code != 202 || independent.Turn == "" {
++		t.Fatalf("independent: %d %+v", code, independent)
++	}
++	waitFor(t, "independent workspace finishes", func() bool {
++		return read(independent.Turn).State == "finished"
++	})
++	t.Log("AHEAD independent workspace finished while the first finish was held")
++	for _, id := range []string{same, other, afterClose} {
++		if got := read(id); got.State != "queued" {
++			t.Fatalf("same workspace passed the held finish: %+v", got)
++		}
++	}
++	free()
++	for _, id := range []string{first.Turn, same, other, afterClose} {
++		waitFor(t, "workspace work finishes after release", func() bool {
++			return read(id).State == "finished"
++		})
++		if got := read(id); got.Ahead != 0 {
++			t.Errorf("finished turn still has work ahead: %+v", got)
++		}
++	}
++	t.Log("AHEAD accepted finish: all waiting turns finished and ahead cleared")
++	// The manual turn after Close rebuilt the copy on its existing path.
++	x.act(ws, "close", nil)
++	code, raw = x.get("/api/v0/sessions/" + independent.Session)
++	if code != 200 || json.Unmarshal(raw, &session) != nil {
++		t.Fatalf("independent workspace: %d %s", code, raw)
++	}
++	x.act(session.Session.Workspace, "close", nil)
++}
