@@ -1,0 +1,102 @@
+name: API turn completion test gate
+
+on:
+  push:
+    branches: [codex/api-turnsink-completion-gate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-turnsink-completion-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      SOURCE_REVISION: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      SOURCE_TREE: 97d40529c4c5f18bd97485ab9a5a7c863395f448
+      PATCH_SHA256: c420f10e8c00cfc673b773ea96f2e2d37017cc26f713e06378cd8a695aa70115
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/api-completion-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct the exact test-only source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/api-completion-ci/source.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$SOURCE_REVISION"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/api-completion" "$SOURCE_REVISION"
+          git -C "$RUNNER_TEMP/api-completion" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/api-completion" write-tree)" = "$SOURCE_TREE"
+          git -C "$RUNNER_TEMP/api-completion" diff --exit-code
+          {
+            printf 'carrier=%s\nsource=%s\nsource_tree=%s\npatch_sha256=%s\n' \
+              "$GITHUB_SHA" "$SOURCE_REVISION" "$SOURCE_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Run the revised original test three times with race detection
+        working-directory: ${{ runner.temp }}/api-completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/focused-started.txt"
+          set +e
+          go test -json -race -tags integration -count=3 -timeout=2m \
+            -run '^TestTurnSinkNamesTurnsAfterChildExits$' ./api \
+            > "$LOGS/focused.jsonl" 2> "$LOGS/focused.stderr"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/focused.exit"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/focused-ended.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$SOURCE_TREE"
+          python3 "$GITHUB_WORKSPACE/tools/api-completion-ci/check-focused.py" "$LOGS"
+      - name: Preserve focused evidence before the full gate
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: api-completion-focused-${{ github.run_id }}
+          path: api-completion-logs
+          if-no-files-found: error
+      - name: Run the ordinary full make gate on the same tree
+        working-directory: ${{ runner.temp }}/api-completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-started.txt"
+          set +e
+          make gate > "$LOGS/gate.log" 2>&1
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/gate.exit"
+          date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-ended.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$SOURCE_TREE"
+          printf '%s\n' "$(git write-tree)" > "$LOGS/post-gate-tree.txt"
+          test "$code" -eq 0
+          ./agentbus version > "$LOGS/built-version.txt"
+          sha256sum ./agentbus > "$LOGS/built-binary.sha256"
+      - name: Preserve final evidence including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: api-completion-final-${{ github.run_id }}
+          path: api-completion-logs
+          if-no-files-found: error

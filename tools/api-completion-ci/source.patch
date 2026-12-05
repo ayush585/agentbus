@@ -1,0 +1,62 @@
+diff --git a/api/turn_integration_test.go b/api/turn_integration_test.go
+index 27772fa..f70a2dc 100644
+--- a/api/turn_integration_test.go
++++ b/api/turn_integration_test.go
+@@ -46,7 +46,7 @@ func TestTurnSinkNamesTurnsAfterChildExits(t *testing.T) {
+ 		return run.Launch{Path: "/bin/sh", Args: []string{"-c", "exit 0"}}, nil
+ 	})
+ 	folder := t.TempDir()
+-	var ids []string
++	var turns []Started
+ 	for i := 0; i < 3; i++ {
+ 		sess := e.newSession(t, folder, false)
+ 		resp, body := do(t, e.req(t, "POST", "/api/v0/turns",
+@@ -58,24 +58,39 @@ func TestTurnSinkNamesTurnsAfterChildExits(t *testing.T) {
+ 		if err := json.Unmarshal([]byte(body), &out); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		ids = append(ids, out.Session)
++		turns = append(turns, out)
+ 	}
+-	for _, id := range ids {
+-		deadline := time.Now().Add(5 * time.Second)
++	// A created session is known and not open before its child starts too.
++	// Wait for each submitted turn's own terminal record, then check that
++	// its child really exited successfully before emitting the late event.
++	notify, cancel := e.store.Notify()
++	defer cancel()
++	for _, submitted := range turns {
++		deadline := time.NewTimer(5 * time.Second)
++		defer deadline.Stop()
+ 		for {
+-			if c, _ := e.store.Continuation(id); c.Known && !c.Open {
++			ended, err := e.store.TurnEnded(submitted.Turn)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if ended {
+ 				break
+ 			}
+-			if time.Now().After(deadline) {
+-				t.Fatalf("%s never closed", id)
++			select {
++			case <-notify:
++			case <-deadline.C:
++				t.Fatalf("turn %s never ended", submitted.Turn)
+ 			}
+-			time.Sleep(10 * time.Millisecond)
++		}
++		end, err := e.store.TurnEnd(submitted.Session, submitted.Turn)
++		if err != nil || !end.Closed || end.ExitCode == nil || *end.ExitCode != 0 || end.Stopped || end.Error != "" {
++			t.Fatalf("turn %s did not exit successfully: %+v, err=%v", submitted.Turn, end, err)
+ 		}
+ 	}
+ 	sink := e.eng.TurnSink(e.store)
+-	sink.Emit(event.Event{ID: "evt_late", Kind: event.TurnStarted, Time: time.Now(), Session: ids[0], Turn: "t1", Text: "late"})
++	sink.Emit(event.Event{ID: "evt_late", Kind: event.TurnStarted, Time: time.Now(), Session: turns[0].Session, Turn: "t1", Text: "late"})
+ 	sink.Emit(event.Event{ID: "evt_hand", Kind: event.TurnStarted, Time: time.Now(), Session: "byhand", Turn: "t1", Text: "hand"})
+-	for session, want := range map[string][2]string{ids[0]: {"codex", folder}, "byhand": {"", ""}} {
++	for session, want := range map[string][2]string{turns[0].Session: {"codex", folder}, "byhand": {"", ""}} {
+ 		recs, err := e.store.After(0, store.Filter{Session: session, Only: true}, 100)
+ 		if err != nil {
+ 			t.Fatal(err)
