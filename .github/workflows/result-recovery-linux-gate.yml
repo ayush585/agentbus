@@ -18,8 +18,8 @@ jobs:
     timeout-minutes: 120
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      EXPECTED_TREE: ff1f92a853e557d3b1ed73b2aabcaf06453fabf2
-      PATCH_SHA256: 5a1aff432aafbed82d0c39d65c92cc7b080f5f6ffe02df1baf2344de04ea428d
+      EXPECTED_TREE: 5f087a7cb33400e2b147e4f34c5958e2c90e8fac
+      PATCH_SHA256: 94ff86df189b58ffee9018fe2bdfa77d9c31760d11bb9263db9b40e9af30bf06
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       GATE_LOG_DIR: ${{ github.workspace }}/result-recovery-logs
@@ -66,11 +66,11 @@ jobs:
         run: |
           set -euo pipefail
           payload="$GITHUB_WORKSPACE/tools/result-recovery-ci/baseline.patch"
-          printf '%s  %s\n' bc09603478d248368f0e9e90e33b7650a7f857c107971ab6d92c9814a2c6d483 "$payload" | sha256sum -c -
+          printf '%s  %s\n' a2cc0098094ed49ebf90d7952a93e92f558472d93ebab34f2447f63281e8408c "$payload" | sha256sum -c -
           baseline="$RUNNER_TEMP/agentbus-result-recovery-recovery-baseline"
           git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
           git -C "$baseline" apply --index "$payload"
-          test "$(git -C "$baseline" write-tree)" = e14e47ff79c39fb56a0ab0b2ce94f86c7f823dbb
+          test "$(git -C "$baseline" write-tree)" = 3d94409fdc5c6fefedef07bef4862ba822f10cd1
           cd "$baseline"
           set +e
           go test -race -count=3 -timeout=3m -json -run '^TestCommittedResultRecovery$' ./queue 2>&1 | tee "$GATE_LOG_DIR/recovery-baseline.jsonl"
@@ -126,6 +126,15 @@ jobs:
         working-directory: ${{ runner.temp }}/agentbus-result-recovery-candidate
         shell: bash
         run: ./agentbus version | tee "$GATE_LOG_DIR/candidate-version.log"
+
+      - name: Preserve candidate failure before the full baseline
+        if: ${{ always() && steps.candidate.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: result-recovery-failed-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.GATE_LOG_DIR }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Base make gate on the same runner after a candidate failure
         id: baseline

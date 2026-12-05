@@ -1,9 +1,9 @@
 diff --git a/queue/result_recovery_test.go b/queue/result_recovery_test.go
 new file mode 100644
-index 0000000..e2f3f5d
+index 0000000..fb4faaf
 --- /dev/null
 +++ b/queue/result_recovery_test.go
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,265 @@
 +package queue
 +
 +import (
@@ -222,6 +222,11 @@ index 0000000..e2f3f5d
 +		}, nil, nil)
 +	if err != nil || id != "" || why != "new delivery refused" || policyCalls != 1 {
 +		t.Fatalf("new delivery bypassed policy: %q %q %v calls=%d", id, why, err, policyCalls)
++	}
++	// A session cannot have live done and every watches to the same target.
++	// Retire the original watch; its committed job stays for the final check.
++	if err := x.q.RemoveOn(DefaultTeam, x.on.ID); err != nil {
++		t.Fatal(err)
 +	}
 +	guardOn, err := x.q.RegisterWatchOn(DefaultTeam, OnTurnCompleted, OnFilter{Session: x.builder.Session},
 +		x.coord.Session, OnReportEvery, "", Maker{Session: x.coord.Session, Turn: x.coord.Turn}, nil, x.last())
