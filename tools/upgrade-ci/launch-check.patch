@@ -1,0 +1,222 @@
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index a7af751..be5ba05 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -75,6 +75,25 @@ step checks what AgentBus tells the agent, and `--real` checks what Claude Code
+ 
+ A run that ends early stops the turn it was waiting on before it stops `agentbus up`.
+ 
++To check a packaged upgrade, set the target version and name the source version:
++
++```sh
++AGENTBUS_VERSION=0.6.12 sh tools/launch-check.sh --upgrade-from=0.6.11
++```
++
++This uses the fake agent. It leaves work unapplied in a full Copy workspace, stops control and
++its runner, edits an existing project file and adds another by hand, installs the target, and
++restarts with the same data and project paths. It checks the running versions, Preview before
++and after the upgrade, Apply's file content, the person's edits, and a clean Preview after Apply.
++It retains the scratch folder and its evidence. A missing package fails; a Git tag is not a
++published package.
++
++For a candidate tarball and `checksums.txt`, set `AGENTBUS_RELEASE_URL=file:///tmp/dist`.
++`AGENTBUS_UPGRADE_FROM_URL` can separately name the source package directory. Record where both
++packages came from; a CI artifact is a candidate, even if its version names a release.
++Each run recreates the same source fixture before upgrading. This check does not exercise
++`update_files` during a turn or wait for blob collection; those need their own regressions.
++
+ To check a local build with install.sh, put a release tarball and its `checksums.txt` in a folder
+ and point install.sh at it:
+ 
+diff --git a/tools/launch-check.sh b/tools/launch-check.sh
+index 2df78b5..69a76ae 100755
+--- a/tools/launch-check.sh
++++ b/tools/launch-check.sh
+@@ -10,6 +10,10 @@
+ #                                      connected through the API (it prints a link and asks
+ #                                      for the code); without it a fake claude stands in
+ #   tools/launch-check.sh --keep       keep the scratch folder even when every step passes
++#   tools/launch-check.sh --upgrade-from=0.6.11
++#                                      install that version first, leave Copy work
++#                                      unapplied, then install AGENTBUS_VERSION and
++#                                      check Preview and Apply after a full restart
+ #
+ # Settings, all optional:
+ #   AGENTBUS_INSTALL_SH   install.sh to run: a URL or a path; GitHub main when unset
+@@ -18,6 +22,8 @@
+ #                         fails on any other (Homebrew's too)
+ #   AGENTBUS_RELEASE_URL  passed to install.sh, so it can install a local build:
+ #                         AGENTBUS_RELEASE_URL=file:///tmp/dist AGENTBUS_VERSION=0.6.10-local
++#   AGENTBUS_UPGRADE_FROM_URL  optional package directory for --upgrade-from;
++#                         absent means the published GitHub release, never a tag build
+ #
+ # Everything goes in one scratch folder: the install (install.sh), the data
+ # folder (its own AGENTBUS_HOME, never yours), the project folder and the
+@@ -45,6 +51,7 @@ install=script
+ real=no
+ keep=no
+ vm=
++upgrade_from=
+ for a do
+   shift
+   case "$a" in
+@@ -52,9 +59,11 @@ for a do
+     --install-sh) install=script ;;
+     --real) real=yes ;;
+     --keep) keep=yes ;;
++    --upgrade-from=*) upgrade_from=${a#--upgrade-from=}
++      [ -n "$upgrade_from" ] || { say "launch-check: --upgrade-from needs a version" >&2; exit 2; } ;;
+     --vm) vm=agentbus-dev; continue ;;
+     --vm=*) vm=${a#--vm=}; continue ;;
+-    -h | --help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
++    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+     *) say "launch-check: unknown flag $a (see --help)" >&2; exit 2 ;;
+   esac
+   set -- "$@" "$a"
+@@ -72,6 +81,7 @@ if [ -n "$vm" ]; then
+     "AGENTBUS_INSTALL_SH=${AGENTBUS_INSTALL_SH:-}" \
+     "AGENTBUS_VERSION=${AGENTBUS_VERSION:-}" \
+     "AGENTBUS_RELEASE_URL=${AGENTBUS_RELEASE_URL:-}" \
++    "AGENTBUS_UPGRADE_FROM_URL=${AGENTBUS_UPGRADE_FROM_URL:-}" \
+     sh -s -- "$@" < "$0"
+ fi
+ # limactl passes unset settings as empty ones; install.sh reads empty as unset
+@@ -79,6 +89,26 @@ fi
+ [ -n "${AGENTBUS_VERSION:-}" ] || unset AGENTBUS_VERSION
+ [ -n "${AGENTBUS_RELEASE_URL:-}" ] || unset AGENTBUS_RELEASE_URL
+ 
++# Recreate the source fixture each time: a previous candidate's data must
++# never become the baseline for the next. Both installs use the same paths.
++if [ -n "$upgrade_from" ]; then
++  [ "$install" = script ] && [ "$real" = no ] ||
++    { say "launch-check: --upgrade-from uses install.sh and the fake agent" >&2; exit 2; }
++  [ -n "${AGENTBUS_VERSION:-}" ] ||
++    { say "launch-check: --upgrade-from needs the target AGENTBUS_VERSION" >&2; exit 2; }
++  upgrade_to=$AGENTBUS_VERSION
++  upgrade_to_url=${AGENTBUS_RELEASE_URL:-}
++  AGENTBUS_VERSION=$upgrade_from
++  export AGENTBUS_VERSION
++  if [ -n "${AGENTBUS_UPGRADE_FROM_URL:-}" ]; then
++    AGENTBUS_RELEASE_URL=$AGENTBUS_UPGRADE_FROM_URL
++    export AGENTBUS_RELEASE_URL
++  else
++    unset AGENTBUS_RELEASE_URL
++  fi
++  keep=yes
++fi
++
+ for t in curl tar; do
+   command -v "$t" >/dev/null 2>&1 || { say "FAIL install: $t is needed"; exit 1; }
+ done
+@@ -303,6 +333,11 @@ claude_logged_in() {
+ }
+ 
+ step_session() {
++  if [ -n "$upgrade_from" ]; then
++    # A full copy survives restart without relying on an overlay mount.
++    api PATCH /api/v0/settings/permissions '{"isolation":"copy"}'
++    [ "$code" = 200 ] || { why="selecting full copy answered $code: $resp"; return 1; }
++  fi
+   echo "the project of the launch check" > "$proj/README.md"
+   new_session copy || return 1
+   copy_ws=$ws
+@@ -318,6 +353,76 @@ step_copy() {
+   [ ! -e "$proj/copy.txt" ] || { why="copy.txt reached the project before Apply"; return 1; }
+ }
+ 
++# Read the build from the running service, not just the executable on disk.
++upgrade_version() {
++  api GET /api/v0/version
++  [ "$code" = 200 ] && [ "$(field version)" = "${AGENTBUS_VERSION#v}" ] ||
++    { why="running build does not match $AGENTBUS_VERSION: $code $resp"; return 1; }
++  printf '%s\n' "$resp" > "$tmp/$1-version.json"
++  say "  $1 running build: $resp"
++}
++
++# The fixture changes one file: missing, extra or conflicted paths fail.
++upgrade_preview() {
++  api GET "/api/v0/workspaces/$copy_ws/changes?fresh=true"
++  printf '%s\n' "$resp" > "$tmp/$1-preview.json"
++  [ "$code" = 200 ] || { why="Preview answered $code: $resp"; return 1; }
++  paths=$(printf '%s' "$resp" | grep -o '"path": *"[^"]*"' | sed 's/^[^:]*: *"//; s/"$//')
++  [ "$paths" = copy.txt ] &&
++    printf '%s' "$resp" | grep -q '"unapplied": *true' &&
++    printf '%s' "$resp" | grep -q '"conflicts": *\[\]' ||
++    { why="Preview must show only copy.txt, unapplied, with no conflicts: $resp"; return 1; }
++}
++
++step_upgrade_prepare() {
++  upgrade_version source || return 1
++  upgrade_preview source || return 1
++  printf '%s\n' "$copy_ws" > "$tmp/workspace-id"
++  printf '%s\n' "$copy_turn" > "$tmp/unapplied-turn-id"
++}
++
++step_upgrade_stop() {
++  step_stop || return 1
++  cp "$tmp/up.log" "$tmp/source-up.log" || return 1
++  cp "$tmp/install.log" "$tmp/source-install.log" || return 1
++  # The person edits an existing file and adds a new one while both
++  # processes are stopped. Neither is an edit the agent asked to apply.
++  printf 'the person edited this by hand\n' > "$tmp/expected-readme"
++  printf 'the person added this by hand\n' > "$tmp/expected-handwritten"
++  cp "$tmp/expected-readme" "$proj/README.md" || return 1
++  cp "$tmp/expected-handwritten" "$proj/handwritten.txt" || return 1
++  [ ! -e "$proj/copy.txt" ] || { why="work was already applied before the upgrade"; return 1; }
++}
++
++step_upgrade_install() {
++  AGENTBUS_VERSION=$upgrade_to
++  export AGENTBUS_VERSION
++  if [ -n "$upgrade_to_url" ]; then
++    AGENTBUS_RELEASE_URL=$upgrade_to_url
++    export AGENTBUS_RELEASE_URL
++  else
++    unset AGENTBUS_RELEASE_URL
++  fi
++  step_install
++}
++
++step_upgrade_preview() {
++  upgrade_version target || return 1
++  # No new agent turn recreates the copy after the restart.
++  [ ! -e "$proj/copy.txt" ] || { why="upgrade applied work without Apply"; return 1; }
++  upgrade_preview target
++}
++
++step_upgrade_verify() {
++  cmp -s "$tmp/expected-readme" "$proj/README.md" &&
++    cmp -s "$tmp/expected-handwritten" "$proj/handwritten.txt" ||
++    { why="Apply changed the person's hand edits"; return 1; }
++  api GET "/api/v0/workspaces/$copy_ws/changes?fresh=true"
++  printf '%s\n' "$resp" > "$tmp/applied-preview.json"
++  [ "$code" = 200 ] && printf '%s' "$resp" | grep -q '"unapplied": *false' ||
++    { why="Preview still shows unapplied work after Apply: $code $resp"; return 1; }
++}
++
+ step_sandbox() {
+   new_session sandbox || return 1
+   # First a Sandbox turn under the default rules, which allow edits: it must
+@@ -365,6 +470,9 @@ step_apply() {
+   done
+   [ "$code" = 200 ] || { why="no apply outcome in 60s"; return 1; }
+   [ "$(field kind)" = workspace.applied ] && [ "$(field result)" = applied ] || { why="the apply did not apply: $resp"; return 1; }
++  if [ -n "$upgrade_from" ]; then
++    printf '%s\n' "$resp" > "$tmp/upgrade-apply.json"
++  fi
+   [ -f "$proj/copy.txt" ] || { why="the apply ran, and the project has no copy.txt"; return 1; }
+   if [ "$real" = no ]; then
+     [ "$(cat "$proj/copy.txt")" = "written by the launch check" ] || { why="copy.txt in the project does not hold what the turn wrote"; return 1; }
+@@ -411,7 +519,11 @@ trap 'step_stop >/dev/null 2>&1' EXIT
+ trap 'exit 130' INT TERM
+ 
+ failed=
+-for s in install up agents session copy sandbox review apply; do
++steps="install up agents session copy sandbox review apply"
++if [ -n "$upgrade_from" ]; then
++  steps="install up agents session copy upgrade_prepare upgrade_stop upgrade_install up upgrade_preview apply upgrade_verify"
++fi
++for s in $steps; do
+   if [ -n "$failed" ]; then
+     say "FAIL $s: not run, since $failed failed"
+     continue

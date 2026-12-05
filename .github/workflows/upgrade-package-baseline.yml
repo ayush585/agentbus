@@ -1,0 +1,164 @@
+name: Copy workspace package upgrade baseline
+
+on:
+  push:
+    branches: [codex/upgrade-package-baseline]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: upgrade-package-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    if: github.repository == 'ayush585/agentbus'
+    # This host permits the release's normal unprivileged user namespaces.
+    # Do not disable the Ubuntu 24.04 AppArmor restriction to make a test pass.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      CHECK_TREE: e51caa5850967da014c7cb8bb1fa2de587d1cdbd
+      PATCH_SHA256: 9200915bef25c36117e05bb7197bcb51197d7a345f28f280258a93ec4701899d
+      SOURCE_SHA: ab80ec540b824bf52d40cd27fa7f92665d9e2a5c
+      SOURCE_ARTIFACT: '15891885063'
+      SOURCE_DIGEST: 1ad966ab9aecb84421b0f0b124aa634e898dffd321cb4c48015e1e7c42a58a1d
+      COCKPIT_SHA: 540502be81c88d9c0fd21723a214b8a1dc26b559
+      TARGET_VERSION: 0.6.12-baseline-d9fe2e4
+      EVIDENCE: ${{ github.workspace }}/upgrade-evidence
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+
+      - name: Pin the source package and check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE" "$RUNNER_TEMP/source-artifact"
+          gh api "repos/StaysUp/agentbus/actions/artifacts/$SOURCE_ARTIFACT" > "$EVIDENCE/source-artifact.json"
+          jq -e --arg sha "$SOURCE_SHA" --arg digest "sha256:$SOURCE_DIGEST" \
+            '.expired == false and .workflow_run.id == 47423630157 and .workflow_run.head_sha == $sha and .digest == $digest' \
+            "$EVIDENCE/source-artifact.json"
+          gh api "repos/StaysUp/agentbus/actions/artifacts/$SOURCE_ARTIFACT/zip" > "$RUNNER_TEMP/source-artifact.zip"
+          printf '%s  %s\n' "$SOURCE_DIGEST" "$RUNNER_TEMP/source-artifact.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/source-artifact.zip" -d "$RUNNER_TEMP/source-artifact"
+          (cd "$RUNNER_TEMP/source-artifact/release" && sha256sum --check --strict checksums.txt) |
+            tee "$EVIDENCE/source-checksums.log"
+          cp "$RUNNER_TEMP/source-artifact/release/checksums.txt" "$EVIDENCE/source-checksums.txt"
+          patch="$GITHUB_WORKSPACE/tools/upgrade-ci/launch-check.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/upgrade-check" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/upgrade-check" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/upgrade-check" write-tree)" = "$CHECK_TREE"
+          git -C "$RUNNER_TEMP/upgrade-check" diff --exit-code
+          {
+            printf 'carrier=%s\nbase=%s\ncheck_tree=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$CHECK_TREE"
+            printf 'source=unpublished official v0.6.11 CI candidate\nsource_commit=%s\n' "$SOURCE_SHA"
+            printf 'source_artifact=%s\nsource_artifact_sha256=%s\n' "$SOURCE_ARTIFACT" "$SOURCE_DIGEST"
+            printf 'target=packaged current-main baseline; fixes #211/#248 pending\n'
+            printf 'target_version=%s\ncockpit_commit=%s\n' "$TARGET_VERSION" "$COCKPIT_SHA"
+            uname -a
+            go version
+            node --version
+          } | tee "$EVIDENCE/provenance.log"
+
+      - name: Package the current-main baseline
+        working-directory: ${{ runner.temp }}/upgrade-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reuse the official, checksum-verified tools only when the compiled
+          # lock is byte-identical. This avoids a different tools build.
+          git show "$SOURCE_SHA:wall/tools.lock" > "$RUNNER_TEMP/source-tools.lock"
+          cmp "$RUNNER_TEMP/source-tools.lock" wall/tools.lock
+          stage="$RUNNER_TEMP/target-stage"
+          mkdir -p "$stage" "$RUNNER_TEMP/target-release"
+          tar -xzf "$RUNNER_TEMP/source-artifact/release/agentbus_0.6.11_linux_amd64.tar.gz" -C "$stage"
+          "$stage/agentbus" version | tee "$EVIDENCE/source-binary-version.log"
+          grep -F "agentbus 0.6.11 " "$EVIDENCE/source-binary-version.log"
+          grep -F "$SOURCE_SHA" "$EVIDENCE/source-binary-version.log"
+          bundle=$(awk '$1 == "bundle" { print $2 }' wall/tools.lock)
+          want=$(awk '$1 == "linux_amd64" { print $2 }' wall/tools.lock)
+          test "$(go run ./tools/toolsum "$stage/libexec/agentbus-tools/$bundle")" = "$want"
+          git clone --quiet --depth 1 --branch v0.6.11 https://github.com/StaysUp/agentbus-cockpit.git "$RUNNER_TEMP/cockpit"
+          test "$(git -C "$RUNNER_TEMP/cockpit" rev-parse HEAD)" = "$COCKPIT_SHA"
+          (cd "$RUNNER_TEMP/cockpit" && npm ci --no-audit --no-fund && npm run build) 2>&1 |
+            tee "$EVIDENCE/cockpit-build.log"
+          sh tools/pack-cockpit.sh --from "$RUNNER_TEMP/cockpit/dist"
+          go build -trimpath -ldflags "-s -w -X main.version=$TARGET_VERSION -X main.commit=$BASE_SHA" -o "$stage/agentbus" ./cmd/agentbus
+          cp LICENSE README.md THIRD_PARTY.md "$stage/"
+          cp packaging/apparmor/agentbus "$stage/packaging/apparmor/agentbus"
+          "$stage/agentbus" version | tee "$EVIDENCE/target-binary-version.log"
+          archive="agentbus_${TARGET_VERSION}_linux_amd64.tar.gz"
+          tar -czf "$RUNNER_TEMP/target-release/$archive" -C "$stage" \
+            agentbus LICENSE README.md THIRD_PARTY.md packaging/apparmor/agentbus libexec/agentbus-tools
+          (cd "$RUNNER_TEMP/target-release" && sha256sum "$archive" > checksums.txt)
+          cp "$RUNNER_TEMP/target-release/checksums.txt" "$EVIDENCE/target-checksums.txt"
+          tar -tzf "$RUNNER_TEMP/target-release/$archive" > "$EVIDENCE/target-archive-files.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$CHECK_TREE"
+
+      - name: Upgrade unapplied Copy work with hand edits
+        working-directory: ${{ runner.temp }}/upgrade-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Everything installed and created by launch-check stays under this
+          # scratch directory. Both old processes stop before the replacement.
+          mkdir -p "$RUNNER_TEMP/upgrade-scratch"
+          set +e
+          TMPDIR="$RUNNER_TEMP/upgrade-scratch" \
+            AGENTBUS_INSTALL_SH="$PWD/install.sh" \
+            AGENTBUS_UPGRADE_FROM_URL="file://$RUNNER_TEMP/source-artifact/release" \
+            AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/target-release" \
+            AGENTBUS_VERSION="$TARGET_VERSION" \
+            sh tools/launch-check.sh --upgrade-from=0.6.11 2>&1 | tee "$EVIDENCE/launch-check.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/exit-code.txt"
+          # Upload only the deterministic fixture's observations. No token,
+          # authorization header file, settings database or full home directory.
+          for scratch in "$RUNNER_TEMP/upgrade-scratch"/agentbus-launch.*; do
+            [ -d "$scratch" ] || continue
+            mkdir -p "$EVIDENCE/observations" "$EVIDENCE/project"
+            for name in source-version.json target-version.json source-preview.json target-preview.json \
+                applied-preview.json upgrade-apply.json workspace-id unapplied-turn-id \
+                source-up.log source-install.log up.log install.log curl.log; do
+              [ ! -f "$scratch/$name" ] || cp "$scratch/$name" "$EVIDENCE/observations/"
+            done
+            for name in README.md handwritten.txt copy.txt; do
+              [ ! -f "$scratch/project/$name" ] || cp "$scratch/project/$name" "$EVIDENCE/project/"
+            done
+          done
+          {
+            echo 'Official unpublished v0.6.11 CI package → packaged d9fe2e4 baseline.'
+            echo 'This is a baseline, not certification of the pending #211/#248 fixes.'
+            printf 'Launch upgrade check exit code: **%s**.\n' "$status"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Preserve observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: copy-upgrade-baseline-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          retention-days: 14
+          if-no-files-found: warn
