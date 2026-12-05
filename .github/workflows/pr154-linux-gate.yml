@@ -22,7 +22,7 @@ jobs:
       PATCH_SHA256: b841b2d1bb4530c3c21d9cf0216a7cd22b13e047a9296cf4ac259a2107ba7cb5
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
-      GATE_LOG_DIR: ${{ runner.temp }}/pr154-gate-logs
+      GATE_LOG_DIR: ${{ github.workspace }}/pr154-gate-logs
     steps:
       # Same checkout and Go setup pins as upstream's CI.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -118,7 +118,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pr154-linux-gate-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pr154-gate-logs
+          path: ${{ env.GATE_LOG_DIR }}
           if-no-files-found: warn
           retention-days: 14
 
