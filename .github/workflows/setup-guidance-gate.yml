@@ -21,8 +21,8 @@ jobs:
     timeout-minutes: 100
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      EXPECTED_TREE: 05bc9348dcd10dac0b718f240b52fefe522343f9
-      PATCH_SHA256: fdc6b11f1fac30d33d159ac56b9eb6c9dda13965386bc0b719c2c4db15782bbe
+      EXPECTED_TREE: 4b8def65afa20a8a8cae87ba9435fbc7614a95b3
+      PATCH_SHA256: 24b2747ed796d487bda541a363a3658ba34421022c98789f3c8656f49d7fede7
       CGO_ENABLED: '1'
       GOTOOLCHAIN: local
       EVIDENCE: ${{ github.workspace }}/setup-guidance-evidence
@@ -55,6 +55,7 @@ jobs:
             git -C "$checkout" diff --exit-code
           done
           cp "$payload/setup_contract_baseline_test.go.txt" "$baseline/api/setup_contract_baseline_test.go"
+          cp "$payload/harness_schema_baseline_test.go.txt" "$baseline/api/harness_schema_baseline_test.go"
           cp "$payload/setup_contract_baseline_test.go.txt" "$demo/api/setup_contract_baseline_test.go"
           cp "$payload/setup_demo_integration_test.go.txt" "$demo/cmd/agentbus/setup_demo_integration_test.go"
           test -z "$(gofmt -l "$baseline/api/setup_contract_baseline_test.go" "$demo/cmd/agentbus/setup_demo_integration_test.go")"
@@ -73,12 +74,14 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          go test -race -tags integration -timeout 3m -count=1 -v -run '^TestHarnessSetupPublicContract$' ./api 2>&1 | tee "$EVIDENCE/baseline.log"
+          go test -race -tags integration -timeout 3m -count=1 -v -run '^Test(HarnessSetupPublicContract|HarnessWholeResponseSchemaBaseline)$' ./api 2>&1 | tee "$EVIDENCE/baseline.log"
           status=${PIPESTATUS[0]}
           set -e
           printf '%s\n' "$status" > "$EVIDENCE/baseline-exit-code.txt"
           test "$status" -eq 1
           grep -q 'SETUP_METADATA_MISSING: claude' "$EVIDENCE/baseline.log"
+          grep -q 'Value is not nullable' "$EVIDENCE/baseline.log"
+          grep -q -- '--- FAIL: TestHarnessWholeResponseSchemaBaseline' "$EVIDENCE/baseline.log"
           if grep -q 'WARNING: DATA RACE' "$EVIDENCE/baseline.log"; then exit 1; fi
 
       - name: Focused core and separate runner checks three times

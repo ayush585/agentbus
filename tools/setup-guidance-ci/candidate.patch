@@ -68,10 +68,19 @@ index bbe0085..31c55fd 100644
  	writeJSON(w, http.StatusOK, HarnessList{list})
  }
 diff --git a/api/harnesses_test.go b/api/harnesses_test.go
-index 88e8397..7045ad4 100644
+index 88e8397..055d786 100644
 --- a/api/harnesses_test.go
 +++ b/api/harnesses_test.go
-@@ -8,6 +8,51 @@ import (
+@@ -2,12 +2,92 @@ package api
+ 
+ import (
+ 	"encoding/json"
++	"slices"
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/getkin/kin-openapi/openapi3"
++
  	"github.com/staysup/agentbus/harness"
  )
  
@@ -79,9 +88,41 @@ index 88e8397..7045ad4 100644
 +// guesses which machine has installed or logged into it.
 +func TestHarnessesSetupWithoutRunners(t *testing.T) {
 +	e := newEnv(t)
-+	raw := check(t, loadSpec(t), e, "GET", "/api/v0/harnesses", "", true, 200)
++	resp, raw := do(t, e.req(t, "GET", "/api/v0/harnesses", nil))
++	if resp.StatusCode != 200 {
++		t.Fatalf("%d %s", resp.StatusCode, raw)
++	}
++	// Validate the new setup contract on the wire. Whole-response schema
++	// validation also covers unrelated fields outside this addition.
++	doc := loadSpec(t)
++	harnessSchema := doc.Components.Schemas["Harness"].Value
++	setup := harnessSchema.Properties["setup"]
++	if setup == nil || setup.Value == nil || !slices.Contains(harnessSchema.Required, "setup") {
++		t.Fatal("Harness must require its setup schema")
++	}
++	var wire struct {
++		Harnesses []struct {
++			Name  string
++			Setup json.RawMessage
++		}
++	}
++	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
++		t.Fatal(err)
++	}
++	if len(wire.Harnesses) != len(harness.All())+len(harness.Planned()) {
++		t.Fatal("response must include every registered and planned harness")
++	}
++	for _, h := range wire.Harnesses {
++		var value any
++		if err := json.Unmarshal(h.Setup, &value); err != nil {
++			t.Fatalf("%s: missing or invalid setup", h.Name)
++		}
++		if err := setup.Value.VisitJSON(value, openapi3.EnableJSONSchema2020()); err != nil {
++			t.Errorf("%s setup does not match its schema: %v", h.Name, err)
++		}
++	}
 +	var list HarnessList
-+	if err := json.Unmarshal(raw, &list); err != nil {
++	if err := json.Unmarshal([]byte(raw), &list); err != nil {
 +		t.Fatal(err)
 +	}
 +	for _, got := range list.Harnesses {

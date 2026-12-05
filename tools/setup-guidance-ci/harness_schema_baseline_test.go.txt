@@ -1,0 +1,10 @@
+package api
+
+import "testing"
+
+// Private diagnostic: this uses only unchanged API test helpers, so the
+// exact same file runs on d9fe2e4 and the setup metadata prototype.
+func TestHarnessWholeResponseSchemaBaseline(t *testing.T) {
+	e := newEnv(t)
+	check(t, loadSpec(t), e, "GET", "/api/v0/harnesses", "", true, 200)
+}
