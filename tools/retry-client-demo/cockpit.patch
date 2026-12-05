@@ -44,7 +44,7 @@ index 0000000000000000000000000000000000000000..604d6140d94a7bade873e52f9c24cdf3
 +  }
 +});
 diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
-index 5d331b19f24395d40b8ee26910ac92a08c2759b3..c3dce3bf88f22d26911e0b0478c5911cfde09d7a 100644
+index 5d331b19f24395d40b8ee26910ac92a08c2759b3..65144ad72965e06fe485edc4c527907a2c8166cc 100644
 --- a/src/components/ConvoColumn.tsx
 +++ b/src/components/ConvoColumn.tsx
 @@ -3,7 +3,8 @@ import { ArrowDown } from 'lucide-react';
@@ -92,7 +92,16 @@ index 5d331b19f24395d40b8ee26910ac92a08c2759b3..c3dce3bf88f22d26911e0b0478c5911c
                ? STATE.sending
                : p.state === 'queued'
                  ? p.ahead
-@@ -1302,6 +1308,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+@@ -1273,6 +1279,8 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+                 {ti > 0 && <div className="tsep" />}
+                 <div
+                   className={`tb pick ${mark}`}
++                  data-turn-id={turn.id}
++                  data-turn-state={turn.state}
+                   ref={(el) => {
+                     if (el) turnEls.current.set(turn.id, el);
+                     else turnEls.current.delete(turn.id);
+@@ -1302,6 +1310,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
                      )}
                    </div>
                    <OriginLine turn={turn} agents={agents} onOpenSession={onOpenSession} />
@@ -102,7 +111,7 @@ index 5d331b19f24395d40b8ee26910ac92a08c2759b3..c3dce3bf88f22d26911e0b0478c5911c
                        {turn.prompt}
 diff --git a/src/components/RetryLine.tsx b/src/components/RetryLine.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3c4cecf2891cd10a6e18cf7291269e5566156f1
+index 0000000000000000000000000000000000000000..27952422b5ced9cbc9cda040fc31be46c1a325df
 --- /dev/null
 +++ b/src/components/RetryLine.tsx
 @@ -0,0 +1,25 @@
@@ -118,7 +127,7 @@ index 0000000000000000000000000000000000000000..d3c4cecf2891cd10a6e18cf7291269e5
 +}) {
 +  const at = (time: string) => (
 +    <time dateTime={time} title={new Date(time).toISOString()}>
-+      {new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' })}
++      {new Date(time).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short' })}
 +    </time>
 +  );
 +  return (

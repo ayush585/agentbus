@@ -7,6 +7,7 @@ import functools
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -111,12 +112,7 @@ for build in ("main", "patched"):
                     elif phase == "waiting":
                         selector = ".tb.pending.queued"
                     else:
-                        selector = ".tb.pick"
-                        pw("run-code", "async page => { await page.waitForFunction(() => document.querySelectorAll('.tb.pick').length === 3); }",
-                            save=phase + "-turn-count.txt")
-                        # Main has no dedicated retry state line. Capture the
-                        # actual conversation after its normal event update.
-                        time.sleep(3)
+                        selector = f'[data-turn-id="{observation["turn"]["id"]}"][data-turn-state="{phase}"]'
                     pw("run-code", "async page => { await page.locator('#demo-caption').evaluate((el,text) => {el.textContent=text;}, "
                        + json.dumps(caption + " | API: " + observation["turn"]["state"]) + "); }")
                     # Observe what the actual client rendered. No refresh at
@@ -170,7 +166,13 @@ for build in ("main", "patched"):
         assert turns[0]["retry"]["try"] == 1
         assert turns[0]["retry"]["first_turn"] == phases["waiting"]["failed_turn"]
         from datetime import datetime
-        stamp = lambda v: datetime.fromisoformat(v.replace("Z", "+00:00"))
+        # Go writes RFC3339Nano; keep all nine digits on Python 3.10 too.
+        def stamp(v):
+            match = re.fullmatch(r"(.*T\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", v)
+            assert match, v
+            seconds, fraction, zone = match.groups()
+            whole = datetime.fromisoformat(seconds + ("+00:00" if zone == "Z" else zone))
+            return int(whole.timestamp()) * 1_000_000_000 + int((fraction or "").ljust(9, "0"))
         due = stamp(turns[0]["retry"]["not_before"])
         assert stamp(phases["waiting"]["captured_at"]) < due <= stamp(turns[1]["started"])
         assert stamp(turns[1]["started"]) <= stamp(turns[2]["ended"])

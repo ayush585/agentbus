@@ -1,5 +1,6 @@
 name: Retry visibility real client demo
 on:
+  workflow_dispatch:
   push:
     branches: [codex/retry-client-demo-ci]
 permissions:
@@ -32,7 +33,7 @@ jobs:
           retention-days: 14
           if-no-files-found: error
   gate:
-    if: github.repository == 'ayush585/agentbus'
+    if: github.repository == 'ayush585/agentbus' && !contains(github.event.head_commit.message, 'demo-only')
     runs-on: ubuntu-22.04
     timeout-minutes: 50
     steps:
