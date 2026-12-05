@@ -141,7 +141,10 @@ jobs:
             for name in source-version.json target-version.json source-preview.json target-preview.json \
                 applied-preview.json upgrade-apply.json workspace-id unapplied-turn-id \
                 source-up.log source-install.log up.log install.log curl.log; do
-              [ ! -f "$scratch/$name" ] || cp "$scratch/$name" "$EVIDENCE/observations/"
+              [ -f "$scratch/$name" ] || continue
+              # up prints a short-lived cockpit sign-in link. Keep the process
+              # log, but never preserve that link's credential in the artifact.
+              sed -E 's/([?&]t=)[[:xdigit:]]+/\1[redacted]/g' "$scratch/$name" > "$EVIDENCE/observations/$name"
             done
             for name in README.md handwritten.txt copy.txt; do
               [ ! -f "$scratch/project/$name" ] || cp "$scratch/project/$name" "$EVIDENCE/project/"
