@@ -43,8 +43,10 @@ subprocess.run(
     check=True,
 )
 assert (root / "carrier.txt").read_text().strip() == carrier
-result = json.loads((root / "paired-results.json").read_text())
+result_path = root / "paired-results.json"
+result = json.loads(result_path.read_text()) if result_path.exists() else None
 groups = ("main", "candidate") if track == "warnings" else ("main-api", "candidate-api", "main", "candidate")
+raw = {}
 for stem in groups:
     lines = (root / f"{stem}.jsonl").read_text().splitlines()
     events = [json.loads(line) for line in lines]
@@ -54,6 +56,8 @@ for stem in groups:
     print(output, end="", flush=True)
     print(stderr, end="", flush=True)
     print(f"RAW GO OUTPUT END {track} {stem}", flush=True)
+    raw[stem] = events, output, stderr
+for stem, (events, output, stderr) in raw.items():
     for text in (output, stderr):
         for bad in ("WARNING: DATA RACE", "race detected during execution", "panic:", "fatal error:", "[build failed]", "test timed out"):
             assert bad not in text, (stem, bad)
@@ -71,8 +75,18 @@ for stem in groups:
     for line in output.splitlines():
         if re.search(r"_test\.go:\d+: ", line):
             if "-evidence: " not in line:
+                # These exact startup messages were observed in the first
+                # audit. Do not exempt arbitrary server/runner log lines.
+                startup = (
+                    r"xprocess_integration_test\.go:286: \[server\] agentbus: \d{4}/\d\d/\d\d \d\d:\d\d:\d\d listening on http://127\.0\.0\.1:\d+, data folder /tmp/",
+                    r"copy_xprocess_integration_test\.go:59: \[runner:[^]]+\] agentbus: \d{4}/\d\d/\d\d \d\d:\d\d:\d\d Copy is on the slow path: each session gets a full copy of its folder, not an overlay; AppArmor \(Ubuntu 24\.04\)",
+                    r"copy_xprocess_integration_test\.go:59: \[runner:[^]]+\] agentbus: \d{4}/\d\d/\d\d \d\d:\d\d:\d\d runner ready, taking jobs from http://127\.0\.0\.1:\d+$",
+                )
+                if any(re.search(pattern, line) for pattern in startup):
+                    continue
                 assert line in assertion_lines, (stem, "unexpected helper/test output", line)
     expected_exit = 0 if stem.startswith("candidate") else 1
     assert int((root / f"{stem}-exit.txt").read_text()) == expected_exit
     print(f"PASS RAW AUDIT {track} {stem}: exactly {expected} intended assertions; no unrelated diagnostic or skip", flush=True)
+assert result is not None, "the paired classifier did not produce a successful result"
 print("VERIFIED PAIRED RESULTS", json.dumps(result), flush=True)
