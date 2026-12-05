@@ -9,6 +9,15 @@ import sys
 root = pathlib.Path(sys.argv[1])
 test = "TestXProcCloseStopsRetry"
 modes = ("left_open", "close_restart", "failed_close", "retry_active")
+
+
+def timestamp(value):
+    # Go emits RFC3339Nano; Ubuntu 22.04's Python 3.10 accepts only
+    # millisecond/microsecond fractions. This comparison spans 24 hours.
+    value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 raw = {}
 for variant in ("main", "candidate"):
     events = [
@@ -56,8 +65,8 @@ for variant, (events, stderr) in raw.items():
             assert o["binary_version"] == version, (variant, o)
             if o["phase"] == "after_restart":
                 assert o["fixture_clock_skew_ms"] == 172800000, o
-                now = datetime.datetime.fromisoformat(o["fixture_queue_now"].replace("Z", "+00:00"))
-                due = datetime.datetime.fromisoformat(o["fixture_due"].replace("Z", "+00:00"))
+                now = timestamp(o["fixture_queue_now"])
+                due = timestamp(o["fixture_due"])
                 assert now > due, o
             t = o["turn"]
             if o["phase"] == "waiting":
