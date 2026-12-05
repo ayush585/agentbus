@@ -1,0 +1,630 @@
+diff --git a/api/harnesses_restart_integration_test.go b/api/harnesses_restart_integration_test.go
+new file mode 100644
+index 0000000..04c903c
+--- /dev/null
++++ b/api/harnesses_restart_integration_test.go
+@@ -0,0 +1,280 @@
++//go:build integration
++
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/jobs"
++)
++
++// GET /api/v0/harnesses waits for a runner's probe after the runner restarts,
++// as it does on first startup (#222). A runner that restarts with its saved
++// identity checks it (generation 0), then, before its harness probe ends,
++// sends a full report of what it knows: no CLIs, not probed (runner.Enroll,
++// beat(ctx, false)). Before the fix control kept that report reported, and
++// the GET answered at once that codex was not found.
++
++const (
++	machineA = "con_0123456789abcdef"
++	machineB = "con_fedcba9876543210"
++	// pendingWindow is how long a GET is watched while a probe is held back.
++	// The clock is frozen, so HarnessReportWait never runs out: a GET that
++	// waits can only answer once a report comes, and one that answers in the
++	// window did not wait.
++	pendingWindow = 1500 * time.Millisecond
++	// releaseWait bounds the wait for the answer once the probe is sent.
++	releaseWait = 10 * time.Second
++	// codexInstalled is a probe's CLI rows on a machine with codex signed in.
++	codexInstalled = `[{"name":"claude","installed":false},{"name":"codex","installed":true,"version":"0.130.0","login":"yes"}]`
++)
++
++// runnerProtocol is the protocol a runner of this build speaks.
++var runnerProtocol = fmt.Sprint(jobs.ProtocolVersion)
++
++// restartEnv is the jobs fixture on a clock that does not move, for the queue
++// and the API both.
++func restartEnv(t *testing.T) *env {
++	t.Helper()
++	at := time.Now()
++	now := func() time.Time { return at }
++	e := newJobsEnvAt(t, now)
++	e.api.cfg.Now = now
++	return e
++}
++
++// enrollOn registers a runner on machine as runner.Enroll does, with the caps
++// it knows before any probe.
++func enrollOn(t *testing.T, e *env, name, machine string) jobs.Enrolled {
++	t.Helper()
++	r := e.req(t, "POST", "/api/v0/runner/register", strings.NewReader(
++		`{"name":"`+name+`","labels":["agentbus"],"protocol":`+runnerProtocol+`,"capabilities":`+capsOn(machine, "")+`}`))
++	r.Header.Set("Authorization", "Bearer "+enrollTok)
++	resp, raw := do(t, r)
++	var run jobs.Enrolled
++	if resp.StatusCode != http.StatusCreated || json.Unmarshal([]byte(raw), &run) != nil || run.Token == "" {
++		t.Fatalf("register %s: %d %s", name, resp.StatusCode, raw)
++	}
++	return run
++}
++
++// capsOn is a runner's caps on machine as runner/caps.go builds them; clis ""
++// leaves the CLIs out, as a report sent before the harness probe ends does.
++func capsOn(machine, clis string) string {
++	c := `{"os":"linux","arch":"amd64","connector":"` + machine + `","inventory":{"folder_jobs":{"total":4},"cpus":8}`
++	if clis != "" {
++		c += `,"clis":` + clis
++	}
++	return c + `}`
++}
++
++// heartbeat sends body as tok's heartbeat and wants 200.
++func heartbeat(t *testing.T, e *env, tok, what, body string) jobs.RunnerBeatReply {
++	t.Helper()
++	r := e.req(t, "POST", "/api/v0/runner/heartbeat", strings.NewReader(body))
++	r.Header.Set("Authorization", "Bearer "+tok)
++	resp, raw := do(t, r)
++	var rep jobs.RunnerBeatReply
++	if resp.StatusCode != http.StatusOK || json.Unmarshal([]byte(raw), &rep) != nil {
++		t.Fatalf("%s: %d %s", what, resp.StatusCode, raw)
++	}
++	return rep
++}
++
++// probedReport is the full report a runner sends when its probe ends.
++func probedReport(t *testing.T, e *env, run jobs.Enrolled, gen int64, machine string) {
++	t.Helper()
++	heartbeat(t, e, run.Token, fmt.Sprintf("probed report gen %d", gen),
++		fmt.Sprintf(`{"labels":["agentbus"],"protocol":%s,"generation":%d,"probed":true,"capabilities":%s}`, runnerProtocol, gen, capsOn(machine, codexInstalled)))
++}
++
++// unprobedReport is the full report sent before the probe ends: no CLIs.
++func unprobedReport(t *testing.T, e *env, run jobs.Enrolled, gen int64, machine string) {
++	t.Helper()
++	heartbeat(t, e, run.Token, fmt.Sprintf("unprobed report gen %d", gen),
++		fmt.Sprintf(`{"labels":["agentbus"],"protocol":%s,"generation":%d,"capabilities":%s}`, runnerProtocol, gen, capsOn(machine, "")))
++}
++
++// restartRunner is what runner.Enroll sends for a saved identity: the
++// identity check (generation 0), then the report of a process that has
++// probed nothing, one generation past control's. It returns that generation.
++func restartRunner(t *testing.T, e *env, run jobs.Enrolled, machine string) int64 {
++	t.Helper()
++	rep := heartbeat(t, e, run.Token, "identity check", `{"labels":["agentbus"],"protocol":`+runnerProtocol+`}`)
++	gen := rep.Generation + 1
++	unprobedReport(t, e, run, gen, machine)
++	return gen
++}
++
++type harnessesAnswer struct {
++	code int
++	raw  string
++	took time.Duration
++}
++
++// getHarnesses sends GET /api/v0/harnesses from a goroutine; the request ends
++// when the test does, so a GET still waiting never holds the server open.
++func getHarnesses(t *testing.T, e *env) <-chan harnessesAnswer {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	req, err := http.NewRequestWithContext(ctx, "GET", e.srv.URL+"/api/v0/harnesses", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+token)
++	ch := make(chan harnessesAnswer, 1)
++	go func() {
++		start := time.Now()
++		resp, err := http.DefaultClient.Do(req)
++		if err != nil {
++			ch <- harnessesAnswer{raw: err.Error(), took: time.Since(start)}
++			return
++		}
++		defer resp.Body.Close()
++		b, _ := io.ReadAll(resp.Body)
++		ch <- harnessesAnswer{code: resp.StatusCode, raw: string(b), took: time.Since(start)}
++	}()
++	return ch
++}
++
++func within(ch <-chan harnessesAnswer, d time.Duration) (harnessesAnswer, bool) {
++	select {
++	case a := <-ch:
++		return a, true
++	case <-time.After(d):
++		return harnessesAnswer{}, false
++	}
++}
++
++// codexOf is the codex entry of an answer, as sent, and as read.
++func codexOf(t *testing.T, a harnessesAnswer) (string, Harness) {
++	t.Helper()
++	var list struct {
++		Harnesses []json.RawMessage `json:"harnesses"`
++	}
++	if a.code != http.StatusOK || json.Unmarshal([]byte(a.raw), &list) != nil {
++		t.Fatalf("GET /api/v0/harnesses: %d %s", a.code, a.raw)
++	}
++	for _, raw := range list.Harnesses {
++		var h Harness
++		if err := json.Unmarshal(raw, &h); err != nil {
++			t.Fatal(err)
++		}
++		if h.Name == "codex" {
++			return string(raw), h
++		}
++	}
++	t.Fatalf("no codex in %s", a.raw)
++	return "", Harness{}
++}
++
++// foundOn is each runner of h as name(found=bool), space separated.
++func foundOn(h Harness) string {
++	var out []string
++	for _, r := range h.Runners {
++		out = append(out, fmt.Sprintf("%s(found=%t)", r.Name, r.Found))
++	}
++	return strings.Join(out, " ")
++}
++
++// The control for first startup: a runner that has enrolled and sent the
++// report it makes before its probe ends has not reported, and the GET waits
++// for its probe, then finds codex.
++func TestHarnessesWaitForFirstProbe(t *testing.T) {
++	e := restartEnv(t)
++	a := enrollOn(t, e, "alpha", machineA)
++	unprobedReport(t, e, a, 1, machineA) // the wall probe's report, before the harness probe
++
++	ch := getHarnesses(t, e)
++	if got, early := within(ch, pendingWindow); early {
++		raw, _ := codexOf(t, got)
++		t.Errorf("first startup: GET /api/v0/harnesses answered %d in %s with the probe pending, codex %s; want it to wait", got.code, got.took, raw)
++		ch = nil // asked again once the probe is sent, so it cannot race the probe
++	}
++	probedReport(t, e, a, 2, machineA)
++	if ch == nil {
++		ch = getHarnesses(t, e)
++	}
++	got, ok := within(ch, releaseWait)
++	if !ok {
++		t.Fatalf("first startup: no answer %s after the probe was sent", releaseWait)
++	}
++	if raw, codex := codexOf(t, got); !codex.Found || codex.Version != "0.130.0" {
++		t.Errorf("first startup, probe sent: codex %s, want found with version 0.130.0", raw)
++	}
++}
++
++// A runner with codex reported restarts. While its new probe is pending, the
++// GET waits for it as on first startup, and does not answer that codex is
++// not found. Once the probe is sent, codex is found again.
++func TestHarnessesWaitAfterRestart(t *testing.T) {
++	e := restartEnv(t)
++	a := enrollOn(t, e, "alpha", machineA)
++	probedReport(t, e, a, 1, machineA)
++	got, ok := within(getHarnesses(t, e), releaseWait)
++	if !ok {
++		t.Fatal("before the restart: no answer")
++	}
++	if raw, codex := codexOf(t, got); !codex.Found {
++		t.Fatalf("before the restart: codex %s, want found", raw)
++	}
++
++	gen := restartRunner(t, e, a, machineA)
++	ch := getHarnesses(t, e)
++	if got, early := within(ch, pendingWindow); early {
++		raw, codex := codexOf(t, got)
++		t.Errorf("after a restart, with the new probe pending, GET /api/v0/harnesses answered %d in %s with codex found=%t: %s; want it to wait for the new report as on first startup",
++			got.code, got.took.Round(time.Millisecond), codex.Found, raw)
++		ch = nil // asked again once the probe is sent, so it cannot race the probe
++	}
++
++	probedReport(t, e, a, gen+1, machineA)
++	if ch == nil {
++		ch = getHarnesses(t, e)
++	}
++	got, ok = within(ch, releaseWait)
++	if !ok {
++		t.Fatalf("after the restart: no answer %s after the probe was sent", releaseWait)
++	}
++	if raw, codex := codexOf(t, got); !codex.Found || codex.Version != "0.130.0" {
++		t.Errorf("after the restart's probe: codex %s, want found again with version 0.130.0", raw)
++	}
++}
++
++// The control with a second runner: beta is healthy, with codex reported,
++// while alpha restarts. The GET answers at once from beta, before alpha's
++// probe, and lists both once alpha's probe is sent.
++func TestHarnessesAnswerFromAnotherRunner(t *testing.T) {
++	e := restartEnv(t)
++	a := enrollOn(t, e, "alpha", machineA)
++	b := enrollOn(t, e, "beta", machineB)
++	probedReport(t, e, a, 1, machineA)
++	probedReport(t, e, b, 1, machineB)
++
++	gen := restartRunner(t, e, a, machineA)
++	got, ok := within(getHarnesses(t, e), pendingWindow)
++	if !ok {
++		t.Fatalf("with beta healthy and alpha's probe pending: no answer in %s, want one at once", pendingWindow)
++	}
++	if raw, codex := codexOf(t, got); !codex.Found || !strings.Contains(foundOn(codex), "beta(found=true)") {
++		t.Errorf("with beta healthy: codex %s, want found on beta", raw)
++	}
++
++	probedReport(t, e, a, gen+1, machineA)
++	got, ok = within(getHarnesses(t, e), releaseWait)
++	if !ok {
++		t.Fatal("after alpha's probe: no answer")
++	}
++	raw, codex := codexOf(t, got)
++	if on := foundOn(codex); !codex.Found || !strings.Contains(on, "alpha(found=true)") || !strings.Contains(on, "beta(found=true)") {
++		t.Errorf("after alpha's probe: codex %s, want found on alpha and beta", raw)
++	}
++}
+diff --git a/cmd/agentbus/harness_restart_integration_test.go b/cmd/agentbus/harness_restart_integration_test.go
+new file mode 100644
+index 0000000..a942a87
+--- /dev/null
++++ b/cmd/agentbus/harness_restart_integration_test.go
+@@ -0,0 +1,236 @@
++//go:build integration
++
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/api"
++	"github.com/staysup/agentbus/queue"
++)
++
++// This starts and restarts real runner processes with the same saved identity.
++// Only the CLI is fake. Its version probe waits at a file barrier, so no test
++// invents the heartbeat that control receives while the probe is pending.
++func TestXProcHarnessProbeAfterRestart(t *testing.T) {
++	x := startServer(t)
++	bin := t.TempDir()
++	const fake = `#!/bin/sh
++if [ "$1" = "--version" ]; then
++  if [ -n "$PROBE_ENTERED" ]; then
++    : > "$PROBE_ENTERED"
++    while [ ! -f "$PROBE_RELEASE" ]; do /bin/sleep 0.01; done
++  fi
++  echo 'codex-cli 0.130.0'
++  exit 0
++fi
++if [ "$1" = "login" ] && [ "$2" = "status" ]; then exit 2; fi
++exit 1
++`
++	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(fake), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	alphaHome := t.TempDir()
++	signInRunner(t, x.base, x.tok, alphaHome, "probe-alpha")
++	start := func(home, name, entered, release string) *exec.Cmd {
++		t.Helper()
++		env := append(append(os.Environ(), x.agentEnv...), "AGENTBUS_HOME="+home, "PATH="+bin,
++			"PROBE_ENTERED="+entered, "PROBE_RELEASE="+release, "CODEX_HOME="+t.TempDir())
++		_, cmd := x.spawnCmd(t, name, []string{"runner", "-server", x.base, "-name", name}, env, reRunnerReady)
++		return cmd
++	}
++	stop := func(cmd *exec.Cmd) {
++		t.Helper()
++		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
++			t.Fatal("could not stop the runner")
++		}
++		exited := make(chan error, 1)
++		go func() { exited <- cmd.Wait() }()
++		select {
++		case err := <-exited:
++			if err != nil {
++				t.Fatal("runner did not stop cleanly")
++			}
++		case <-time.After(10 * time.Second):
++			_ = cmd.Process.Kill()
++			<-exited
++			t.Fatal("runner did not stop")
++		}
++	}
++	reported := func(name string) xRunner {
++		t.Helper()
++		var r xRunner
++		waitForN(t, "completed CLI report", 30*time.Second, func() bool {
++			var ok bool
++			r, ok = x.runnerNamed(name)
++			return ok && r.ReportedAt != nil && len(r.Harnesses) > 0
++		})
++		return r
++	}
++	// A completed probe with an unknown login is still a completed report:
++	// discovery must not wait for "yes", or invent a signed-out result.
++	knownIDs := make(map[string]string)
++	check := func(answer probeHarnessAnswer, names ...string) {
++		t.Helper()
++		if answer.code != 200 || answer.err {
++			t.Fatalf("harness request failed: status=%d transport=%t", answer.code, answer.err)
++		}
++		var list api.HarnessList
++		if json.Unmarshal(answer.body, &list) != nil {
++			t.Fatal("invalid harness response")
++		}
++		for _, h := range list.Harnesses {
++			if h.Name != "codex" {
++				continue
++			}
++			if !h.Found || h.Version != "0.130.0" || len(h.Runners) != len(names) {
++				t.Fatalf("wrong discovered CLI: found=%t version=%q runners=%d", h.Found, h.Version, len(h.Runners))
++			}
++			for _, name := range names {
++				found := false
++				for _, r := range h.Runners {
++					if r.Name == name {
++						found = r.Runner == knownIDs[name] && r.Found && r.Login == "unknown" &&
++							r.Reason == queue.ReasonNoAnswer && r.SignedIn == nil
++					}
++				}
++				if !found {
++					t.Fatalf("missing completed unknown-login report from %s", name)
++				}
++			}
++			return
++		}
++		t.Fatal("codex entry absent")
++	}
++	var alphaID string
++	for _, phase := range []string{"first_start", "restart", "healthy_peer"} {
++		func() {
++			if phase == "healthy_peer" {
++				home := t.TempDir()
++				signInRunner(t, x.base, x.tok, home, "probe-beta")
++				start(home, "probe-beta", "", "")
++				knownIDs["probe-beta"] = reported("probe-beta").ID
++			}
++			dir := t.TempDir()
++			entered, release := filepath.Join(dir, "entered"), filepath.Join(dir, "release")
++			unblock := func() {
++				if err := os.WriteFile(release, nil, 0o600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			cmd := start(alphaHome, "probe-alpha", entered, release)
++			// Registered after spawn's cleanup, so a failed assertion releases
++			// the probe before cleanup waits for the child.
++			t.Cleanup(unblock)
++			waitForN(t, "the fake CLI probe to enter", 3*time.Second, func() bool {
++				_, err := os.Stat(entered)
++				return err == nil
++			})
++			pending, ok := x.runnerNamed("probe-alpha")
++			if !ok || len(pending.Harnesses) != 0 {
++				t.Fatal("runner did not report its pending probe")
++			}
++			if alphaID == "" {
++				alphaID = pending.ID
++				knownIDs["probe-alpha"] = alphaID
++			} else if pending.ID != alphaID {
++				t.Fatal("the restart used a new runner identity")
++			}
++			ch := requestProbeHarnesses(t, x)
++			var early *probeHarnessAnswer
++			select {
++			case a := <-ch:
++				early = &a
++				if phase != "healthy_peer" {
++					// Require the actual false-missing response as the baseline
++					// failure signal; startup/transport failures are different.
++					var list api.HarnessList
++					missing := false
++					if a.code == 200 && !a.err && json.Unmarshal(a.body, &list) == nil {
++						for _, h := range list.Harnesses {
++							if h.Name == "codex" {
++								missing = !h.Found && len(h.Runners) == 0
++							}
++						}
++					}
++					if phase == "restart" && missing {
++						t.Error("RESTART_EARLY_MISSING: installed CLI reported missing while the real restarted runner's probe was held")
++					} else {
++						t.Error("harness request answered before its only runner completed a probe")
++					}
++				}
++			case <-time.After(time.Second):
++				if phase == "healthy_peer" {
++					t.Error("a pending runner held up the healthy peer's report")
++				}
++			}
++			// Release well before the real per-command five-second timeout.
++			unblock()
++			if phase == "healthy_peer" && early != nil {
++				check(*early, "probe-beta")
++			}
++			if early == nil {
++				select {
++				case a := <-ch:
++					check(a, "probe-alpha")
++				case <-time.After(15 * time.Second):
++					t.Fatal("no harness answer after releasing the probe")
++				}
++			}
++			r := reported("probe-alpha")
++			if r.ID != alphaID {
++				t.Fatal("runner identity changed after its probe")
++			}
++			names := []string{"probe-alpha"}
++			if phase == "healthy_peer" {
++				names = append(names, "probe-beta")
++			}
++			check(<-requestProbeHarnesses(t, x), names...)
++			stop(cmd)
++			t.Logf("%s: same_runner=true early_answer=%t recovered=true", phase, early != nil)
++		}()
++	}
++	code, raw := x.get("/api/v0/turns")
++	var turns struct{ Turns []json.RawMessage }
++	if code != 200 || json.Unmarshal(raw, &turns) != nil || turns.Turns == nil || len(turns.Turns) != 0 {
++		t.Fatal("the discovery check must create no turns")
++	}
++}
++
++type probeHarnessAnswer struct {
++	code int
++	body []byte
++	err  bool
++}
++
++func requestProbeHarnesses(t *testing.T, x *xproc) <-chan probeHarnessAnswer {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	t.Cleanup(cancel)
++	req, err := http.NewRequestWithContext(ctx, "GET", x.base+"/api/v0/harnesses", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+x.tok)
++	ch := make(chan probeHarnessAnswer, 1)
++	go func() {
++		resp, err := http.DefaultClient.Do(req)
++		if err != nil {
++			ch <- probeHarnessAnswer{err: true}
++			return
++		}
++		defer resp.Body.Close()
++		body, err := io.ReadAll(resp.Body)
++		ch <- probeHarnessAnswer{code: resp.StatusCode, body: body, err: err != nil}
++	}()
++	return ch
++}
+diff --git a/queue/report_test.go b/queue/report_test.go
+index a34a12f..a7824db 100644
+--- a/queue/report_test.go
++++ b/queue/report_test.go
+@@ -108,6 +108,97 @@ func TestReportGeneration(t *testing.T) {
+ 	}
+ }
+ 
++// A runner that restarts with its saved identity sends, before its probe
++// ends, a report with no CLI rows, not probed: control holds it as not
++// reported until the probe, as on first startup (#222). A report that is not
++// probed but keeps the rows, such as a wall change, keeps the stamp, as does
++// a cheap beat that is not probed.
++func TestReportRestartUnstamps(t *testing.T) {
++	q, c := open(t)
++	r := capsRunner(t, q, nil, &Capabilities{OS: "linux"})
++	a := report(t, q, r.ID, 1, time.Minute, row("codex", harness.LoginYes))
++	stamped := a.Runner.Reported
++	if stamped.IsZero() {
++		t.Fatalf("a probed report was not stamped: %+v", a)
++	}
++	c.add(time.Second)
++	a, err := q.RunnerBeat(r.ID, Beat{Generation: 2, ProbeEvery: time.Minute,
++		Report: &Capabilities{OS: "linux", Arch: "amd64", CLIs: []harness.Report{row("codex", harness.LoginYes)}}})
++	if err != nil || !a.Runner.Reported.Equal(stamped) {
++		t.Fatalf("a report that keeps its rows, not probed: %+v %v; want reported kept at %s", a, err, stamped)
++	}
++	a, err = q.RunnerBeat(r.ID, Beat{Generation: 2, ProbeEvery: time.Minute})
++	if err != nil || !a.Runner.Reported.Equal(stamped) {
++		t.Fatalf("a cheap beat, not probed: %+v %v; want reported kept at %s", a, err, stamped)
++	}
++
++	// The restart: the identity check, then the report of a process that
++	// has probed nothing.
++	if a, err = q.RunnerBeat(r.ID, Beat{ProbeEvery: time.Minute}); err != nil || !a.Runner.Reported.Equal(stamped) {
++		t.Fatalf("an identity check: %+v %v", a, err)
++	}
++	a, err = q.RunnerBeat(r.ID, Beat{Generation: 3, ProbeEvery: time.Minute, Report: &Capabilities{OS: "linux", Arch: "amd64"}})
++	if err != nil || a.Ask || a.Stale || a.Runner.Generation != 3 || !a.Runner.Reported.IsZero() {
++		t.Fatalf("a restarted runner's report before its probe: %+v %v; want generation 3, not reported", a, err)
++	}
++	if why, _ := a.Runner.ReportState(c.now()); why != ReasonNotReported {
++		t.Errorf("after the restart, before the probe: report state %q, want %q", why, ReasonNotReported)
++	}
++	// A second report with no rows has nothing to unstamp.
++	a, err = q.RunnerBeat(r.ID, Beat{Generation: 4, ProbeEvery: time.Minute, Report: &Capabilities{OS: "linux", Arch: "amd64"}})
++	if err != nil || !a.Runner.Reported.IsZero() {
++		t.Fatalf("a second report before the probe: %+v %v", a, err)
++	}
++
++	c.add(time.Second)
++	a = report(t, q, r.ID, 5, time.Minute, row("codex", harness.LoginYes))
++	if !a.Runner.Reported.After(stamped) {
++		t.Fatalf("the restarted runner's probe: %+v; want reported after %s", a, stamped)
++	}
++	if why, _ := a.Runner.ReportState(c.now()); why != "" {
++		t.Errorf("after the probe: report state %q, want it to hold", why)
++	}
++}
++
++// The restart rule must not turn a completed unknown login into a pending
++// probe, let an old full report clear freshness, or override Probed.
++func TestReportRestartKeepsOtherReportStates(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		generation int64
++		probed     bool
++		rows       []harness.Report
++		stale      bool
++		fresh      bool
++	}{
++		{"equal report refused", 2, false, nil, true, false},
++		{"older report refused", 1, false, nil, true, false},
++		{"unknown login completed", 3, true, []harness.Report{row("codex", harness.LoginUnknown)}, false, true},
++		{"empty inventory completed", 3, true, nil, false, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			q, c := open(t)
++			r := capsRunner(t, q, nil, &Capabilities{OS: "linux"})
++			first := report(t, q, r.ID, 2, time.Minute, row("codex", harness.LoginYes))
++			c.add(time.Second)
++			got, err := q.RunnerBeat(r.ID, Beat{Generation: tc.generation, Probed: tc.probed, ProbeEvery: time.Minute,
++				Report: &Capabilities{OS: "linux", CLIs: tc.rows}})
++			if err != nil || got.Stale != tc.stale || got.Runner.Reported.IsZero() {
++				t.Fatalf("report: %+v err=%v", got, err)
++			}
++			if newer := got.Runner.Reported.After(first.Runner.Reported); newer != tc.fresh {
++				t.Fatalf("report stamp advanced=%t, want %t", newer, tc.fresh)
++			}
++			if tc.stale && (got.Runner.Generation != 2 || len(got.Runner.Caps.CLIs) != 1) {
++				t.Fatal("a refused report changed the saved inventory")
++			}
++			if why, _ := got.Runner.ReportState(c.now()); why != "" {
++				t.Fatalf("a completed report became pending: %s", why)
++			}
++		})
++	}
++}
++
+ // The age rule: a report holds for StaleAfter intervals, by control's clock,
+ // then every row reads unknown, stale, since the grace period ended; the
+ // runner then has no traits. A beat naming the generation makes it fresh.

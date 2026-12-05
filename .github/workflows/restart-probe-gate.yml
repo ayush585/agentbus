@@ -1,0 +1,169 @@
+name: Runner restart probe verification
+
+on:
+  push:
+    branches: [codex/222-restart-gate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restart-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      CANDIDATE_TREE: b581681983c699db52686eb9c4e44309b1407d21
+      BASELINE_TREE: 742b45a8954e204c4a6750eff464f9fc1ac3f1da
+      CANDIDATE_SHA256: f825d6f4614519dcef00c33f204cd7edf463ea092bba3f4136768d4a36616203
+      BASELINE_SHA256: 726163aa1e3ca3434b95ad3dc7fd5f3045c6e8d6aaf81b6cc75b352219012860
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/restart-probe-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Reconstruct paired exact trees
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          payload="$GITHUB_WORKSPACE/tools/restart-probe-ci"
+          printf '%s  %s\n' "$CANDIDATE_SHA256" "$payload/candidate.patch" "$BASELINE_SHA256" "$payload/baseline.patch" | sha256sum -c -
+          for kind in baseline candidate; do
+            path="$RUNNER_TEMP/restart-probe-$kind"
+            git -c core.autocrlf=false worktree add --detach "$path" "$BASE_SHA"
+            git -C "$path" apply --index "$payload/$kind.patch"
+            git -C "$path" diff --exit-code
+          done
+          test "$(git -C "$RUNNER_TEMP/restart-probe-baseline" write-tree)" = "$BASELINE_TREE"
+          test "$(git -C "$RUNNER_TEMP/restart-probe-candidate" write-tree)" = "$CANDIDATE_TREE"
+          {
+            printf 'carrier=%s\nbase=%s\ncandidate_tree=%s\nbaseline_tree=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$CANDIDATE_TREE" "$BASELINE_TREE"
+            printf 'candidate_sha256=%s\nbaseline_sha256=%s\n' "$CANDIDATE_SHA256" "$BASELINE_SHA256"
+            date -u
+            cat /etc/os-release
+            uname -a
+            go version
+            go env GOOS GOARCH CGO_ENABLED GOTOOLCHAIN
+            gcc --version
+            make --version
+          } | tee "$LOGS/provenance.log"
+
+      - name: Baseline reproduces false missing after real restart three times
+        working-directory: ${{ runner.temp }}/restart-probe-baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReportRestart.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart)$' ./queue ./api ./cmd/agentbus 2>&1 | tee "$LOGS/baseline-focused.jsonl"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$LOGS/baseline-focused.exit"
+          test "$code" -eq 1
+          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" baseline "$LOGS/baseline-focused.jsonl"
+
+      - name: Candidate discovery and compatibility race checks three times
+        id: focused
+        working-directory: ${{ runner.temp }}/restart-probe-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -tags integration -count=3 -timeout=10m -json -run '^(TestReport.*|TestHarnesses(WaitForFirstProbe|WaitAfterRestart|AnswerFromAnotherRunner)|TestXProcHarnessProbeAfterRestart|TestOpenAPIOperationsNamedAndTagged)$' ./queue ./api ./cmd/agentbus 2>&1 | tee "$LOGS/candidate-focused.jsonl"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$LOGS/candidate-focused.exit"
+          test "$code" -eq 0
+          python3 "$GITHUB_WORKSPACE/tools/restart-probe-ci/check-focused.py" candidate "$LOGS/candidate-focused.jsonl"
+
+      - name: Preserve focused evidence before the full gate
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: restart-probe-focused-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Full exact candidate make gate
+        if: ${{ !cancelled() && steps.focused.outcome == 'success' }}
+        id: gate
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/restart-probe-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          make gate 2>&1 | tee "$LOGS/candidate-gate.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$LOGS/candidate-gate.exit"
+          printf 'exit_code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      - name: Verify source identity and built binary
+        if: ${{ !cancelled() && steps.gate.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/restart-probe-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test "$(git write-tree)" = "$CANDIDATE_TREE"
+          ./agentbus version | tee "$LOGS/candidate-version.log"
+
+      - name: Preserve failed candidate before baseline comparison
+        if: ${{ always() && steps.gate.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: restart-probe-failed-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Compare unchanged main after candidate gate failure
+        if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="$RUNNER_TEMP/restart-probe-main"
+          git -c core.autocrlf=false worktree add --detach "$path" "$BASE_SHA"
+          cd "$path"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git diff --exit-code
+          set +e
+          make gate 2>&1 | tee "$LOGS/main-gate.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$LOGS/main-gate.exit"
+          exit "$code"
+
+      - name: Save all evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: restart-probe-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Require candidate gate pass
+        if: ${{ always() && !cancelled() }}
+        env:
+          GATE_EXIT: ${{ steps.gate.outputs.exit_code }}
+        shell: bash
+        run: test "$GATE_EXIT" = 0
