@@ -1,0 +1,46 @@
+{
+  "queue": [
+    "TestAddNoteRefuses",
+    "TestBlockedRefusalPublisherDoesNotBlockSchedulingAndStopsBetweenItems",
+    "TestCostCapWithoutReaderRefuses",
+    "TestDoneAcrossARestart",
+    "TestDoneDeliversTheLatestTurnWhateverTheRecordOrder",
+    "TestDoneIgnoresAFiredOneShotOnLeftLive",
+    "TestDoneIgnoresTurnsEndedBeforeTheOn",
+    "TestDoneIsNotHeldByAnOldOnBelow",
+    "TestDoneNeverSendsATurnFromBeforeTheOn",
+    "TestDoneReportsAFailureAndAStop",
+    "TestDoneReportsOnceWhenTheWorkIsDone",
+    "TestDoneReportsWhenAResultIntoTheSessionIsRefused",
+    "TestDoneRestartBetweenDeliveryAndRelease",
+    "TestDoneSkipsATurnEndedBeforeTheOnRecordedAfter",
+    "TestDoneWaitsForACommand",
+    "TestDoneWaitsForATurnQueuedAsItReleases",
+    "TestDoneWaitsForWorkQueuedBelowAsItReleases",
+    "TestMergeRefusedDuringTurn",
+    "TestRefusalColumnUpgradeDoesNotInventHistoricalNotices",
+    "TestRefusalNoticeDoesNotHoldDependentWork",
+    "TestRefusalNoticeDoesNotHoldUnrelatedWork",
+    "TestRefusalOwedNoticeSurvivesANewerResult",
+    "TestRefusalPublicationPassesFailedItemsAndPages",
+    "TestRefusalPublisherRevisitsAnEarlierHeldRow",
+    "TestRefusalSaveFailureDoesNotAcknowledge",
+    "TestRefusalSurvivesPublicationAcknowledgementFailureAndRemoval",
+    "TestRefusalSurvivesSchedulingAcknowledgementFailure",
+    "TestRefusalWaitsForWorkQueuedAsDoneReleases",
+    "TestRefusedCommandNoticeSurvivesAFailedReport",
+    "TestRefusedDeliveryRetriesSavedNotice",
+    "TestRunnerRefusedOlder",
+    "TestSchedulingNeverPublishesRefusalNotices",
+    "TestWatchChainStopsAtTheLimits",
+    "TestWatchOnRefusesACircle"
+  ],
+  "api": [
+    "TestCostCapRefusalReachesTheWatchingSession",
+    "TestDeliveryPastACapIsRefusedOnTheRecord",
+    "TestRefusedNoticeSurvivesAFailedWrite"
+  ],
+  "control": [
+    "TestXProcSavedRefusalPublisherStartsAndStops"
+  ]
+}
