@@ -1,0 +1,97 @@
+diff --git a/replay/same_turn_tool_restore_test.go b/replay/same_turn_tool_restore_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6c89b1a8def52f8c4647d57aea88305e92e6c6a
+--- /dev/null
++++ b/replay/same_turn_tool_restore_test.go
+@@ -0,0 +1,91 @@
++package replay
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++// This exercises #182's production Rewrite entry point with synthetic Claude
++// messages. thinkingIn is the PR author's message-prefix model, not a vendor.
++func TestSameTurnToolRestorationKeepsCurrentThinkingPrefix(t *testing.T) {
++	for _, restore := range []bool{false, true} {
++		name := "tool_stays_absent"
++		if restore {
++			name = "tool_returns"
++		}
++		t.Run(name, func(t *testing.T) {
++			const env = `# Environment\nenv\n\nToday's date is d.`
++			const ref = `{"type":"tool_reference","tool_name":"mcp__example__read"}`
++			const ordinary = `[{"name":"Bash","input_schema":{}},{"name":"ToolSearch","input_schema":{}}]`
++			const restored = `[{"name":"Bash","input_schema":{}},{"name":"ToolSearch","input_schema":{}},{"name":"mcp__example__read","input_schema":{},"defer_loading":true}]`
++			const oldReply = `{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"OLD"},{"type":"text","text":"I read the earlier tool result."}]}`
++			const newReply = `{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"CURRENT"},{"type":"text","text":"I will check the folder."},{"type":"tool_use","id":"toolu_current","name":"Bash","input":{"command":"pwd"}}]}`
++			const result = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_current","content":"folder"}]}`
++			src := newSource()
++			src.addTurn("t1", "read", "")
++			src.addCall(t, "t1", "x1", `{"model":"claude-x","messages":[`+
++				`{"role":"user","content":[{"type":"text","text":"read"}]},`+
++				`{"role":"system","content":"`+env+`"},`+
++				`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_search","name":"ToolSearch","input":{}}]},`+
++				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_search","content":[`+ref+`]}]}],`+
++				`"tools":`+restored+`,"stream":true}`, oldReply, "end_turn")
++			src.addTurn("t2", "continue", "t1")
++			r := New(src)
++			request := func(tools, tail string) []byte {
++				return []byte(`{"model":"claude-x","messages":[` +
++					`{"role":"user","content":[{"type":"text","text":"continue"}]},` +
++					`{"role":"system","content":"` + env + `"}` + tail +
++					`],"tools":` + tools + `,"stream":true}`)
++			}
++			first := r.Rewrite("s", "t2", request(ordinary, ""))
++			if first.Refuse != nil || first.Body == nil {
++				t.Fatalf("first request refused or not replayed: %+v", first.Events)
++			}
++			firstMessages := mustElements(t, field(first.Body, "messages"))
++			if strings.Contains(string(first.Body), ref) ||
++				!strings.Contains(string(first.Body), "was loaded in an earlier turn") ||
++				thinkingKeys(t, firstMessages)["OLD"] {
++				t.Fatal("first request did not rewrite the absent reference and omit later historical thinking")
++			}
++
++			// The next signed reply is made after the exact rewritten request.
++			// No production cache is mutated or implementation copied here.
++			madeAfter := append(append([]json.RawMessage{}, firstMessages...), json.RawMessage(newReply))
++			var made thinkingAt
++			for _, b := range thinkingIn(t, madeAfter) {
++				if b.key == "CURRENT" {
++					made = b
++				}
++			}
++			if made.key == "" {
++				t.Fatal("fixture has no current-turn thinking")
++			}
++			tools := ordinary
++			if restore {
++				tools = restored
++			}
++			second := r.Rewrite("s", "t2", request(tools, ","+newReply+","+result))
++			if second.Refuse != nil || second.Body == nil {
++				t.Fatalf("second request refused or not replayed: %+v", second.Events)
++			}
++			messages := mustElements(t, field(second.Body, "messages"))
++			if !strings.Contains(string(second.Body), "I will check the folder.") ||
++				!strings.Contains(string(second.Body), `"tool_use_id":"toolu_current"`) {
++				t.Fatal("current-turn text or paired tool result was lost")
++			}
++			keys := thinkingKeys(t, messages)
++			t.Logf("TOOL_RESTORE_OBSERVATION restored=%t historical_reference=%t old_thinking=%t current_thinking=%t",
++				restore, strings.Contains(string(second.Body), ref), keys["OLD"], keys["CURRENT"])
++			if !restore && !keys["CURRENT"] {
++				t.Fatal("unchanged-prefix control lost current thinking")
++			}
++			for _, b := range thinkingIn(t, messages) {
++				if b.key == "CURRENT" && (b.before != made.before || b.prev != made.prev) {
++					t.Errorf("CURRENT_THINKING_PREFIX_CHANGED restored=%t made_after=%s now_after=%s made_prev=%q now_prev=%q",
++						restore, made.before, b.before, made.prev, b.prev)
++				}
++			}
++		})
++	}
++}

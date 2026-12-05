@@ -1,0 +1,71 @@
+name: Existing PR 182 replay diagnostic
+
+on:
+  push:
+    branches: [codex/182-replay-diagnostic]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OWNER_HEAD: 8e490b4c4964ab975169b77238e462fd17ece040
+      DIAGNOSTIC_TREE: ef8f392d876f04e175c0d29de65331538b3439a0
+      PATCH_SHA256: b444c87b6d651bdcde15070080df5f9bdd8eea82abeb491b7481ed9fdab15551
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/replay-182-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct diagnostic over the owner's unchanged revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/replay-182-ci/diagnostic.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$OWNER_HEAD"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/replay-182" "$OWNER_HEAD"
+          git -C "$RUNNER_TEMP/replay-182" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/replay-182" write-tree)" = "$DIAGNOSTIC_TREE"
+          git -C "$RUNNER_TEMP/replay-182" diff --exit-code
+          {
+            printf 'carrier=%s\nowner_head=%s\ndiagnostic_tree=%s\npatch_sha256=%s\n' \
+              "$GITHUB_SHA" "$OWNER_HEAD" "$DIAGNOSTIC_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Check same-turn restoration and existing replay controls three times
+        working-directory: ${{ runner.temp }}/replay-182
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -json -race -count=3 -timeout=5m \
+            -run '^(TestSameTurnToolRestorationKeepsCurrentThinkingPrefix|TestThinkingAfterAnUnreferencedTool|TestReasoningThroughStepsInEachAgent)$' \
+            ./replay > "$LOGS/focused.jsonl" 2> "$LOGS/focused.stderr"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/focused.exit"
+          git diff --exit-code
+          test "$(git write-tree)" = "$DIAGNOSTIC_TREE"
+          python3 "$GITHUB_WORKSPACE/tools/replay-182-ci/check.py" "$LOGS"
+      - name: Preserve raw evidence even when classification fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: replay-182-diagnostic-${{ github.run_id }}
+          path: replay-182-logs
+          if-no-files-found: error
