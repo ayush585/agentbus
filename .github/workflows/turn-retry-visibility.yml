@@ -32,17 +32,17 @@ jobs:
           mkdir -p "$LOGS"
           base=d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
           packet="$GITHUB_WORKSPACE/tools/turn-retry-visibility-ci"
-          printf '%s  %s\n' 73c4f37f939402cf949b905ec99ec55e6afc272bcc2bdc5a59a5b24d2ced2ee4 "$packet/candidate.patch" | sha256sum --check
-          printf '%s  %s\n' 555ad3c3a6c1f441a3af1bbbafb239023a2951f0d26bcacefd4e8dbc5010af42 "$packet/baseline-tests.patch" | sha256sum --check
+          printf '%s  %s\n' 6b67168f040d706ae540ad57660061da6c5118221a45e92a0f60ece3469b6a64 "$packet/candidate.patch" | sha256sum --check
+          printf '%s  %s\n' 85340ec380357a7cfbbefb7a098445377f5eddb794a9b88019978a3e2a4ac810 "$packet/baseline-tests.patch" | sha256sum --check
           git fetch https://github.com/StaysUp/agentbus.git "$base"
           for variant in baseline candidate; do
             target="$RUNNER_TEMP/turn-retry-$variant"
             git -c core.autocrlf=false worktree add --detach "$target" "$base"
             patch=candidate.patch
-            tree=3e509b3fa6fad3dc9d3345e0d5eb4d85d5ad441c
+            tree=9b26d2fb1b8540f1da7505855240a804cf1800c5
             if [ "$variant" = baseline ]; then
               patch=baseline-tests.patch
-              tree=c08fe07a8e6d3f8ea24ab1d311f4028c45c51195
+              tree=5ca802818ec9ca79bcad942e3e5493800e0a312d
             fi
             git -C "$target" apply --index "$packet/$patch"
             test "$(git -C "$target" write-tree)" = "$tree"
@@ -76,7 +76,7 @@ jobs:
           grep -q '^--- FAIL: TestTurnRetrySchema' "$LOGS/baseline-api.log"
           grep -q '^--- FAIL: TestXProcTurnRetryVisibility' "$LOGS/baseline-process.log"
           git diff --exit-code
-          test "$(git write-tree)" = c08fe07a8e6d3f8ea24ab1d311f4028c45c51195
+          test "$(git write-tree)" = 5ca802818ec9ca79bcad942e3e5493800e0a312d
       - name: Verify candidate API and real control runner recovery
         working-directory: ${{ runner.temp }}/turn-retry-candidate
         shell: bash
@@ -89,7 +89,7 @@ jobs:
           grep -q '^--- PASS: TestXProcTurnRetryVisibility' "$LOGS/candidate-process.log"
           test "$(grep -c 'RETRY_VISIBILITY ' "$LOGS/candidate-process.log")" -eq 2
           git diff --exit-code
-          test "$(git write-tree)" = 3e509b3fa6fad3dc9d3345e0d5eb4d85d5ad441c
+          test "$(git write-tree)" = 9b26d2fb1b8540f1da7505855240a804cf1800c5
       - name: Full Linux make gate on the same candidate
         working-directory: ${{ runner.temp }}/turn-retry-candidate
         shell: bash
@@ -103,7 +103,7 @@ jobs:
           printf '%s\n' "$code" > "$LOGS/gate.exit"
           date -u +'%Y-%m-%dT%H:%M:%SZ' > "$LOGS/gate-ended.txt"
           git diff --exit-code
-          test "$(git write-tree)" = 3e509b3fa6fad3dc9d3345e0d5eb4d85d5ad441c
+          test "$(git write-tree)" = 9b26d2fb1b8540f1da7505855240a804cf1800c5
           git write-tree > "$LOGS/post-gate.tree"
           test "$code" -eq 0
           ./agentbus version > "$LOGS/built-version.txt"

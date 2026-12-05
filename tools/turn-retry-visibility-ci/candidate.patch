@@ -24,7 +24,7 @@ index 2be1f98..a4168b7 100644
  		at:        atTurn,
 diff --git a/api/turnretry_test.go b/api/turnretry_test.go
 new file mode 100644
-index 0000000..e3d7f35
+index 0000000..da3ac0c
 --- /dev/null
 +++ b/api/turnretry_test.go
 @@ -0,0 +1,265 @@
@@ -140,15 +140,15 @@ index 0000000..e3d7f35
 +						}
 +						continue
 +					}
++					if v.Origin == nil || *v.Origin != (event.Origin{Kind: event.OriginRetry, Session: j.Session, Turn: j.Links.Retry.Of}) {
++						t.Fatalf("retry predecessor changed: %+v", v.Origin)
++					}
 +					if len(v.Retry) == 0 || string(v.Retry) == "null" {
 +						t.Fatal("TURN_RETRY_METADATA_MISSING: single/list turn lacks saved retry facts")
 +					}
 +					var got retryFacts
 +					if err := json.Unmarshal(v.Retry, &got); err != nil || !reflect.DeepEqual(got, *want) {
 +						t.Fatalf("retry facts: %s (%v), want %+v", v.Retry, err, want)
-+					}
-+					if v.Origin == nil || *v.Origin != (event.Origin{Kind: event.OriginRetry, Session: j.Session, Turn: j.Links.Retry.Of}) {
-+						t.Fatalf("retry predecessor changed: %+v", v.Origin)
 +					}
 +				}
 +			}
@@ -324,10 +324,10 @@ index 26bfaaf..1d764a9 100644
  	// moment later, once its runner has reported its changes. Until then the
 diff --git a/cmd/agentbus/retry_visibility_xprocess_integration_test.go b/cmd/agentbus/retry_visibility_xprocess_integration_test.go
 new file mode 100644
-index 0000000..85baf72
+index 0000000..110694d
 --- /dev/null
 +++ b/cmd/agentbus/retry_visibility_xprocess_integration_test.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,139 @@
 +//go:build integration
 +
 +package main
@@ -407,22 +407,36 @@ index 0000000..85baf72
 +		}
 +		return false
 +	})
++	// Establish the first pending retry using fields main already exposes.
++	// Missing metadata must not mask a missed capture window or a later try.
++	if next.ID == first.Turn || next.Session != first.Session || next.State != "queued" ||
++		next.Asked == nil || !next.Started.IsZero() ||
++		next.Origin.Turn != first.Turn || next.Origin.Session != first.Session ||
++		!time.Now().Before(next.Asked.Add(5*time.Second)) {
++		t.Fatalf("did not capture the first queued continuation: %+v", next)
++	}
++	if got := detail(first.Turn); got.State != "failed" || got.Retry != nil {
++		t.Fatalf("original turn: %+v", got)
++	}
++	if turns := read(); len(turns) != 2 || v.calls() != 0 {
++		t.Fatalf("before recovery: %d turns, %d successful vendor calls, want 2 and 0", len(turns), v.calls())
++	}
++	one := detail(next.ID)
++	if one.State != "queued" || one.Session != first.Session || !one.Started.IsZero() ||
++		!reflect.DeepEqual(one.Origin, next.Origin) || !reflect.DeepEqual(one.Asked, next.Asked) ||
++		!time.Now().Before(next.Asked.Add(5*time.Second)) {
++		t.Fatalf("queued detail/list disagree or capture window elapsed: %+v %+v", one, next)
++	}
 +	if next.Retry == nil {
 +		t.Fatal("TURN_RETRY_METADATA_MISSING: real continuation lacks saved retry facts")
 +	}
 +	saved := *next.Retry
-+	if next.State != "queued" || next.Asked == nil || !next.Started.IsZero() ||
-+		saved.FirstTurn != first.Turn || saved.Try != 1 || saved.NotBefore == nil ||
-+		!saved.NotBefore.Equal(next.Asked.Add(5*time.Second)) || !time.Now().Before(*saved.NotBefore) ||
-+		next.Origin.Turn != first.Turn || next.Origin.Session != first.Session {
++	if saved.FirstTurn != first.Turn || saved.Try != 1 || saved.NotBefore == nil ||
++		!saved.NotBefore.Equal(next.Asked.Add(5*time.Second)) {
 +		t.Fatalf("pending retry: %+v %+v", next, next.Retry)
 +	}
-+	if got := detail(next.ID); got.State != "queued" || !reflect.DeepEqual(got.Retry, next.Retry) ||
-+		!reflect.DeepEqual(got.Origin, next.Origin) {
-+		t.Fatalf("detail/list disagree: %+v %+v", got, next)
-+	}
-+	if got := detail(first.Turn); got.State != "failed" || got.Retry != nil {
-+		t.Fatalf("original turn: %+v", got)
++	if !reflect.DeepEqual(one.Retry, next.Retry) {
++		t.Fatalf("detail/list retry facts disagree: %+v %+v", one.Retry, next.Retry)
 +	}
 +	logView("queued", next)
 +	// Restore the vendor only after reading the queued facts, so the first
