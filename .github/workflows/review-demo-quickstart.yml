@@ -30,7 +30,7 @@ jobs:
           mkdir "$RUNNER_TEMP/review-demo-quickstart"
           cd "$RUNNER_TEMP/review-demo-quickstart"
           unzip -q "$zip"
-          bash agentbus-review-demo/run-demo.sh --repo "$GITHUB_WORKSPACE"
+          bash agentbus-review-demo/run-demo.sh
       - name: Preserve only the retained demo JSON
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
