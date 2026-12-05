@@ -1,0 +1,160 @@
+name: PR257 packaged Apply and update read ordering
+on:
+  push:
+    branches: [codex/pr257-apply-read-probe]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr257-apply-read-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  ordering:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: bd5b0b427a16c96eb86d60a823ac0054a075d1ca
+      CANDIDATE_VERSION: 0.6.12-pr257-bd5b0b4
+      PACKAGE_ARTIFACT: '15930787526'
+      PACKAGE_DIGEST: 2a3a124ebeaaa709e45c7fcc28345961ade431bf2935c43d4a21081df2380571
+      PACKAGE_CARRIER: 60f422aab3c68156304f994c4e98ddea55de4eb7
+      MAIN_SHA: 2af2b56eecb68052a6544989c189bd77c61a2293
+      MAIN_TREE: 4a2ae417eb968fcbe0d99da1e4604ce8861c1b95
+      MAIN_VERSION: 0.6.12-main-2af2b56
+      CHECK_TREE: aeda51a6fd870c2dea8e39c02a8c6dbb0c8b7dd0
+      PATCH_SHA256: 1360619c2f1f60798d05f495111faddacbecdba176c39004391764e1245589e0
+      COCKPIT_SHA: 540502be81c88d9c0fd21723a214b8a1dc26b559
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      EVIDENCE: ${{ github.workspace }}/ordering-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+      - name: Pin existing candidate package and test driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE" "$RUNNER_TEMP/candidate-release"
+          gh api "repos/ayush585/agentbus/actions/artifacts/$PACKAGE_ARTIFACT" > "$EVIDENCE/candidate-artifact.json"
+          jq -e --arg sha "$PACKAGE_CARRIER" --arg digest "sha256:$PACKAGE_DIGEST" \
+            '.expired == false and .workflow_run.id == 47516181536 and .workflow_run.head_sha == $sha and .digest == $digest' \
+            "$EVIDENCE/candidate-artifact.json"
+          gh api "repos/ayush585/agentbus/actions/artifacts/$PACKAGE_ARTIFACT/zip" > "$RUNNER_TEMP/candidate.zip"
+          printf '%s  %s\n' "$PACKAGE_DIGEST" "$RUNNER_TEMP/candidate.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/candidate.zip" -d "$RUNNER_TEMP/candidate-release"
+          (cd "$RUNNER_TEMP/candidate-release" && sha256sum --check --strict checksums.txt)
+          cp "$RUNNER_TEMP/candidate-release/checksums.txt" "$EVIDENCE/candidate-checksums.txt"
+          cp "$RUNNER_TEMP/candidate-release/package-provenance.log" "$EVIDENCE/candidate-package-provenance.log"
+          git fetch https://github.com/StaysUp/agentbus.git "$CANDIDATE_SHA" "$MAIN_SHA"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/ordering-check" "$CANDIDATE_SHA"
+          patch="$GITHUB_WORKSPACE/tools/pr257-ordering/check.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git -C "$RUNNER_TEMP/ordering-check" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/ordering-check" write-tree)" = "$CHECK_TREE"
+          git -C "$RUNNER_TEMP/ordering-check" diff --exit-code
+          {
+            printf 'carrier=%s\ncandidate=%s\nmain=%s\ncheck_tree=%s\n' "$GITHUB_SHA" "$CANDIDATE_SHA" "$MAIN_SHA" "$CHECK_TREE"
+            printf 'package_artifact=%s\npackage_digest=%s\npatch_sha256=%s\n' "$PACKAGE_ARTIFACT" "$PACKAGE_DIGEST" "$PATCH_SHA256"
+            printf 'cockpit=%s\nproduction_cgo=0\ntest_driver_cgo=1\n' "$COCKPIT_SHA"
+            go version
+            node --version
+            uname -a
+          } > "$EVIDENCE/provenance.log"
+      - name: Package exact main with the same cockpit and checked tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/main-package" "$MAIN_SHA"
+          cd "$RUNNER_TEMP/main-package"
+          test "$(git write-tree)" = "$MAIN_TREE"
+          cmp wall/tools.lock "$RUNNER_TEMP/ordering-check/wall/tools.lock"
+          stage="$RUNNER_TEMP/main-stage"
+          mkdir -p "$stage" "$RUNNER_TEMP/main-release"
+          tar -xzf "$RUNNER_TEMP/candidate-release/agentbus_${CANDIDATE_VERSION}_linux_amd64.tar.gz" -C "$stage"
+          bundle=$(awk '$1 == "bundle" { print $2 }' wall/tools.lock)
+          want=$(awk '$1 == "linux_amd64" { print $2 }' wall/tools.lock)
+          test "$(go run ./tools/toolsum "$stage/libexec/agentbus-tools/$bundle")" = "$want"
+          git clone --quiet --depth 1 --branch v0.6.11 https://github.com/StaysUp/agentbus-cockpit.git "$RUNNER_TEMP/cockpit"
+          test "$(git -C "$RUNNER_TEMP/cockpit" rev-parse HEAD)" = "$COCKPIT_SHA"
+          (cd "$RUNNER_TEMP/cockpit" && npm ci --no-audit --no-fund && npm run build) > "$EVIDENCE/cockpit-build.log" 2>&1
+          sh tools/pack-cockpit.sh --from "$RUNNER_TEMP/cockpit/dist"
+          go build -trimpath -ldflags "-s -w -X main.version=$MAIN_VERSION -X main.commit=$MAIN_SHA" -o "$stage/agentbus" ./cmd/agentbus
+          cp LICENSE README.md THIRD_PARTY.md "$stage/"
+          cp packaging/apparmor/agentbus "$stage/packaging/apparmor/agentbus"
+          "$stage/agentbus" version > "$EVIDENCE/main-binary-version.log"
+          grep -F "agentbus $MAIN_VERSION (commit $MAIN_SHA)" "$EVIDENCE/main-binary-version.log"
+          sha256sum "$stage/agentbus" > "$EVIDENCE/main-binary.sha256"
+          archive="agentbus_${MAIN_VERSION}_linux_amd64.tar.gz"
+          tar -czf "$RUNNER_TEMP/main-release/$archive" -C "$stage" \
+            agentbus LICENSE README.md THIRD_PARTY.md packaging/apparmor/agentbus libexec/agentbus-tools
+          (cd "$RUNNER_TEMP/main-release" && sha256sum "$archive" > checksums.txt)
+          cp "$RUNNER_TEMP/main-release/checksums.txt" "$EVIDENCE/main-checksums.txt"
+          git diff --exit-code
+          test "$(git write-tree)" = "$MAIN_TREE"
+          git write-tree > "$EVIDENCE/main-source.tree"
+      - name: Preserve paired main package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr257-order-main-package-${{ github.run_id }}
+          path: ${{ runner.temp }}/main-release
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      - name: Install and run both orderings three times on each build
+        working-directory: ${{ runner.temp }}/ordering-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          AGENTBUS_INSTALL_DIR="$RUNNER_TEMP/main-install/bin" AGENTBUS_VERSION="$MAIN_VERSION" \
+            AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/main-release" sh install.sh > "$EVIDENCE/main-install.log" 2>&1
+          AGENTBUS_INSTALL_DIR="$RUNNER_TEMP/candidate-install/bin" AGENTBUS_VERSION="$CANDIDATE_VERSION" \
+            AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/candidate-release" sh install.sh > "$EVIDENCE/candidate-install.log" 2>&1
+          for variant in main candidate; do
+            bin="$RUNNER_TEMP/$variant-install/bin/agentbus"
+            expected=$(awk '{print $1}' "$EVIDENCE/main-binary.sha256")
+            if [[ "$variant" == candidate ]]; then
+              expected=$(awk '{print $1}' "$RUNNER_TEMP/candidate-release/target-binary.sha256")
+            fi
+            printf '%s  %s\n' "$expected" "$bin" | sha256sum --check
+            "$bin" version > "$EVIDENCE/$variant-installed-version.log"
+            sha256sum "$bin" > "$EVIDENCE/$variant-installed.sha256"
+            for repeat in 1 2 3; do
+              set +e
+              CGO_ENABLED=1 AGENTBUS_PACKAGE_TO="$bin" go test -race -tags integration \
+                -timeout 8m -count=1 -json -run '^TestPackagedUpdateAskReadOrdering$' ./cmd/agentbus \
+                > "$EVIDENCE/$variant-$repeat-tests.json" 2> "$EVIDENCE/$variant-$repeat-tests.stderr"
+              code=$?
+              set -e
+              printf '%s\n' "$code" > "$EVIDENCE/$variant-$repeat-exit.txt"
+            done
+            sha256sum --check "$EVIDENCE/$variant-installed.sha256"
+          done
+          git diff --exit-code
+          test "$(git write-tree)" = "$CHECK_TREE"
+          git write-tree > "$EVIDENCE/post-test.tree"
+          set +e
+          python3 "$GITHUB_WORKSPACE/tools/pr257-ordering/check-order.py" "$EVIDENCE"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$EVIDENCE/classifier-exit.txt"
+          cat "$EVIDENCE/ordering-summary.json" >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+      - name: Preserve actual ordering evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr257-order-evidence-${{ github.run_id }}
+          path: ${{ env.EVIDENCE }}
+          retention-days: 14
+          if-no-files-found: error
