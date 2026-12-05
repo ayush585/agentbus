@@ -166,14 +166,17 @@ func (q *Queue) putAwayWhy(tx *sql.Tx, team, id string, ws ids.WorkspaceID, fork
 	if used {
 		return KeptUsed, nil
 	}
+	st, err := q.applied(ws)
+	if err != nil {
+		return KeptNoRecord, nil
+	}
+	if len(st.Unrecorded) > 0 {
+		return KeptUnapplied, nil
+	}
 	if fork {
 		// A workspace made from another's copy is never applied: its changes
 		// are in the record, so its copy holds nothing it must keep.
 		return "", nil
-	}
-	st, err := q.applied(ws)
-	if err != nil {
-		return KeptNoRecord, nil
 	}
 	if !st.Settled() {
 		return KeptUnapplied, nil
