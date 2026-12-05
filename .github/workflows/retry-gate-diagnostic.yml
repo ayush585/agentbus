@@ -28,7 +28,7 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir diagnostic
           git worktree add --detach "$RUNNER_TEMP/diagnostic-core" 2af2b56eecb68052a6544989c189bd77c61a2293 || exit 2
           cd "$RUNNER_TEMP/diagnostic-core"
@@ -40,20 +40,19 @@ jobs:
           git write-tree > "$output/tree.txt"
           go version > "$output/go.txt"
           go env GOOS GOARCH CGO_ENABLED >> "$output/go.txt"
-          go test -count=1 -v ./tools/releasecheck > "$output/releasecheck.log" 2>&1
-          release_exit=$?
+          release_exit=0
+          go test -count=1 -v ./tools/releasecheck > "$output/releasecheck.log" 2>&1 || release_exit=$?
           printf '%s\n' "$release_exit" > "$output/releasecheck.exit"
+          process_exit=0
           go test -race -tags integration -count=1 -timeout=10m -v \
             -run '^(TestXProcWorkspaceActionsAnswerAtOnce|TestXProcCloseRebuildPreservesBase|TestXProcStopWhileTheCopyIsMade|TestXProcUpdateDuringATurn|TestUpdateFromFolderCleanThenApply|TestUpdateFromFolderConflictChangesNothing|TestMergeLeavesMarkersThenApply)$' \
-            ./cmd/agentbus > "$output/process.log" 2>&1
-          process_exit=$?
+            ./cmd/agentbus > "$output/process.log" 2>&1 || process_exit=$?
           printf '%s\n' "$process_exit" > "$output/process.exit"
           focused_exit=0
           if [[ "$VARIANT" == patched ]]; then
             go test -race -tags integration -count=3 -timeout=5m -v \
               -run '^(TestTurnRetryVisibility|TestTurnRetrySchema|TestXProcTurnRetryVisibility)$' \
-              ./api ./cmd/agentbus > "$output/retry-focused.log" 2>&1
-            focused_exit=$?
+              ./api ./cmd/agentbus > "$output/retry-focused.log" 2>&1 || focused_exit=$?
             printf '%s\n' "$focused_exit" > "$output/retry-focused.exit"
           fi
           git diff --exit-code > "$output/unstaged.diff" || exit 2
