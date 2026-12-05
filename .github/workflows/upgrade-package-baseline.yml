@@ -1,4 +1,4 @@
-name: Copy workspace package upgrade baseline
+name: Copy workspace candidate upgrade and fresh checks
 
 on:
   push:
@@ -20,14 +20,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
-      CHECK_TREE: 8bf8e4fb26f88e8b738a7c97bb4d3b4286eeea6d
+      BASE_SHA: 0a6e71b11a4371d7f15b82b43cf4e1e56e780978
+      CHECK_TREE: 4255dfce8396f73256b830048ab04377a04e0cb6
       PATCH_SHA256: 3f608cea3c9a28b335300461e4e2d92acaac89eca3ea9e58c8301e018e9c69c7
       SOURCE_SHA: ab80ec540b824bf52d40cd27fa7f92665d9e2a5c
       SOURCE_ARTIFACT: '15891885063'
       SOURCE_DIGEST: 1ad966ab9aecb84421b0f0b124aa634e898dffd321cb4c48015e1e7c42a58a1d
       COCKPIT_SHA: 540502be81c88d9c0fd21723a214b8a1dc26b559
-      TARGET_VERSION: 0.6.12-baseline-d9fe2e4
+      TARGET_VERSION: 0.6.12-pr254-0a6e71b
       EVIDENCE: ${{ github.workspace }}/upgrade-evidence
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
@@ -64,6 +64,7 @@ jobs:
           cp "$RUNNER_TEMP/source-artifact/release/checksums.txt" "$EVIDENCE/source-checksums.txt"
           patch="$GITHUB_WORKSPACE/tools/upgrade-ci/launch-check.patch"
           printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git fetch https://github.com/StaysUp/agentbus.git "$BASE_SHA"
           git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/upgrade-check" "$BASE_SHA"
           git -C "$RUNNER_TEMP/upgrade-check" apply --index "$patch"
           test "$(git -C "$RUNNER_TEMP/upgrade-check" write-tree)" = "$CHECK_TREE"
@@ -72,14 +73,15 @@ jobs:
             printf 'carrier=%s\nbase=%s\ncheck_tree=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$CHECK_TREE"
             printf 'source=unpublished official v0.6.11 CI candidate\nsource_commit=%s\n' "$SOURCE_SHA"
             printf 'source_artifact=%s\nsource_artifact_sha256=%s\n' "$SOURCE_ARTIFACT" "$SOURCE_DIGEST"
-            printf 'target=packaged current-main baseline; fixes #211/#248 pending\n'
+            printf 'target=packaged unmerged PR254 candidate for #248; #211 still pending\n'
             printf 'target_version=%s\ncockpit_commit=%s\n' "$TARGET_VERSION" "$COCKPIT_SHA"
             uname -a
             go version
             node --version
           } | tee "$EVIDENCE/provenance.log"
 
-      - name: Package the current-main baseline
+      - name: Package the exact PR254 candidate
+        id: package
         working-directory: ${{ runner.temp }}/upgrade-check
         shell: bash
         run: |
@@ -151,13 +153,14 @@ jobs:
             done
           done
           {
-            echo 'Official unpublished v0.6.11 CI package → packaged d9fe2e4 baseline.'
-            echo 'This is a baseline, not certification of the pending #211/#248 fixes.'
+            echo 'Official unpublished v0.6.11 CI package → packaged PR254 commit 0a6e71b.'
+            echo 'This is an unmerged #248 candidate; #211 is still pending.'
             printf 'Launch upgrade check exit code: **%s**.\n' "$status"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
       - name: Check in-turn updates across the packaged restart
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         working-directory: ${{ runner.temp }}/upgrade-check
         shell: bash
         run: |
@@ -170,27 +173,35 @@ jobs:
           AGENTBUS_INSTALL_DIR="$RUNNER_TEMP/package-to/bin" AGENTBUS_VERSION="$TARGET_VERSION" \
             AGENTBUS_RELEASE_URL="file://$RUNNER_TEMP/target-release" \
             sh install.sh 2>&1 | tee "$EVIDENCE/lifecycle-target-install.log"
-          set +e
-          CGO_ENABLED=1 AGENTBUS_PACKAGE_FROM="$RUNNER_TEMP/package-from/bin/agentbus" \
-            AGENTBUS_PACKAGE_TO="$RUNNER_TEMP/package-to/bin/agentbus" \
-            go test -race -tags integration -timeout 12m -run '^TestPackagedCopyUpgrade$' \
-              -count=1 -json ./cmd/agentbus > "$EVIDENCE/lifecycle-tests.json" 2>&1
-          status=$?
-          set -e
-          printf '%s\n' "$status" > "$EVIDENCE/lifecycle-exit-code.txt"
-          # These logs contain fixture observations only, not the agent's
-          # command arguments, authorization headers, tokens or data homes.
-          jq -r 'select(.Output) | .Output' "$EVIDENCE/lifecycle-tests.json" |
-            tee "$EVIDENCE/lifecycle-tests.log"
-          {
-            echo '### Issue-specific packaged upgrade acceptance checks'
-            echo 'Unpublished v0.6.11 candidate → unfixed current-main package.'
-            echo 'The baseline is expected to expose #211/#248. A fixed release must pass every case.'
-            jq -r 'select(.Test and (.Action == "pass" or .Action == "fail" or .Action == "skip")) |
-              "- \(.Test): **\(.Action)**"' "$EVIDENCE/lifecycle-tests.json"
-            printf 'Acceptance test exit code: **%s** (failure is not masked).\n' "$status"
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
+          # Always run both histories. A failure in the upgrade must not skip
+          # a workspace whose entire life was on the candidate.
+          failed=0
+          for history in upgrade fresh; do
+            from="$RUNNER_TEMP/package-from/bin/agentbus"
+            if [[ "$history" == fresh ]]; then
+              from="$RUNNER_TEMP/package-to/bin/agentbus"
+            fi
+            set +e
+            CGO_ENABLED=1 AGENTBUS_PACKAGE_FROM="$from" \
+              AGENTBUS_PACKAGE_TO="$RUNNER_TEMP/package-to/bin/agentbus" \
+              go test -race -tags integration -timeout 12m -run '^TestPackagedCopyUpgrade$' \
+                -count=1 -json ./cmd/agentbus > "$EVIDENCE/$history-tests.json" 2>&1
+            status=$?
+            set -e
+            printf '%s\n' "$status" > "$EVIDENCE/$history-exit-code.txt"
+            jq -r 'select(.Output) | .Output' "$EVIDENCE/$history-tests.json" |
+              tee "$EVIDENCE/$history-tests.log"
+            {
+              printf '### Packaged %s acceptance checks\n' "$history"
+              echo 'Candidate: PR254 0a6e71b (#248); #211 remains pending.'
+              echo 'Upgrade starts on unpublished v0.6.11; fresh starts on the candidate. Both restart on the candidate.'
+              jq -r 'select(.Test and (.Action == "pass" or .Action == "fail" or .Action == "skip")) |
+                "- \(.Test): **\(.Action)**"' "$EVIDENCE/$history-tests.json"
+              printf 'Acceptance test exit code: **%s** (failure is not masked).\n' "$status"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$status" != 0 ]]; then failed=1; fi
+          done
+          exit "$failed"
 
       - name: Preserve observations
         if: always()
