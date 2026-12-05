@@ -1,0 +1,279 @@
+diff --git a/cmd/agentbus/retry_close_xprocess_integration_test.go b/cmd/agentbus/retry_close_xprocess_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c4666a2ed2c8946120465e9b1f2a813a37f89f6
+--- /dev/null
++++ b/cmd/agentbus/retry_close_xprocess_integration_test.go
+@@ -0,0 +1,273 @@
++//go:build integration
++
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/api"
++	"github.com/staysup/agentbus/event"
++)
++
++// Compare the same outage and recovery with the copy left open and explicitly
++// closed during the retry's backoff. The server and runner are real processes;
++// only the agent, vendor and wall are the existing test stand-ins. Own replay
++// remains enabled. No person sends another turn after the failure.
++func TestXProcDelayedRetryAfterClose(t *testing.T) {
++	for _, closeCopy := range []bool{false, true} {
++		name := "left_open"
++		if closeCopy {
++			name = "explicit_close"
++		}
++		t.Run(name, func(t *testing.T) {
++			const backoff = 30 * time.Second
++			folder := t.TempDir()
++			if err := os.WriteFile(filepath.Join(folder, "base.txt"), []byte("before outage\n"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			// The first turn succeeds and leaves unapplied work, then this
++			// loopback vendor stops listening. The next turn fails on dial.
++			v := newAwayVendor(t, "prepare the copy")
++			x := startServerEnv(t, []string{
++				"AGENTBUS_TEST_UPSTREAM=" + v.url(),
++				"AGENTBUS_TEST_RETRY_MS=30000",
++			}, "claude")
++			// Use a full copy on every host: its files can be observed outside
++			// the runner's mount namespace, including after Close removes it.
++			req, err := http.NewRequest("PATCH", x.base+"/api/v0/settings/permissions",
++				strings.NewReader(`{"isolation":"copy"}`))
++			if err != nil {
++				t.Fatal(err)
++			}
++			req.Header.Set("Authorization", "Bearer "+x.tok)
++			req.Header.Set("Content-Type", "application/json")
++			req.Header.Set("If-Match", "*")
++			resp, err := http.DefaultClient.Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			body, err := io.ReadAll(resp.Body)
++			resp.Body.Close()
++			if err != nil || resp.StatusCode != 200 {
++				t.Fatalf("set copy backend: %d %s (%v)", resp.StatusCode, body, err)
++			}
++			if code, raw := x.get("/api/v0/settings/permissions"); code != 200 || !strings.Contains(string(raw), `"isolation":"copy"`) {
++				t.Fatalf("read copy backend: %d %s", code, raw)
++			}
++			report := filepath.Join(t.TempDir(), "agent-files.jsonl")
++			x.setAgentEnv("AGENTBUS_FAKE_BODY="+retryBody,
++				"AGENTBUS_FAKE_FAIL_5XX=1",
++				"AGENTBUS_FAKE_FILES="+report,
++				"AGENTBUS_FAKE_WRITE=draft.txt=unapplied work\n",
++				`AGENTBUS_FAKE_STDOUT={"type":"result","subtype":"success","result":"done","session_id":"retry-close"}`)
++			x.addRunner("far", folder)
++			waitWallReport(t, x, "far")
++			f := x.folders()[0]
++
++			readTurn := func(id string) api.Turn {
++				t.Helper()
++				code, raw := x.get("/api/v0/turns/" + id)
++				var one api.OneTurn
++				if code != 200 || json.Unmarshal(raw, &one) != nil {
++					t.Fatalf("read turn %s: %d %s", id, code, raw)
++				}
++				return one.Turn
++			}
++			ended := func(id string) bool {
++				switch readTurn(id).State {
++				case "finished", "failed", "stopped":
++					return true
++				}
++				return false
++			}
++			type seen struct {
++				Cwd   string            `json:"cwd"`
++				Files map[string]string `json:"files"`
++			}
++			reports := func() []seen {
++				t.Helper()
++				fh, err := os.Open(report)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer fh.Close()
++				var out []seen
++				sc := bufio.NewScanner(fh)
++				for sc.Scan() {
++					var s seen
++					if err := json.Unmarshal(sc.Bytes(), &s); err != nil {
++						t.Fatal(err)
++					}
++					out = append(out, s)
++				}
++				if err := sc.Err(); err != nil {
++					t.Fatal(err)
++				}
++				return out
++			}
++
++			code, first := x.startTurnX(map[string]any{"agent": "claude",
++				"folder_ref": f.Ref, "machine": f.Machine, "isolate": true, "prompt": "prepare the copy"})
++			if code/100 != 2 || first.Session == "" {
++				t.Fatalf("first turn: %d %+v", code, first)
++			}
++			waitForN(t, "the first turn to end", retryWait, func() bool { return ended(first.Turn) })
++			if got := readTurn(first.Turn); got.State != "finished" {
++				t.Fatalf("first turn: %+v", got)
++			}
++			initial := reports()
++			if len(initial) != 1 || initial[0].Cwd == "" || initial[0].Cwd == folder || !v.isDown() {
++				t.Fatalf("copy and outage not established: reports=%+v vendor_down=%v", initial, v.isDown())
++			}
++			copyDir := initial[0].Cwd
++			if b, err := os.ReadFile(filepath.Join(copyDir, "draft.txt")); err != nil || string(b) != "unapplied work\n" {
++				t.Fatalf("unapplied copy work: %q %v", b, err)
++			}
++			code, raw := x.get("/api/v0/sessions/" + first.Session)
++			var session struct {
++				Session struct {
++					Workspace string `json:"workspace"`
++				} `json:"session"`
++			}
++			if code != 200 || json.Unmarshal(raw, &session) != nil || session.Session.Workspace == "" {
++				t.Fatalf("session workspace: %d %s", code, raw)
++			}
++			ws := session.Session.Workspace
++			closed := func() *time.Time {
++				t.Helper()
++				code, raw := x.get("/api/v0/workspaces/" + ws)
++				var w struct {
++					Closed *time.Time `json:"closed"`
++				}
++				if code != 200 || json.Unmarshal(raw, &w) != nil {
++					t.Fatalf("workspace: %d %s", code, raw)
++				}
++				return w.Closed
++			}
++			code, failed := x.startTurnX(map[string]any{"session": first.Session, "agent": "claude", "prompt": "continue the work"})
++			if code/100 != 2 {
++				t.Fatalf("outage turn: %d %+v", code, failed)
++			}
++			var retry string
++			waitForN(t, "the failed turn and its queued retry", retryWait, func() bool {
++				if readTurn(failed.Turn).State != "failed" {
++					return false
++				}
++				rs := x.retries(first.Session)
++				if len(rs) != 1 {
++					return false
++				}
++				retry = rs[0].ID
++				return rs[0].State == "queued" && rs[0].Origin.Turn == failed.Turn
++			})
++			queued := readTurn(retry)
++			if queued.Asked == nil || !queued.Started.IsZero() {
++				t.Fatalf("retry was not waiting: %+v", queued)
++			}
++			// continueTurn uses the same now for created (API asked) and
++			// not_before. Check the action happened within that backoff.
++			due := queued.Asked.Add(backoff)
++			t.Logf("outage: workspace=%s failed=%s retry=%s asked=%s due=%s copy=%s",
++				ws, failed.Turn, retry, queued.Asked.Format(time.RFC3339Nano), due.Format(time.RFC3339Nano), copyDir)
++			var closeEvent event.Event
++			if closeCopy {
++				closeEvent = x.act(ws, "close", nil)
++				if closeEvent.Kind != event.WorkspaceClosed {
++					t.Fatalf("inconclusive: Close outcome: %+v", closeEvent)
++				}
++				t.Logf("Close completed: event=%s at=%s", closeEvent.ID, closeEvent.Time.Format(time.RFC3339Nano))
++				if closed() == nil {
++					t.Fatal("Close did not make the workspace read closed")
++				}
++				if _, err := os.Stat(copyDir); !os.IsNotExist(err) {
++					t.Fatalf("Close did not remove the copy: %v", err)
++				}
++			}
++			if !time.Now().Before(due) || readTurn(retry).State != "queued" {
++				t.Fatalf("inconclusive: retry no longer waiting before recovery: %+v, due=%s", readTurn(retry), due)
++			}
++			// Both cases get exactly this person-side edit and vendor recovery.
++			// A retained copy sees the old file and draft; a rebuilt one sees
++			// the new file and not the draft that Close intentionally discarded.
++			// This says nothing about the old turn's changes kept on control.
++			if err := os.WriteFile(filepath.Join(folder, "base.txt"), []byte("edited during outage\n"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			v.back()
++			recoveredAt := time.Now()
++			if got := readTurn(retry); !recoveredAt.Before(due) || !got.Started.IsZero() || got.State != "queued" {
++				t.Fatalf("inconclusive: recovery missed the queued retry's backoff: recovered=%s due=%s turn=%+v",
++					recoveredAt.Format(time.RFC3339Nano), due.Format(time.RFC3339Nano), got)
++			}
++			waitForN(t, "the retry to settle after recovery (a queued timeout is inconclusive)", backoff+retryWait,
++				func() bool { return ended(retry) })
++			got := readTurn(retry)
++			after := reports()
++			_, copyErr := os.Stat(copyDir)
++			closedAfter := closed()
++			turns, retries := x.turnsIn(first.Session), x.retries(first.Session)
++			code, raw = x.get("/api/v0/sessions/" + first.Session + "/events")
++			var page api.Page
++			if code != 200 || json.Unmarshal(raw, &page) != nil || page.NextAfter != nil {
++				t.Fatalf("inconclusive: session event page is unreadable or incomplete: %d %s", code, raw)
++			}
++			counts := map[event.Kind]int{}
++			for _, rawEvent := range page.Events {
++				var e event.Event
++				if err := json.Unmarshal(rawEvent, &e); err != nil {
++					t.Fatal(err)
++				}
++				counts[e.Kind]++
++			}
++			observation, err := json.Marshal(map[string]any{
++				"mode": name, "workspace": ws, "first": first.Turn, "failed": failed.Turn, "retry": retry,
++				"retry_asked": queued.Asked, "retry_due": due, "recovered_at": recoveredAt,
++				"close_event": closeEvent.ID, "closed_at": closeEvent.Time,
++				"retry_state": got.State, "retry_started": got.Started,
++				"closed_after": closedAfter, "copy_exists": copyErr == nil, "vendor_calls": v.calls(),
++				"turn_count": len(turns), "retry_count": len(retries), "reports": after,
++				"session_event_counts": counts,
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Logf("RETRY_CLOSE_OBSERVATION %s", observation)
++			if len(turns) != 3 || len(retries) != 1 || retries[0].ID != retry {
++				t.Fatalf("inconclusive: expected two person turns and exactly one retry: turns=%+v retries=%+v", turns, retries)
++			}
++			if b, err := os.ReadFile(filepath.Join(folder, "base.txt")); err != nil || string(b) != "edited during outage\n" {
++				t.Fatalf("person's folder changed: %q %v", b, err)
++			}
++			if _, err := os.Stat(filepath.Join(folder, "draft.txt")); !os.IsNotExist(err) {
++				t.Fatalf("unapplied draft reached the person's folder: %v", err)
++			}
++			if got.State != "finished" || got.Started.IsZero() || closedAfter != nil || copyErr != nil ||
++				v.calls() != 2 || len(after) != 2 || after[1].Cwd != copyDir ||
++				counts[event.RunStarted] != 3 || counts[event.RunEnded] != 3 {
++				t.Fatalf("inconclusive: recovery did not complete exactly once in the copy: %s", observation)
++			}
++			if closeCopy {
++				_, hasDraft := after[1].Files["draft.txt"]
++				if !got.Started.After(closeEvent.Time) || !closeEvent.Time.Before(due) ||
++					after[1].Files["base.txt"] != "edited during outage\n" || hasDraft {
++					t.Fatalf("inconclusive: expected a post-Close fresh copy, not the retained copy: %s", observation)
++				}
++				t.Log("RETRY_AFTER_CLOSE_RECREATED_COPY: a previously queued automatic retry finished after explicit Close, in a fresh copy, without another person turn")
++			} else {
++				if after[1].Files["base.txt"] != "before outage\n" || after[1].Files["draft.txt"] != "unapplied work\n" {
++					t.Errorf("open-workspace recovery lost the existing copy: %+v", after)
++				} else {
++					t.Log("LEFT_OPEN_RECOVERED_EXISTING_COPY: one automatic retry finished with the original base and unapplied draft")
++				}
++			}
++		})
++	}
++}

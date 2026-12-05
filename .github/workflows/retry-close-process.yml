@@ -1,0 +1,70 @@
+name: Retry after Close process diagnostic
+
+on:
+  push:
+    branches: [codex/retry-close-process]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      EXPECTED_TREE: 84612e90c273ec7fc6b6e591916d0ca58cc82c10
+      PATCH_SHA256: 66b1593755e95f4820c6191fac2363294783144641d196e340e2c99034069870
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/retry-close-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct diagnostic on exact main
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/retry-close-ci/diagnostic.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/retry-close" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/retry-close" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/retry-close" write-tree)" = "$EXPECTED_TREE"
+          git -C "$RUNNER_TEMP/retry-close" diff --exit-code
+          {
+            printf 'carrier=%s\nbase=%s\ndiagnostic_tree=%s\npatch_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$EXPECTED_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Compare recovery with and without explicit Close three times
+        working-directory: ${{ runner.temp }}/retry-close
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -json -race -tags integration -count=3 -timeout=12m \
+            -run '^TestXProcDelayedRetryAfterClose$' ./cmd/agentbus \
+            > "$LOGS/focused.jsonl" 2> "$LOGS/focused.stderr"
+          code=$?
+          set -e
+          printf '%s\n' "$code" > "$LOGS/focused.exit"
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          python3 "$GITHUB_WORKSPACE/tools/retry-close-ci/check.py" "$LOGS"
+      - name: Preserve evidence including unexpected failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retry-close-process-${{ github.run_id }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
