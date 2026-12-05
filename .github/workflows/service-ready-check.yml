@@ -1,0 +1,97 @@
+name: Service readiness shutdown diagnostic
+
+on:
+  push:
+    branches: [codex/service-ready-check]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        variant: [baseline, candidate]
+        include:
+          - variant: baseline
+            tree: 9b6ca0aac8e1884c027c03a7ba5ca7c0f7cb2887
+            patch_sha256: 4734daa8fbd21a7d61936582fcd61f837c655843d7d21907feadb6aef387c56b
+          - variant: candidate
+            tree: a537652960c5c3c78ac2a68af569c127b3bdcd17
+            patch_sha256: be76ee49424a4fbf87fb8ab64861c781b4e0b9c388e2c1693abbbddc9a2c6e7c
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      SOURCE_TREE: ${{ matrix.tree }}
+      VARIANT: ${{ matrix.variant }}
+      PATCH_SHA256: ${{ matrix.patch_sha256 }}
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/service-ready-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct the pinned baseline or candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/service-ready-ci/$VARIANT.patch"
+          python3 -c 'import hashlib,sys; assert hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()==sys.argv[2]' "$patch" "$PATCH_SHA256"
+          git fetch https://github.com/StaysUp/agentbus.git "$BASE_SHA"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/service-ready" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/service-ready" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/service-ready" write-tree)" = "$SOURCE_TREE"
+          git -C "$RUNNER_TEMP/service-ready" diff --exit-code
+          {
+            printf 'carrier=%s\nbase=%s\nvariant=%s\nsource_tree=%s\npatch_sha256=%s\n' \
+              "$GITHUB_SHA" "$BASE_SHA" "$VARIANT" "$SOURCE_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Download modules before collecting test stderr
+        working-directory: ${{ runner.temp }}/service-ready
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod download > "$LOGS/module-download.log" 2>&1
+      - name: Observe held output and ordinary shutdown three times each
+        working-directory: ${{ runner.temp }}/service-ready
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run the ordinary control even if the forced-schedule contract fails.
+          set +e
+          go test -json -race -tags integration -count=3 -timeout=5m \
+            -run '^TestServiceReadyBeforeOutputHandlesSIGTERM$' ./cmd/agentbus \
+            > "$LOGS/forced.jsonl" 2> "$LOGS/forced.stderr"
+          forced=$?
+          go test -json -race -tags integration -count=3 -timeout=5m \
+            -run '^TestServiceRecordsItsAddress$' ./cmd/agentbus \
+            > "$LOGS/control.jsonl" 2> "$LOGS/control.stderr"
+          control=$?
+          set -e
+          printf '%s\n' "$forced" > "$LOGS/forced.exit"
+          printf '%s\n' "$control" > "$LOGS/control.exit"
+          git diff --exit-code
+          test "$(git write-tree)" = "$SOURCE_TREE"
+          git write-tree > "$LOGS/post-tree.txt"
+          python3 "$GITHUB_WORKSPACE/tools/service-ready-ci/check.py" "$LOGS" "$VARIANT"
+      - name: Preserve raw observations and unexpected failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: service-ready-${{ matrix.os }}-${{ matrix.variant }}-${{ github.run_id }}
+          path: service-ready-logs
+          retention-days: 14
+          if-no-files-found: error

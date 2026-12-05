@@ -1,0 +1,173 @@
+diff --git a/cmd/agentbus/service_ready_shutdown_integration_test.go b/cmd/agentbus/service_ready_shutdown_integration_test.go
+new file mode 100644
+index 0000000..c8536a4
+--- /dev/null
++++ b/cmd/agentbus/service_ready_shutdown_integration_test.go
+@@ -0,0 +1,167 @@
++//go:build integration && (linux || darwin)
++
++package main
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++)
++
++const serviceReadyChild = "AGENTBUS_SERVICE_READY_CHILD"
++const serviceReadyBarrier = "stdout-blocked"
++
++// This forces the post-listening output to remain in progress while SIGTERM
++// arrives. It tests the readiness contract, not the natural schedule of a
++// previously observed CI failure. Only the child registers or receives signals.
++func TestServiceReadyBeforeOutputHandlesSIGTERM(t *testing.T) {
++	if os.Getenv(serviceReadyChild) == "1" {
++		out := &heldServiceOutput{t: t, home: os.Getenv("AGENTBUS_HOME")}
++		if code := run([]string{"server", "-listen", "127.0.0.1:0"}, os.Getenv, out, os.Stderr); code != 0 {
++			t.Fatalf("server returned %d", code)
++		}
++		return
++	}
++
++	home := t.TempDir() // The parent owns it until its child has been joined.
++	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, os.Args[0],
++		"-test.run=^TestServiceReadyBeforeOutputHandlesSIGTERM$", "-test.timeout=20s", "-test.v")
++	for _, entry := range os.Environ() {
++		key, _, _ := strings.Cut(entry, "=")
++		if !strings.HasPrefix(key, "AGENTBUS_") && key != "HOME" && key != "TMPDIR" {
++			cmd.Env = append(cmd.Env, entry)
++		}
++	}
++	cmd.Env = append(cmd.Env, serviceReadyChild+"=1", "AGENTBUS_HOME="+home, "HOME="+home, "TMPDIR="+home)
++	cmd.WaitDelay = time.Second
++	var stdout, stderr bytes.Buffer
++	cmd.Stdout, cmd.Stderr = &stdout, &stderr
++	release, err := cmd.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer release.Close()
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	var waitErr error
++	go func() {
++		waitErr = cmd.Wait()
++		close(done)
++	}()
++	t.Cleanup(func() {
++		cancel()
++		<-done // Never remove the child's data folder while it is still alive.
++	})
++
++	barrier := filepath.Join(home, serviceReadyBarrier)
++	tick := time.NewTicker(10 * time.Millisecond)
++	defer tick.Stop()
++	startLimit := time.NewTimer(10 * time.Second)
++	defer startLimit.Stop()
++waiting:
++	for {
++		if b, err := os.ReadFile(barrier); err == nil && string(b) == "held\n" {
++			break
++		}
++		select {
++		case <-done:
++			t.Fatalf("child exited before the stdout barrier: %v\n%s%s", waitErr, stdout.String(), stderr.String())
++		case <-startLimit.C:
++			t.Fatal("child did not reach the stdout barrier")
++		case <-tick.C:
++			continue waiting
++		}
++	}
++	path := filepath.Join(home, addressFile)
++	address, err := os.ReadFile(path)
++	if err != nil || !strings.HasPrefix(string(address), "http://127.0.0.1:") {
++		t.Fatalf("readiness barrier without a recorded loopback address: %v", err)
++	}
++	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
++		t.Fatalf("send SIGTERM while stdout is held: %v", err)
++	}
++
++	// Signal delivery is asynchronous. Keep the old code before Notify long
++	// enough to observe its default signal exit, rather than immediately
++	// releasing stdout and letting it register a handler for a pending signal.
++	hold := time.NewTimer(time.Second)
++	defer hold.Stop()
++	released := false
++	var releaseErr error
++	select {
++	case <-done:
++	case <-hold.C:
++		_, releaseErr = release.Write([]byte{1})
++		released = releaseErr == nil
++	}
++	stopLimit := time.NewTimer(10 * time.Second)
++	defer stopLimit.Stop()
++	select {
++	case <-done:
++	case <-stopLimit.C:
++		t.Fatal("child did not stop after SIGTERM and output release")
++	}
++
++	// Wait has joined both output-copy goroutines before these buffers are read.
++	t.Logf("child stderr:\n%s", stderr.String())
++	if !strings.Contains(stderr.String(), "listening on "+strings.TrimSpace(string(address))+",") {
++		t.Fatalf("stdout barrier was not preceded by the recorded listening address:\n%s", stderr.String())
++	}
++	after, addressErr := os.ReadFile(path)
++	retained := addressErr == nil && bytes.Equal(after, address)
++	term := false
++	var exit *exec.ExitError
++	if errors.As(waitErr, &exit) {
++		if status, ok := exit.Sys().(syscall.WaitStatus); ok {
++			term = status.Signaled() && status.Signal() == syscall.SIGTERM
++		}
++	}
++	t.Logf("SERVICE_READY_OBSERVATION released=%t sigterm_exit=%t address_retained=%t address_absent=%t wait=%v",
++		released, term, retained, errors.Is(addressErr, os.ErrNotExist), waitErr)
++	if term && retained {
++		t.Fatal("SERVICE_READY_UNHANDLED_SIGTERM: listening service terminated by SIGTERM and retained its address")
++	}
++	if releaseErr != nil || !released {
++		t.Fatalf("child stopped without a successful output release: release=%v wait=%v", releaseErr, waitErr)
++	}
++	if waitErr != nil {
++		t.Fatalf("child did not exit cleanly: %v\n%s%s", waitErr, stdout.String(), stderr.String())
++	}
++	if !errors.Is(addressErr, os.ErrNotExist) {
++		t.Fatalf("clean SIGTERM stop did not remove its address: %v", addressErr)
++	}
++}
++
++// run already accepts its output writer. Holding that writer needs no
++// production hook and does not alter signal disposition in the child.
++type heldServiceOutput struct {
++	t    *testing.T
++	home string
++	once sync.Once
++}
++
++func (w *heldServiceOutput) Write(p []byte) (int, error) {
++	w.once.Do(func() {
++		if err := os.WriteFile(filepath.Join(w.home, serviceReadyBarrier), []byte("held\n"), 0o600); err != nil {
++			w.t.Fatal(err)
++		}
++		var release [1]byte
++		if _, err := io.ReadFull(os.Stdin, release[:]); err != nil || release[0] != 1 {
++			w.t.Fatalf("stdout barrier release failed: %v", err)
++		}
++	})
++	return len(p), nil // No sign-in link is needed in the test transcript.
++}
