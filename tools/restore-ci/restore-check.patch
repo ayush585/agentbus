@@ -50,10 +50,10 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..61f53c1
+index 0000000..ccb506b
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,1127 @@
+@@ -0,0 +1,1164 @@
 +//go:build integration
 +
 +package main
@@ -300,13 +300,12 @@ index 0000000..61f53c1
 +	controlEnv := append(os.Environ(), "AGENTBUS_HOME="+x.serverHome, "HOME="+t.TempDir(),
 +		"AGENTBUS_TEST_UPSTREAM="+upstream.URL)
 +	controlMode := "server"
-+	var controlExtra []string
 +	if builtin {
-+		controlEnv, controlMode, controlExtra = runnerEnv, "up", []string{"-folder", folder}
++		controlEnv, controlMode = runnerEnv, "up"
 +		t.Log("default up layout: control and separate built-in runner share home; sibling copies and person's folder are outside backup")
 +	}
 +	controlArgs := func(addr string) []string {
-+		return append([]string{controlMode, "-listen", addr}, controlExtra...)
++		return []string{controlMode, "-listen", addr}
 +	}
 +	addr, stopControl := startPackageProcess(t, from, "source control", controlEnv, reListening, controlArgs("127.0.0.1:0")...)
 +	x.base, x.tok = "http://"+addr, readToken(t, x.serverHome)
@@ -325,6 +324,7 @@ index 0000000..61f53c1
 +	var stopRunner func()
 +	if builtin {
 +		stopRunner = observePackageBuiltin(t, from, "source runner", runnerHome, nil, stopControl)
++		registerPackageFolder(t, x, folder)
 +	} else {
 +		stopRunner = startPackageRunner(t, from, "source runner", runnerHome, runnerEnv, runnerArgs...)
 +	}
@@ -647,6 +647,43 @@ index 0000000..61f53c1
 +	if e.Applied != nil && e.Applied.Result == "applied" {
 +		checkPreview(false, nil)
 +	}
++}
++
++// ab80's up has no -folder option. Register the folder through the public API
++// once, as a client does. Subsequent starts use the saved registry unchanged.
++func registerPackageFolder(t *testing.T, x *xproc, folder string) {
++	t.Helper()
++	var machine string
++	waitForN(t, "the built-in machine is online", 30*time.Second, func() bool {
++		code, b := x.get("/api/v0/runners")
++		var out struct {
++			Runners []struct {
++				Machine string
++				Online  bool
++			}
++		}
++		if code != 200 || json.Unmarshal(b, &out) != nil || len(out.Runners) != 1 {
++			return false
++		}
++		machine = out.Runners[0].Machine
++		return out.Runners[0].Online && machine != ""
++	})
++	code, b := x.post("/api/v0/folders", map[string]any{"folder": folder, "machine": machine})
++	var c struct {
++		Job, State, Refused string
++		FolderRef           string `json:"folder_ref"`
++	}
++	if code != 202 || json.Unmarshal(b, &c) != nil || c.Job == "" {
++		t.Fatalf("register initial throwaway folder: %d %s", code, b)
++	}
++	waitForN(t, "the built-in folder check finishes", 30*time.Second, func() bool {
++		code, b := x.get("/api/v0/folder-checks/" + c.Job)
++		return code == 200 && json.Unmarshal(b, &c) == nil && c.State != "checking"
++	})
++	if c.State != "registered" || c.FolderRef == "" {
++		t.Fatalf("initial folder check: %+v", c)
++	}
++	t.Logf("initial built-in folder registered by public API on machine %s; restarts reuse this registry", machine)
 +}
 +
 +// Resolve links just as the installed binary does. A complete adjacent bundle
