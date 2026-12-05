@@ -114,7 +114,12 @@ func TestXProcRetryClientDemo(t *testing.T) {
 	}
 	// Recover the vendor before eligibility; the saved backoff still governs.
 	v.back()
-	waitForN(t, "same retry running", 40*time.Second, func() bool { return read(x, id)["state"] == "running" })
+	// The queue can say running before turn.started reaches the record.
+	// Capture the recorded start, not merely the earlier queue transition.
+	waitForN(t, "same retry has recorded start", 40*time.Second, func() bool {
+		turn := read(x, id)
+		return turn["state"] == "running" && turn["started"] != nil
+	})
 	running := snapshot("running")
 	if !reflect.DeepEqual(waiting["retry"], running["retry"]) {
 		t.Fatal("retry facts changed at start")
