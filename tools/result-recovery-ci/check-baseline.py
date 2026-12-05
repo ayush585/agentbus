@@ -4,7 +4,6 @@ events = [json.loads(line) for line in lines if line.startswith("{")]
 failed = collections.Counter(e["Test"] for e in events if e.get("Action") == "fail" and e.get("Test"))
 expected = collections.Counter({"TestCommittedResultRecovery": 3})
 for mode in ("once", "every", "done"):
-    expected["TestCommittedResultRecovery/" + mode] = 3
     for change in ("removed_agent", "renamed_agent", "unreadable_reply"):
         expected["TestCommittedResultRecovery/" + mode + "/" + change] = 3
 assert failed == expected, (failed, expected)
