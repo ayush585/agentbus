@@ -25,7 +25,8 @@ assert packages == [expected], packages
 assert not [e for e in events if e.get("Test") not in (None, name)]
 assert output.count("AHEAD independent workspace finished") == 3
 assert output.count("AHEAD accepted finish: all waiting turns finished") == 3
-for forbidden in ("DATA RACE", "panic:", "test timed out", "did not exit", "SIGQUIT"):
+for forbidden in ("DATA RACE", "panic:", "test timed out", "did not exit", "SIGQUIT",
+                  "TempDir RemoveAll cleanup", "cleanup timed out"):
     assert forbidden not in all_output, forbidden
 failures = [line for line in output.splitlines()
             if re.search(r"turnahead_xprocess_integration_test\.go:\d+:", line)

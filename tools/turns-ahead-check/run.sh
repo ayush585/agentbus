@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT=$(pwd)
 BASE=2af2b56eecb68052a6544989c189bd77c61a2293
-EXPECTED_TREE=24879aa8e49f84426f956e06d1b36e2fa74c3d08
+EXPECTED_TREE=9d8d6013f36f9a017e9be250a07a5f5059bf8b0c
 export GOTOOLCHAIN=local CGO_ENABLED=1
 mkdir -p "$ROOT/evidence"
 go mod download > "$ROOT/evidence/modules.log" 2>&1

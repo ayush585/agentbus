@@ -1,5 +1,5 @@
 diff --git a/api/routes.go b/api/routes.go
-index 2be1f98..9ce8a8b 100644
+index 2be1f98..af30425 100644
 --- a/api/routes.go
 +++ b/api/routes.go
 @@ -197,7 +197,7 @@ var routes = slices.Concat([]route{
@@ -7,12 +7,12 @@ index 2be1f98..9ce8a8b 100644
  			"one machine runs at most its turns at once of those at once (capacity in GET /api/v0/runners, which says how many are busy and waiting; by default what its runner reports), and the rest wait, oldest first.\n\n" +
  			"A session whose turn runs, or has turns waiting, is never refused: the new turn queues behind them and runs next, in order, " +
 -			"and ahead says how many of the session's turns are before it.\n\n" +
-+			"and ahead says how many jobs currently block it in its workspace's lane: turns of any session and workspace actions. A turn's process exit does not free that lane until control accepts its job's finish. Zero ahead does not promise a start; a runner and other scheduling conditions must also permit it.\n\n" +
++			"and ahead says how many jobs currently block it in its workspace's lane: turns of any session and workspace actions. A turn's process exit does not free that lane until its job ends on control. Zero ahead does not promise a start; a runner and other scheduling conditions must also permit it.\n\n" +
  			"A session made by POST /api/v0/sessions can take its next turn whatever its turns ran (a shell turn alone too), unless it is closed: AgentBus builds each turn's context from its own record, by own replay or with the earlier turns as text before the prompt, never only from a vendor's resume id. The session's resumable says so. Its next turn can still end failed, with the reason: for one, when own replay waits for a model call of an earlier turn whose request or reply is not stored yet. " +
  			"A session first seen from a terminal (no POST /api/v0/sessions made it) continues only by the vendor's resume, once a run gave it a resume id. Until then its turn is still queued, and ends failed with the reason (this session cannot be continued from here), so the record says what was tried. A delivered result (an on) into such a session ends the same way.\n\n" +
  			"A session a turn token opened reports to the opening turn's session, whoever starts the turn: by default once, when the session has nothing of its own in flight, with its latest turn's reply (POST /api/v0/sessions, report); a turn here adds no second delivery. To have the reply delivered to another session too, register an on over its session first (POST /api/v0/ons, event turn.completed, filter.session). The delivery field was removed in 0.6.8: a body that sends it is 410.\n\n" +
 diff --git a/api/runs.go b/api/runs.go
-index df28b5d..6e0ac45 100644
+index df28b5d..f255117 100644
 --- a/api/runs.go
 +++ b/api/runs.go
 @@ -62,12 +62,12 @@ type TurnRequest struct {
@@ -26,7 +26,7 @@ index df28b5d..6e0ac45 100644
  	// made this turn.
  	Existing bool `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
 -	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
-+	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many jobs currently block this turn in its workspace's lane, including turns of other sessions and queued workspace actions. A turn still counts after its process exits until control accepts its job's finish. Absent when no job blocks the lane; this does not promise a start, since a runner and other scheduling conditions must also permit it."`
++	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many jobs currently block this turn in its workspace's lane, including turns of other sessions and queued workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; this does not promise a start, since a runner and other scheduling conditions must also permit it."`
  }
  
  // idempotencyKey is the shape of any idempotency_key a request sends. It
@@ -58,7 +58,7 @@ index df28b5d..6e0ac45 100644
  
  // startedTurn is the job's turn once an attempt has started it, else "".
 diff --git a/api/turnview.go b/api/turnview.go
-index 26bfaaf..20e3d0c 100644
+index 26bfaaf..c8e76f4 100644
 --- a/api/turnview.go
 +++ b/api/turnview.go
 @@ -31,7 +31,7 @@ type Turn struct {
@@ -66,13 +66,13 @@ index 26bfaaf..20e3d0c 100644
  	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
  	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
 -	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
-+	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many jobs currently block it in its workspace's lane, including other sessions' turns and workspace actions. A turn still counts after its process exits until control accepts its job's finish. Absent when no job blocks the lane; a runner and other scheduling conditions must also permit a start."`
++	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many jobs currently block it in its workspace's lane, including other sessions' turns and workspace actions. A turn still counts after its process exits until its job ends on control. Absent when no job blocks the lane; a runner and other scheduling conditions must also permit a start."`
  }
  
  // TurnList is a page of turns.
 diff --git a/cmd/agentbus/turnahead_xprocess_integration_test.go b/cmd/agentbus/turnahead_xprocess_integration_test.go
 new file mode 100644
-index 0000000..74747c8
+index 0000000..241de10
 --- /dev/null
 +++ b/cmd/agentbus/turnahead_xprocess_integration_test.go
 @@ -0,0 +1,184 @@
@@ -94,8 +94,8 @@ index 0000000..74747c8
 +)
 +
 +// A finished agent can still hold its workspace while its runner's finish is
-+// travelling to control. Ahead must describe that lane until control accepts
-+// the finish, as Take does, even after run.ended has reached the record.
++// travelling to control. Ahead must describe that lane until the job ends on
++// control, as Take does, even after run.ended has reached the record.
 +func TestXProcAheadUntilRunnerFinishAccepted(t *testing.T) {
 +	x := startServer(t, "claude")
 +	x.setAgentEnv("AGENTBUS_FAKE_STDOUT=done")
