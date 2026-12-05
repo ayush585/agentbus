@@ -50,18 +50,20 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..0bea525
+index 0000000..815fb93
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,632 @@
 +//go:build integration
 +
 +package main
 +
 +import (
 +	"bufio"
++	"bytes"
 +	"context"
 +	"encoding/json"
++	"fmt"
 +	"io"
 +	"io/fs"
 +	"net/http"
@@ -70,6 +72,7 @@ index 0000000..0bea525
 +	"os/exec"
 +	"path/filepath"
 +	"regexp"
++	"runtime"
 +	"slices"
 +	"strings"
 +	"sync"
@@ -93,6 +96,11 @@ index 0000000..0bea525
 +	}
 +	if from == "" || to == "" {
 +		t.Fatal("both installed package binaries are required")
++	}
++	for _, bin := range []string{from, to} {
++		if err := packageBundlePresent(bin); err != nil {
++			t.Fatal(err)
++		}
 +	}
 +	for _, tc := range []struct {
 +		name        string
@@ -195,7 +203,7 @@ index 0000000..0bea525
 +		"CODEX_HOME="+t.TempDir())
 +	runnerEnv = append(runnerEnv, fakeLoginVars(t)...)
 +	runnerArgs := []string{"runner", "-server", x.base, "-name", "packaged", "-folder", folder}
-+	_, stopRunner := startPackageProcess(t, from, "source runner", runnerEnv, reRunnerReady, runnerArgs...)
++	stopRunner := startPackageRunner(t, from, "source runner", runnerHome, runnerEnv, runnerArgs...)
 +	x.waitFolders(1)
 +	folders := x.folders()
 +	code, body := x.postWorkspace(map[string]any{
@@ -285,9 +293,12 @@ index 0000000..0bea525
 +	write(permitFinish, "go")
 +	waitTurn(second)
 +	type preview struct {
-+		Unapplied bool
-+		Files     []struct{ Path string }
-+		Conflicts []json.RawMessage
++		Isolated, Unapplied, Stale, Truncated bool
++		Why                                   string
++		Count                                 int
++		NextBefore                            *int64 `json:"next_before"`
++		Files                                 []struct{ Path string }
++		Conflicts                             []json.RawMessage
 +	}
 +	wantPaths := []string{"d.txt"}
 +	if age {
@@ -297,7 +308,8 @@ index 0000000..0bea525
 +	code, body = x.get(previewPath)
 +	t.Logf("source Preview, workspace %s, turn %s: HTTP %d %s", ws.Workspace, second, code, body)
 +	var source preview
-+	if code != 200 || json.Unmarshal(body, &source) != nil || !source.Unapplied || len(source.Conflicts) != 0 {
++	if code != 200 || json.Unmarshal(body, &source) != nil || !source.Isolated || source.Why != "" ||
++		source.Stale || source.Truncated || source.NextBefore != nil || !source.Unapplied || len(source.Conflicts) != 0 {
 +		t.Fatalf("source Preview must work before the upgrade: HTTP %d %s", code, body)
 +	}
 +	var sourcePaths []string
@@ -335,7 +347,7 @@ index 0000000..0bea525
 +		waitForN(t, "target control's startup sweep", 20*time.Second, swept)
 +		t.Log("startup sweep reclaimed the unreferenced canary; runner cache is empty")
 +	}
-+	startPackageProcess(t, to, "target runner", runnerEnv, reRunnerReady, runnerArgs...)
++	startPackageRunner(t, to, "target runner", runnerHome, runnerEnv, runnerArgs...)
 +	x.waitFolders(1)
 +	wantContent := map[string]string{"a.txt": "original a\n", "b.txt": "original b\n", "d.txt": "second turn\n"}
 +	if age {
@@ -355,9 +367,10 @@ index 0000000..0bea525
 +			paths = append(paths, f.Path)
 +		}
 +		slices.Sort(paths)
-+		if p.Unapplied != unapplied || len(p.Conflicts) != 0 || !slices.Equal(paths, want) {
-+			t.Errorf("Preview after upgrade: unapplied=%v paths=%v conflicts=%d; want unapplied=%v paths=%v no conflicts",
-+				p.Unapplied, paths, len(p.Conflicts), unapplied, want)
++		if !p.Isolated || p.Why != "" || p.Stale || p.Truncated || p.NextBefore != nil ||
++			p.Unapplied != unapplied || p.Count != len(want) || len(p.Conflicts) != 0 || !slices.Equal(paths, want) {
++			t.Errorf("Preview after upgrade is not an open Copy with unapplied=%v paths=%v no conflicts: %s",
++				unapplied, want, body)
 +		}
 +	}
 +	checkPreview(true, wantPaths)
@@ -380,6 +393,182 @@ index 0000000..0bea525
 +	}
 +	if e.Applied != nil && e.Applied.Result == "applied" {
 +		checkPreview(false, nil)
++	}
++}
++
++// Resolve links just as the installed binary does. A complete adjacent bundle
++// is a precondition, not proof of selection: each runner must also report that
++// its own lock accepted its bundle. Never use this checkout's bundle number
++// or checksum to judge a different release.
++func packageBundlePresent(bin string) error {
++	exe, err := filepath.EvalSymlinks(bin)
++	if err != nil {
++		return err
++	}
++	bundles, err := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(exe)), "libexec", "agentbus-tools", "*"))
++	if err != nil {
++		return err
++	}
++	parts := []string{"node/bin/node", "git/libexec/git-core/git",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/index.js",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"}
++	if runtime.GOOS == "linux" {
++		parts = append(parts, "bwrap/bwrap", "socat/socat", "rg/rg")
++	}
++	for _, bundle := range bundles {
++		complete := true
++		for _, part := range parts {
++			info, err := os.Stat(filepath.Join(bundle, filepath.FromSlash(part)))
++			if err != nil || !info.Mode().IsRegular() {
++				complete = false
++				break
++			}
++		}
++		if complete {
++			return nil
++		}
++	}
++	return fmt.Errorf("package %s has no complete adjacent tools bundle", bin)
++}
++
++// The runtime line follows wall.Git's check of the binary's selected bundle
++// against its own complete hash and a successful bundled git --version.
++// Read only this start's log: the source's earlier line cannot vouch for target.
++func startPackageRunner(t *testing.T, bin, tag, home string, env []string, args ...string) func() {
++	t.Helper()
++	path := filepath.Join(home, "logs", "service.log")
++	before, err := os.ReadFile(path)
++	if err != nil && !os.IsNotExist(err) {
++		t.Fatal(err)
++	}
++	_, stop := startPackageProcess(t, bin, tag, env, reRunnerReady, args...)
++	after, err := os.ReadFile(path)
++	if err != nil || !packageBundleSince(after, before) {
++		t.Fatalf("%s did not select its own tools bundle", tag)
++	}
++	t.Logf("%s selected its own checked tools bundle", tag)
++	return stop
++}
++
++func packageBundleSince(log, before []byte) bool {
++	if !bytes.HasPrefix(log, before) {
++		return false
++	}
++	for _, line := range strings.SplitAfter(string(log[len(before):]), "\n") {
++		if strings.HasSuffix(line, " runner.tools git=bundle\n") {
++			return true
++		}
++	}
++	return false
++}
++
++func TestPackagedUpgradeRequiresBundle(t *testing.T) {
++	dir := t.TempDir()
++	bin := filepath.Join(dir, "bin", "agentbus")
++	if err := os.MkdirAll(filepath.Dir(bin), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(bin, []byte("versioned executable without its tools"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	// A version label and a prepared host PATH must not satisfy this check.
++	if err := packageBundlePresent(bin); err == nil {
++		t.Fatal("accepted an executable without its tools bundle")
++	}
++	bundle := filepath.Join(dir, "libexec", "agentbus-tools", "999")
++	parts := []string{"node/bin/node", "git/libexec/git-core/git",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/index.js",
++		"srt/node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js"}
++	if runtime.GOOS == "linux" {
++		parts = append(parts, "bwrap/bwrap", "socat/socat", "rg/rg")
++	}
++	for i, part := range parts {
++		path := filepath.Join(bundle, filepath.FromSlash(part))
++		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(path, []byte("fixture, not a runnable bundle"), 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if i < len(parts)-1 && packageBundlePresent(bin) == nil {
++			t.Fatalf("accepted an incomplete bundle after adding %s", part)
++		}
++	}
++	if err := packageBundlePresent(bin); err != nil {
++		t.Fatal(err)
++	}
++	// Complete files are only the preflight. An arbitrary number cannot
++	// pass selection unless this start's runtime reports its own checked bundle.
++	old := []byte("old runner.tools git=bundle\n")
++	if packageBundleSince(old, old) ||
++		packageBundleSince(append(old, []byte("new runner.tools git=refused\n")...), old) {
++		t.Fatal("a previous runner's bundle line vouched for the new runner")
++	}
++	if packageBundleSince([]byte("new runner.tools git=bundle\n"), old) ||
++		packageBundleSince(append(old, []byte("new runner.tools git=bundle")...), old) {
++		t.Fatal("accepted a replaced log or incomplete bundle record")
++	}
++	if !packageBundleSince(append(old, []byte("new runner.tools git=bundle\n")...), old) {
++		t.Fatal("did not recognize the new runner's bundle selection")
++	}
++}
++
++func TestPackagedUpgradeCleanPreview(t *testing.T) {
++	node, err := exec.LookPath("node")
++	if err != nil {
++		t.Skip("Node is needed to exercise the bundled JSON reader")
++	}
++	dir := t.TempDir()
++	installed := filepath.Join(dir, "libexec", "agentbus-tools", "999", "node", "bin", "node")
++	if err := os.MkdirAll(filepath.Dir(installed), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(node, installed); err != nil {
++		t.Fatal(err)
++	}
++	script, err := os.ReadFile(filepath.Join(root(t), "tools", "launch-check.sh"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	text := string(script)
++	start := strings.Index(text, "upgrade_clean_preview() {")
++	if start < 0 {
++		t.Fatal("missing upgrade_clean_preview")
++	}
++	end := strings.Index(text[start:], "\n}\n")
++	if end < 0 {
++		t.Fatal("unterminated upgrade_clean_preview")
++	}
++	fn := text[start : start+end+3]
++	clean := `{"workspace":"ws_test","isolated":true,"unapplied":false,"count":0,"files":[],"conflicts":[],"next_before":null}`
++	for _, tc := range []struct {
++		name, response string
++		ok             bool
++	}{
++		{"clean", clean, true},
++		{"malformed", clean[:len(clean)-1], false},
++		{"missing_fields", `{"unapplied":false}`, false},
++		{"closed", strings.Replace(clean, `"isolated":true`, `"isolated":false,"why":"workspace closed"`, 1), false},
++		{"not_applicable", strings.Replace(clean, `"count":0`, `"why":"cannot apply","count":0`, 1), false},
++		{"files", strings.Replace(clean, `"files":[]`, `"files":[{"path":"leftover.txt"}]`, 1), false},
++		{"conflicts", strings.Replace(clean, `"conflicts":[]`, `"conflicts":[{"path":"manual.txt"}]`, 1), false},
++		{"stale", strings.Replace(clean, `"count":0`, `"stale":true,"count":0`, 1), false},
++		{"another_workspace", strings.Replace(clean, "ws_test", "ws_other", 1), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cmd := exec.Command("sh", "-c", fn+`tmp=$1; copy_ws=ws_test; resp=$2; upgrade_clean_preview`, "sh", dir, tc.response)
++			out, err := cmd.CombinedOutput()
++			if (err == nil) != tc.ok {
++				t.Fatalf("accepted=%v, want %v: %v %s", err == nil, tc.ok, err, out)
++			}
++		})
++	}
++	if err := os.Remove(installed); err != nil {
++		t.Fatal(err)
++	}
++	cmd := exec.Command("sh", "-c", fn+`tmp=$1; copy_ws=ws_test; resp=$2; upgrade_clean_preview`, "sh", dir, clean)
++	if err := cmd.Run(); err == nil {
++		t.Fatal("used the host Node after the installed bundle was removed")
 +	}
 +}
 +
@@ -498,7 +687,7 @@ index 0000000..0bea525
 +	return func() bool { return !store.Has(canary) }
 +}
 diff --git a/tools/launch-check.sh b/tools/launch-check.sh
-index 2df78b5..69a76ae 100755
+index 2df78b5..917f084 100755
 --- a/tools/launch-check.sh
 +++ b/tools/launch-check.sh
 @@ -10,6 +10,10 @@
@@ -589,7 +778,7 @@ index 2df78b5..69a76ae 100755
    echo "the project of the launch check" > "$proj/README.md"
    new_session copy || return 1
    copy_ws=$ws
-@@ -318,6 +353,76 @@ step_copy() {
+@@ -318,6 +353,102 @@ step_copy() {
    [ ! -e "$proj/copy.txt" ] || { why="copy.txt reached the project before Apply"; return 1; }
  }
  
@@ -659,14 +848,40 @@ index 2df78b5..69a76ae 100755
 +    { why="Apply changed the person's hand edits"; return 1; }
 +  api GET "/api/v0/workspaces/$copy_ws/changes?fresh=true"
 +  printf '%s\n' "$resp" > "$tmp/applied-preview.json"
-+  [ "$code" = 200 ] && printf '%s' "$resp" | grep -q '"unapplied": *false' ||
-+    { why="Preview still shows unapplied work after Apply: $code $resp"; return 1; }
++  [ "$code" = 200 ] && upgrade_clean_preview ||
++    { why="Preview is not a clean, open Copy workspace after Apply: $code $resp"; return 1; }
++}
++
++# Use Node from this scratch install's tools, never a JSON parser on PATH.
++# Old and new bundle numbers may coexist; either bundled Node can read JSON.
++upgrade_clean_preview() {
++  for node in "$tmp"/libexec/agentbus-tools/*/node/bin/node; do
++    [ -x "$node" ] || continue
++    printf '%s' "$resp" | "$node" -e '
++      let text = "";
++      process.stdin.setEncoding("utf8");
++      process.stdin.on("data", part => text += part);
++      process.stdin.on("end", () => {
++        try {
++          const p = JSON.parse(text);
++          const clean = p.workspace === process.argv[1] && p.isolated === true &&
++            p.unapplied === false && p.count === 0 &&
++            Array.isArray(p.files) && p.files.length === 0 &&
++            Array.isArray(p.conflicts) && p.conflicts.length === 0 &&
++            p.next_before === null && !p.truncated && !p.stale && !p.why;
++          process.exitCode = clean ? 0 : 1;
++        } catch { process.exitCode = 1; }
++      });
++    ' "$copy_ws"
++    return $?
++  done
++  return 1
 +}
 +
  step_sandbox() {
    new_session sandbox || return 1
    # First a Sandbox turn under the default rules, which allow edits: it must
-@@ -365,6 +470,9 @@ step_apply() {
+@@ -365,6 +496,9 @@ step_apply() {
    done
    [ "$code" = 200 ] || { why="no apply outcome in 60s"; return 1; }
    [ "$(field kind)" = workspace.applied ] && [ "$(field result)" = applied ] || { why="the apply did not apply: $resp"; return 1; }
@@ -676,7 +891,7 @@ index 2df78b5..69a76ae 100755
    [ -f "$proj/copy.txt" ] || { why="the apply ran, and the project has no copy.txt"; return 1; }
    if [ "$real" = no ]; then
      [ "$(cat "$proj/copy.txt")" = "written by the launch check" ] || { why="copy.txt in the project does not hold what the turn wrote"; return 1; }
-@@ -411,7 +519,11 @@ trap 'step_stop >/dev/null 2>&1' EXIT
+@@ -411,7 +545,11 @@ trap 'step_stop >/dev/null 2>&1' EXIT
  trap 'exit 130' INT TERM
  
  failed=
