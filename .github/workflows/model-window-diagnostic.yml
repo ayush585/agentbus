@@ -1,0 +1,58 @@
+name: Model window main diagnostic
+
+on:
+  push:
+    branches: [codex/212-model-window-diagnostic]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      MAIN_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      DIAGNOSTIC_SHA256: 09058eb46a055edb1bd378648f99003b3c6f5d8136466540141b2422f2784483
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct unchanged main plus the exact diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s  %s\n' "$DIAGNOSTIC_SHA256" .github/diagnostics/window_diagnostic_integration_test.go | sha256sum -c -
+          test "$(git rev-parse HEAD^)" = "$MAIN_SHA"
+          git worktree add --detach "$RUNNER_TEMP/agentbus-main" "$MAIN_SHA"
+          cp .github/diagnostics/window_diagnostic_integration_test.go "$RUNNER_TEMP/agentbus-main/replay/"
+          {
+            echo "carrier=$(git rev-parse HEAD)"
+            echo "main=$MAIN_SHA"
+            echo "diagnostic_sha256=$DIAGNOSTIC_SHA256"
+            echo "host=real gateway HTTP; fake catalog and model; seeded replay source; no control/runner processes"
+            go version
+            uname -a
+          } > evidence/provenance.txt
+          git -C "$RUNNER_TEMP/agentbus-main" add replay/window_diagnostic_integration_test.go
+          git -C "$RUNNER_TEMP/agentbus-main" write-tree >> evidence/provenance.txt
+      - name: Observe negative baseline and two passing controls three times
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/agentbus-main"
+          go test -tags integration -race -run '^TestDiagnosticOpenRouterWindow$' -count=3 -timeout=2m -v ./replay 2>&1 | tee "$GITHUB_WORKSPACE/evidence/diagnostic.log"
+      - name: Keep diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: model-window-diagnostic-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
