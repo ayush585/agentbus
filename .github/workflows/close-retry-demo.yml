@@ -1,0 +1,46 @@
+name: Portable Close retry demo
+
+on:
+  push:
+    branches: [codex/close-retry-demo]
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify packet and supervisor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/close-retry-demo
+          sha256sum --check agentbus-close-retry-demo.zip.sha256
+          unzip -q agentbus-close-retry-demo.zip -d "$RUNNER_TEMP/close-packet"
+          python3 -I check-supervisor.py "$RUNNER_TEMP/close-packet/agentbus-close-retry-demo/supervise.py" > "$RUNNER_TEMP/supervisor-checks.json"
+      - name: Run the portable command
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/demo-output"
+          cd "$RUNNER_TEMP/demo-output"
+          bash "$RUNNER_TEMP/close-packet/agentbus-close-retry-demo/run-demo.sh" | tee console.log
+      - name: Preserve receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portable-close-demo-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/demo-output
+            ${{ runner.temp }}/supervisor-checks.json
+          if-no-files-found: error
