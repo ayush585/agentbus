@@ -1,0 +1,141 @@
+name: Event filter prototype Linux gate
+
+on:
+  push:
+    branches: [codex/64-event-filter-ci]
+    paths:
+      - .github/workflows/event-filter-gate.yml
+      - tools/event-filter-ci/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: event-filter-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      EXPECTED_TREE: 37e66a3734d65b50f7b048190d0fc6b879809da0
+      PATCH_SHA256: 11e8ad963f9bc079d9c31b30731b610a884dc9983e10af900e11b52222897c1e
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      EVIDENCE: ${{ github.workspace }}/event-filter-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Reconstruct candidate and failing baseline
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          patch="$GITHUB_WORKSPACE/tools/event-filter-ci/candidate.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          candidate="$RUNNER_TEMP/event-filter-candidate"
+          baseline="$RUNNER_TEMP/event-filter-baseline"
+          git -c core.autocrlf=false worktree add --detach "$candidate" "$BASE_SHA"
+          git -C "$candidate" apply --index "$patch"
+          test "$(git -C "$candidate" write-tree)" = "$EXPECTED_TREE"
+          git -C "$candidate" diff --exit-code
+          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
+          cp "$candidate/api/kindfilter_integration_test.go" "$baseline/api/kindfilter_integration_test.go"
+          {
+            printf 'carrier=%s\nbase=%s\ncandidate_tree=%s\npatch_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$EXPECTED_TREE" "$PATCH_SHA256"
+            sha256sum "$baseline/api/kindfilter_integration_test.go"
+            go version
+            go env GOOS GOARCH CGO_ENABLED GOTOOLCHAIN
+            uname -a
+          } | tee "$EVIDENCE/provenance.log"
+
+      - name: Confirm current main ignores the requested kind
+        working-directory: ${{ runner.temp }}/event-filter-baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          go test -race -tags integration -timeout 5m -count=1 -v -run '^TestStreamKindFilterReplayLiveAndResume$' ./api 2>&1 | tee "$EVIDENCE/baseline.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/baseline-exit-code.txt"
+          test "$status" -eq 1
+          grep -q 'filtered replay: got' "$EVIDENCE/baseline.log"
+          if grep -q 'WARNING: DATA RACE' "$EVIDENCE/baseline.log"; then exit 1; fi
+
+      - name: Focused replay, live, resume, drops and authority checks
+        id: focused
+        working-directory: ${{ runner.temp }}/event-filter-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -tags integration -timeout 10m -count=3 -v -run 'Test(StreamKindFilter|KindFilter)' ./api ./store 2>&1 | tee "$EVIDENCE/focused.log"
+
+      - name: Full candidate make gate
+        id: candidate
+        if: ${{ !cancelled() && steps.focused.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/event-filter-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/candidate-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/candidate-exit-code.txt"
+          printf 'exit_code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Check exact source and run built binary
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/event-filter-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          ./agentbus version | tee "$EVIDENCE/version.log"
+
+      - name: Compare unchanged main after a gate failure
+        if: ${{ !cancelled() && steps.candidate.outcome == 'failure' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/event-filter-gate-baseline"
+          git -c core.autocrlf=false worktree add --detach "$baseline" "$BASE_SHA"
+          cd "$baseline"
+          set +e
+          make gate 2>&1 | tee "$EVIDENCE/baseline-gate.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$EVIDENCE/baseline-gate-exit-code.txt"
+          exit "$status"
+
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: event-filter-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Require a passing candidate gate
+        if: ${{ always() && !cancelled() }}
+        env:
+          CANDIDATE_EXIT: ${{ steps.candidate.outputs.exit_code }}
+        shell: bash
+        run: test "$CANDIDATE_EXIT" = 0

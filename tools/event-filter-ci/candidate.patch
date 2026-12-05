@@ -1,0 +1,326 @@
+diff --git a/api/api.go b/api/api.go
+index d03cb4f..1b91d6e 100644
+--- a/api/api.go
++++ b/api/api.go
+@@ -723,6 +723,16 @@ func (a *API) stream(w http.ResponseWriter, r *http.Request) {
+ 	if q.Has("session") {
+ 		f = store.Filter{Session: q.Get("session"), Only: true}
+ 	}
++	if q.Has("kind") {
++		if len(q["kind"]) != 1 {
++			writeError(w, http.StatusBadRequest, "kind must be sent once")
++			return
++		}
++		if f.Kinds, ok = eventKinds(w, q.Get("kind")); !ok {
++			return
++		}
++		f.IncludeDrops = true
++	}
+ 	flusher, canFlush := w.(http.Flusher)
+ 	if !canFlush {
+ 		writeError(w, http.StatusInternalServerError, "this connection cannot stream")
+@@ -812,12 +822,9 @@ func (a *API) sessionEvents(w http.ResponseWriter, r *http.Request, session stri
+ 	}
+ 	f := store.Filter{Session: session, Only: true}
+ 	if q := r.URL.Query(); q.Has("kind") {
+-		f.Kinds = strings.Split(q.Get("kind"), ",")
+-		for _, k := range f.Kinds {
+-			if !kindShape.MatchString(k) || len(f.Kinds) > 16 {
+-				writeError(w, http.StatusBadRequest, "kind must be up to 16 event kinds, comma separated, such as turn.started,turn.completed")
+-				return
+-			}
++		var ok bool
++		if f.Kinds, ok = eventKinds(w, q.Get("kind")); !ok {
++			return
+ 		}
+ 	}
+ 	a.eventPage(w, r, f)
+@@ -826,6 +833,17 @@ func (a *API) sessionEvents(w http.ResponseWriter, r *http.Request, session stri
+ // kindShape is an event kind as a filter names it.
+ var kindShape = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+){1,3}$`)
+ 
++func eventKinds(w http.ResponseWriter, value string) ([]string, bool) {
++	kinds := strings.Split(value, ",")
++	for _, k := range kinds {
++		if !kindShape.MatchString(k) || len(kinds) > 16 {
++			writeError(w, http.StatusBadRequest, "kind must be up to 16 event kinds, comma separated, such as turn.started,turn.completed")
++			return nil, false
++		}
++	}
++	return kinds, true
++}
++
+ // eventPage answers one page of the events f picks, after the cursor.
+ func (a *API) eventPage(w http.ResponseWriter, r *http.Request, f store.Filter) {
+ 	after, _, ok := a.cursor(w, r)
+diff --git a/api/kindfilter_integration_test.go b/api/kindfilter_integration_test.go
+new file mode 100644
+index 0000000..9a2aa25
+--- /dev/null
++++ b/api/kindfilter_integration_test.go
+@@ -0,0 +1,121 @@
++//go:build integration
++
++package api
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/run"
++)
++
++func TestStreamKindFilterReplayLiveAndResume(t *testing.T) {
++	e := newEnv(t)
++	emit(t, e.store, event.ModelRequested, "a")
++	first := emit(t, e.store, event.TurnEnded, "")
++	emit(t, e.store, event.ToolCompleted, "b")
++	query := fmt.Sprintf("?store=%s&after=0&kind=turn.ended", e.store.ID())
++	s := openStream(t, e, query)
++	want := fmt.Sprintf("%s/%d", e.store.ID(), first)
++	if got := s.ids(2, 150*time.Millisecond); fmt.Sprint(got) != fmt.Sprint([]string{want}) {
++		t.Fatalf("filtered replay: got %v, want [%s]", got, want)
++	}
++	emit(t, e.store, event.ModelResponded, "a")
++	second := emit(t, e.store, event.TurnEnded, "")
++	want = fmt.Sprintf("%s/%d", e.store.ID(), second)
++	if got := s.ids(2, 150*time.Millisecond); fmt.Sprint(got) != fmt.Sprint([]string{want}) {
++		t.Fatalf("filtered live: got %v, want [%s]", got, want)
++	}
++	s.cancel()
++	s.resp.Body.Close()
++	emit(t, e.store, event.ModelRequested, "b")
++	third := emit(t, e.store, event.TurnEnded, "")
++	resumed := openStream(t, e, fmt.Sprintf("?store=%s&after=%d&kind=turn.ended", e.store.ID(), second))
++	want = fmt.Sprintf("%s/%d", e.store.ID(), third)
++	if got := resumed.ids(2, 150*time.Millisecond); fmt.Sprint(got) != fmt.Sprint([]string{want}) {
++		t.Fatalf("filtered resume: got %v, want [%s]", got, want)
++	}
++}
++
++func TestStreamKindFilterIdleAndScopedDrops(t *testing.T) {
++	e := newEnv(t)
++	emit(t, e.store, event.ModelRequested, "a")
++	s := openStream(t, e, fmt.Sprintf("?store=%s&after=0&session=a&kind=turn.completed", e.store.ID()))
++	// The empty filtered replay remains open and sends its usual heartbeat.
++	deadline := time.After(time.Second)
++	for {
++		select {
++		case line, ok := <-s.lines:
++			if !ok {
++				t.Fatal("idle filtered stream closed")
++			}
++			if strings.HasPrefix(line, "id:") {
++				t.Fatalf("unmatched event was sent: %s", line)
++			}
++			if line == ": ping" {
++				goto live
++			}
++		case <-deadline:
++			t.Fatal("idle filtered stream sent no heartbeat")
++		}
++	}
++live:
++	emit(t, e.store, event.TurnCompleted, "b")
++	match := emit(t, e.store, event.TurnCompleted, "a")
++	drop, _, err := e.store.Append(event.Event{ID: "drop-a", Kind: event.EventsDropped, Dropped: 1, Sessions: []string{"a"}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := e.store.Append(event.Event{ID: "drop-b", Kind: event.EventsDropped, Dropped: 1, Sessions: []string{"b"}}); err != nil {
++		t.Fatal(err)
++	}
++	want := []string{fmt.Sprintf("%s/%d", e.store.ID(), match), fmt.Sprintf("%s/%d", e.store.ID(), drop.Seq)}
++	if got := s.ids(3, 150*time.Millisecond); fmt.Sprint(got) != fmt.Sprint(want) {
++		t.Fatalf("filtered scope: got %v, want %v", got, want)
++	}
++}
++
++func TestStreamKindFilterKeepsAuthority(t *testing.T) {
++	e, _ := rulesEnv(t, map[string]run.Grant{
++		"abr_copy": {Session: "s_asker", Turn: "t_copy", Root: "s_asker"},
++	})
++	seedReach(t, e.store)
++	for _, query := range []string{"?kind=turn.ended", "?session=s_other&kind=turn.completed"} {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		req := e.req(t, "GET", "/api/v0/events"+query, nil).WithContext(ctx)
++		req.Header.Set("Authorization", "Bearer abr_copy")
++		resp, err := http.DefaultClient.Do(req)
++		if err != nil {
++			cancel()
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		cancel()
++		if resp.StatusCode != http.StatusForbidden {
++			t.Errorf("copy token: %s status %d, want 403", query, resp.StatusCode)
++		}
++	}
++}
++
++func TestStreamKindFilterValidation(t *testing.T) {
++	e := newEnv(t)
++	for _, value := range []string{"", "turn", "turn.ended,", "turn.ended&kind=model.requested",
++		strings.Repeat("turn.ended,", 16) + "turn.ended", "turn.ended%0A"} {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		resp, err := http.DefaultClient.Do(e.req(t, "GET", "/api/v0/events?kind="+value, nil).WithContext(ctx))
++		if err != nil {
++			cancel()
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		cancel()
++		if resp.StatusCode != 400 {
++			t.Errorf("kind=%q: status %d, want 400", value, resp.StatusCode)
++		}
++	}
++}
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..ea134e0 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -872,9 +872,10 @@ var routes = slices.Concat([]route{
+ 		at:      atSessionQuery,
+ 		tag:     "Events",
+ 		summary: "Stream events",
+-		doc:     "A live stream of the record's events: every session's, or one session's. A cockpit follows it; an export reads it from the start.\n\n" + streamDoc,
++		doc:     "A live stream of the record's events: every session's, or one session's. A cockpit follows it; an export reads it from the start. With kind, replay and live delivery select those kinds, plus events.dropped in the same scope. The cursor remains the stored event's sequence, so reconnecting after the last received event misses no matching event and repeats none. A filtered stream stays open when nothing matches. turn.ended has no session: subscribe without session to receive it, using a token allowed to read the whole record.\n\n" + streamDoc,
+ 		query: []param{qStore, qAfter,
+-			{name: "session", doc: "Only this session's events, plus the drops that name it. Sent twice, empty or not a session id, it is refused (400), whoever asks."}},
++			{name: "session", doc: "Only this session's events, plus the drops that name it. Sent twice, empty or not a session id, it is refused (400), whoever asks."},
++			{name: "kind", doc: "Only these event kinds, plus events.dropped in the requested scope. Up to 16 comma-separated kinds, such as turn.ended,x.review.sent. Sent more than once, empty or malformed, it is refused (400)."}},
+ 		replies: []reply{streamReply("The stream.", eventsExample), badRequest, mismatch, tooMany,
+ 			fail(500, "This connection cannot stream.")},
+ 		serve: plain((*API).stream)},
+diff --git a/store/kindfilter_test.go b/store/kindfilter_test.go
+new file mode 100644
+index 0000000..84bb804
+--- /dev/null
++++ b/store/kindfilter_test.go
+@@ -0,0 +1,71 @@
++package store
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/staysup/agentbus/event"
++)
++
++func TestKindFilterPagesAndKeepsScopedDrops(t *testing.T) {
++	s := newStore(t)
++	mustAppend(t, s, ev(event.ModelRequested, "a")) // 1
++	mustAppend(t, s, ev(event.TurnEnded, ""))       // 2
++	mustAppend(t, s, ev(event.TurnCompleted, "a"))  // 3
++	mustAppend(t, s, dropped([]string{"b"}, false)) // 4
++	mustAppend(t, s, dropped([]string{"a"}, false)) // 5
++	mustAppend(t, s, dropped(nil, true))            // 6
++	mustAppend(t, s, ev(event.ModelResponded, "a")) // 7
++	mustAppend(t, s, ev(event.TurnEnded, ""))       // 8
++	mustAppend(t, s, ev(event.TurnCompleted, "b"))  // 9
++	for _, c := range []struct {
++		name string
++		f    Filter
++		want string
++	}{
++		{"global kinds", Filter{Kinds: []string{"turn.ended", "turn.completed"}}, "[2 3 8 9]"},
++		{"global stream", Filter{Kinds: []string{"turn.ended"}, IncludeDrops: true}, "[2 4 5 6 8]"},
++		{"explicit drop", Filter{Kinds: []string{"turn.ended", "events.dropped"}, IncludeDrops: true}, "[2 4 5 6 8]"},
++		{"session stream", Filter{Session: "a", Only: true, Kinds: []string{"turn.completed"}, IncludeDrops: true}, "[3 5 6]"},
++		{"session drops once", Filter{Session: "a", Only: true, Kinds: []string{"turn.completed", "events.dropped"}, IncludeDrops: true}, "[3 5 6]"},
++		{"session page unchanged", Filter{Session: "a", Only: true, Kinds: []string{"turn.completed"}}, "[3]"},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			var all []Record
++			var after int64
++			for {
++				rs, more, err := s.Page(after, c.f, 2, PageBytes)
++				if err != nil {
++					t.Fatal(err)
++				}
++				all = append(all, rs...)
++				if !more {
++					break
++				}
++				if len(rs) != 2 {
++					t.Fatalf("page had %d records and more=true", len(rs))
++				}
++				after = rs[len(rs)-1].Seq
++			}
++			if got := fmt.Sprint(seqs(all)); got != c.want {
++				t.Fatalf("got %s, want %s", got, c.want)
++			}
++		})
++	}
++}
++
++func TestKindFilterAfterOnlyUnmatchedEvents(t *testing.T) {
++	s := newStore(t)
++	for range 1005 {
++		mustAppend(t, s, ev(event.ModelRequested, "a"))
++	}
++	f := Filter{Kinds: []string{"turn.ended"}, IncludeDrops: true}
++	if rs, more, err := s.Page(0, f, 2, PageBytes); err != nil || more || len(rs) != 0 {
++		t.Fatalf("unmatched backlog: %v %v %v", rs, more, err)
++	}
++	want := mustAppend(t, s, ev(event.TurnEnded, "")).Seq
++	rs, more, err := s.Page(0, f, 2, PageBytes)
++	if err != nil || more || len(rs) != 1 || rs[0].Seq != want {
++		t.Fatalf("later match: %+v more=%v err=%v, want %d", rs, more, err, want)
++	}
++}
+diff --git a/store/store.go b/store/store.go
+index 0d792e2..cd48a41 100644
+--- a/store/store.go
++++ b/store/store.go
+@@ -619,9 +619,11 @@ type Filter struct {
+ 	// no turn that name Turn as their run (event.Event Run): a probe the
+ 	// run's agent made. A runner sends a run's calls by it.
+ 	Run bool
+-	// Kinds, with Session and Only and no Turn, keeps only that session's
+-	// events of these kinds, and no events.dropped.
+-	Kinds []string
++	// Kinds, with no Turn, keeps events of these kinds, within Session when
++	// Only is set. IncludeDrops also keeps loss notices in that same scope.
++	// A stream uses it so selecting a kind cannot hide a known gap.
++	Kinds        []string
++	IncludeDrops bool
+ }
+ 
+ // PageBytes bounds the event JSON one page holds in memory: 1,000 events of
+@@ -690,8 +692,29 @@ func (s *Store) Page(after int64, f Filter, limit, maxBytes int) (recs []Record,
+ 		for _, k := range f.Kinds {
+ 			args = append(args, k)
+ 		}
++		args = append(args, after)
++		query := `SELECT seq, kind, data FROM events WHERE session = ? AND kind IN (?` + strings.Repeat(",?", len(f.Kinds)-1) +
++			`) AND seq > ?`
++		if f.IncludeDrops {
++			query += ` AND kind <> 'events.dropped' UNION ALL
++				SELECT seq, kind, data FROM events WHERE kind = 'events.dropped' AND seq > ? AND (
++					json_extract(data, '$.all_sessions') = 1
++					OR EXISTS (SELECT 1 FROM json_each(data, '$.sessions') WHERE value = ?))`
++			args = append(args, after, f.Session)
++		}
++		args = append(args, limit+1)
++		rows, err = s.r.Query(query+` ORDER BY seq LIMIT ?`, args...)
++	} else if len(f.Kinds) > 0 {
++		kinds := f.Kinds
++		if f.IncludeDrops && !slices.Contains(kinds, string(event.EventsDropped)) {
++			kinds = append(slices.Clone(kinds), string(event.EventsDropped))
++		}
++		var args []any
++		for _, k := range kinds {
++			args = append(args, k)
++		}
+ 		args = append(args, after, limit+1)
+-		rows, err = s.r.Query(`SELECT seq, kind, data FROM events WHERE session = ? AND kind IN (?`+strings.Repeat(",?", len(f.Kinds)-1)+
++		rows, err = s.r.Query(`SELECT seq, kind, data FROM events WHERE kind IN (?`+strings.Repeat(",?", len(kinds)-1)+
+ 			`) AND seq > ? ORDER BY seq LIMIT ?`, args...)
+ 	} else if f.Only {
+ 		rows, err = s.r.Query(`SELECT seq, kind, data FROM events
