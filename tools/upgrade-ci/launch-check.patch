@@ -50,10 +50,10 @@ index a7af751..4e0a0c7 100644
  
 diff --git a/cmd/agentbus/package_upgrade_integration_test.go b/cmd/agentbus/package_upgrade_integration_test.go
 new file mode 100644
-index 0000000..4585d80
+index 0000000..0c4b984
 --- /dev/null
 +++ b/cmd/agentbus/package_upgrade_integration_test.go
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,407 @@
 +//go:build integration
 +
 +package main
@@ -73,6 +73,7 @@ index 0000000..4585d80
 +	"slices"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"syscall"
 +	"testing"
 +	"time"
@@ -113,6 +114,7 @@ index 0000000..4585d80
 +func packagedCopyUpgrade(t *testing.T, from, to string, update, applyBefore, age bool) {
 +	t.Helper()
 +	dir, folder, runnerHome := t.TempDir(), t.TempDir(), t.TempDir()
++	launched := filepath.Join(dir, "launched")
 +	started, permitUpdate := filepath.Join(dir, "started"), filepath.Join(dir, "permit-update")
 +	updateReply, updateSeen := filepath.Join(dir, "update-reply"), filepath.Join(dir, "update-seen")
 +	afterUpdate, permitFinish := filepath.Join(dir, "after-update"), filepath.Join(dir, "permit-finish")
@@ -129,7 +131,9 @@ index 0000000..4585d80
 +			return err == nil
 +		})
 +	}
++	var modelCalls atomic.Int64
 +	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		modelCalls.Add(1)
 +		body, _ := io.ReadAll(r.Body)
 +		if strings.Contains(string(body), "AgentBus took your folder's changes") {
 +			if err := os.WriteFile(updateSeen, []byte("seen"), 0o600); err != nil {
@@ -140,7 +144,10 @@ index 0000000..4585d80
 +		_, _ = io.WriteString(w, streamedReply)
 +	}))
 +	t.Cleanup(upstream.Close)
-+	two := []map[string]any{{"call": json.RawMessage(claudeMain("@PROMPT@"))}}
++	two := []map[string]any{
++		{"files": launched},
++		{"call": json.RawMessage(claudeMain("@PROMPT@"))},
++	}
 +	if age {
 +		two = append(two, map[string]any{"write": "c.txt=before the update\n"})
 +	}
@@ -216,7 +223,23 @@ index 0000000..4585d80
 +	}
 +	first := startTurn("one")
 +	waitTurn(first)
++	code, body = x.get("/api/v0/turns/" + first + "/changes")
++	if code != 200 || !strings.Contains(string(body), `"path":"a.txt"`) {
++		t.Fatalf("first fixture turn wrote no a.txt: HTTP %d %s", code, body)
++	}
 +	second := startTurn("two")
++	defer func() {
++		if t.Failed() {
++			state, reason := x.turnOf(second)
++			_, launchedErr := os.Stat(launched)
++			t.Logf("fixture diagnostics: second turn state=%s error=%q; fake launched=%v; vendor calls=%d",
++				state, reason, launchedErr == nil, modelCalls.Load())
++			for _, home := range []string{x.serverHome, runnerHome} {
++				log, _ := os.ReadFile(filepath.Join(home, "logs", "service.log"))
++				t.Logf("service log %s:\n%s", home, log)
++			}
++		}
++	}()
 +	waitFile(started)
 +	applyFirst := func() {
 +		t.Helper()
