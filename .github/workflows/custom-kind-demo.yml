@@ -1,0 +1,68 @@
+name: Custom kind real control and external client demo
+
+on:
+  push:
+    branches: [codex/custom-kind-demo-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      CANDIDATE_TREE: 6a53a539fd0ab02e742c3deccc01353abb3c68f5
+      GOTOOLCHAIN: local
+      EVIDENCE: ${{ github.workspace }}/custom-kind-demo-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Verify payload and client checks
+        shell: bash
+        working-directory: tools/custom-kind-demo
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE"
+          sha256sum -c SHA256SUMS
+          python3 -m unittest -v test_custom_kind_demo.py 2>&1 | tee "$EVIDENCE/python-tests.log"
+          { echo "carrier=$GITHUB_SHA"; cat SHA256SUMS; go version; uname -a; } > "$EVIDENCE/provenance.log"
+      - name: Real control baseline and fixed candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$GITHUB_WORKSPACE/tools/custom-kind-demo"
+          for side in main candidate; do
+            dest="$RUNNER_TEMP/custom-kind-demo-$side"
+            git -c core.autocrlf=false worktree add --detach "$dest" "$BASE_SHA"
+            expected=refused
+            if [ "$side" = candidate ]; then
+              git -C "$dest" apply --index "$payload/candidate.patch"
+              test "$(git -C "$dest" write-tree)" = "$CANDIDATE_TREE"
+              expected=accepted
+            fi
+            cp "$payload/custom_kind_demo_integration_test.go.txt" "$dest/cmd/agentbus/custom_kind_demo_integration_test.go"
+            git -C "$dest" add cmd/agentbus/custom_kind_demo_integration_test.go
+            printf '%s diagnostic_tree=%s expected=%s\n' "$side" "$(git -C "$dest" write-tree)" "$expected" >> "$EVIDENCE/provenance.log"
+            (
+              cd "$dest"
+              AGENTBUS_CUSTOM_KIND_DEMO="$payload/custom_kind_demo.py" AGENTBUS_CUSTOM_KIND_EXPECT="$expected" \
+                go test -race -tags integration -count=1 -timeout=5m -v -run '^TestXProcCustomKindDemo$' ./cmd/agentbus
+            ) 2>&1 | tee "$EVIDENCE/$side.log"
+            grep -q 'real control + Python client:' "$EVIDENCE/$side.log"
+            git -C "$dest" diff --exit-code
+          done
+      - name: Preserve demo evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: custom-kind-demo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: custom-kind-demo-evidence/
+          if-no-files-found: error

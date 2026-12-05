@@ -1,0 +1,98 @@
+//go:build integration
+
+package main
+
+// Private CI companion only: the external Python client is not a core program
+// or dependency. A real control process suffices for the event-only API.
+import (
+	"encoding/json"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestXProcCustomKindDemo(t *testing.T) {
+	script := os.Getenv("AGENTBUS_CUSTOM_KIND_DEMO")
+	expect := os.Getenv("AGENTBUS_CUSTOM_KIND_EXPECT")
+	if script == "" || (expect != "refused" && expect != "accepted") {
+		t.Fatal("set AGENTBUS_CUSTOM_KIND_DEMO and AGENTBUS_CUSTOM_KIND_EXPECT")
+	}
+	x := &xproc{t: t, bin: agentbusBinary(t), serverHome: t.TempDir()}
+	addr := x.spawn(t, "server", []string{"server", "-listen", "127.0.0.1:0", "-replay=false"},
+		append(os.Environ(), "AGENTBUS_HOME="+x.serverHome), reListening)
+	x.base = "http://" + addr
+	x.tok = readToken(t, x.serverHome)
+	assertNoTurns := func() {
+		t.Helper()
+		status, raw := x.get("/api/v0/turns")
+		var list struct {
+			Turns []json.RawMessage
+		}
+		if status != 200 || json.Unmarshal(raw, &list) != nil || list.Turns == nil || len(list.Turns) != 0 {
+			t.Fatal("disposable control must have no turns before or after the demo")
+		}
+	}
+	assertNoTurns()
+
+	// Both versions request usable filtering. Main's exit 1 must mean the
+	// precise reproduced mismatch, never a transport/startup/script failure.
+	cmd := exec.Command("python3", script, "--url", x.base, "--expect", "accepted")
+	cmd.Env = append(os.Environ(), "AGENTBUS_TOKEN="+x.tok)
+	raw, err := cmd.CombinedOutput()
+	if strings.Contains(string(raw), x.tok) {
+		t.Fatal("the external client exposed the disposable credential")
+	}
+	exit := 0
+	if err != nil {
+		ee, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatal("the external client did not start")
+		}
+		exit = ee.ExitCode()
+	}
+	var report struct {
+		Kind          string `json:"kind"`
+		WriteStatus   int    `json:"write_status"`
+		Unfiltered    bool   `json:"unfiltered_contains_written_event"`
+		FilterStatus  int    `json:"filtered_status"`
+		Outcome       string `json:"outcome"`
+		MatchesExpect bool   `json:"matches_expected"`
+	}
+	if json.Unmarshal(raw, &report) != nil {
+		t.Fatal("the external client did not return its bounded JSON report")
+	}
+	wantExit, wantFilter := 0, 200
+	if expect == "refused" {
+		wantExit, wantFilter = 1, 400
+	}
+	if exit != wantExit || report.Kind != "x.review-bot.ready" || report.WriteStatus != 201 ||
+		!report.Unfiltered || report.FilterStatus != wantFilter || report.Outcome != expect ||
+		report.MatchesExpect != (expect == "accepted") {
+		t.Fatal("the client did not demonstrate the expected write/read result")
+	}
+	assertNoTurns()
+
+	// Independent public read verifies the script wrote exactly one record.
+	status, raw := x.get("/api/v0/sessions")
+	var snapshot struct {
+		Store string
+	}
+	if status != 200 || json.Unmarshal(raw, &snapshot) != nil || snapshot.Store == "" {
+		t.Fatal("cannot read the control cursor")
+	}
+	query := url.Values{"store": {snapshot.Store}, "after": {"0"}}
+	status, raw = x.get("/api/v0/sessions/default/events?" + query.Encode())
+	var page struct {
+		Events []struct {
+			Kind, Session string
+		}
+	}
+	if status != 200 || json.Unmarshal(raw, &page) != nil || len(page.Events) != 1 ||
+		page.Events[0].Kind != "x.review-bot.ready" || page.Events[0].Session != "default" {
+		t.Fatal("the demo must leave exactly its one test event in default")
+	}
+	t.Logf("real control + Python client: write=%d unfiltered_present=%t filtered=%d script_exit=%d turns=0",
+		report.WriteStatus, report.Unfiltered, report.FilterStatus, exit)
+}
