@@ -2,14 +2,14 @@ name: PR254 revised packaged upgrade and fresh checks
 
 on:
   push:
-    branches: [codex/pr254-118-upgrade-check]
+    branches: [codex/pr254-79-upgrade-check]
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: pr254-118-upgrade-${{ github.ref }}
+  group: pr254-79-upgrade-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -20,14 +20,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      BASE_SHA: 118f17be50fa79d9a47ddb8a32d4e46be9e3bad3
-      CHECK_TREE: a3ac3629dc4b6bc4f41d2b3e26e6833b5e02f9ba
+      BASE_SHA: 79eea146f81b2803496373ab87a525e2a79d8d81
+      CHECK_TREE: 8e8745294d28b5b66c5d5180eb54ff3357f86982
       PATCH_SHA256: 1c82b97f3a771fecdd7ff75a37eb1afdee546aeb8db70b11d9655a50781e5aa2
       SOURCE_SHA: ab80ec540b824bf52d40cd27fa7f92665d9e2a5c
       SOURCE_ARTIFACT: '15891885063'
       SOURCE_DIGEST: 1ad966ab9aecb84421b0f0b124aa634e898dffd321cb4c48015e1e7c42a58a1d
       COCKPIT_SHA: 540502be81c88d9c0fd21723a214b8a1dc26b559
-      TARGET_VERSION: 0.6.12-pr254-118f17b
+      TARGET_VERSION: 0.6.12-pr254-79eea14
       EVIDENCE: ${{ github.workspace }}/upgrade-evidence
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
@@ -125,7 +125,7 @@ jobs:
       - name: Preserve the exact candidate package for reuse
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr254-118-package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr254-79-package-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/target-release
           compression-level: 0
           retention-days: 14
@@ -172,7 +172,7 @@ jobs:
             done
           done
           {
-            echo 'Official unpublished v0.6.11 CI package -> packaged PR254 commit 118f17b.'
+            echo 'Official unpublished v0.6.11 CI package -> packaged PR254 commit 79eea14.'
             echo 'This is an unmerged #248 candidate; #211 is still pending.'
             printf 'Launch upgrade check exit code: **%s**.\n' "$status"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -229,7 +229,7 @@ jobs:
             fi
             {
               printf '### Packaged %s acceptance checks\n' "$history"
-              echo 'Candidate: PR254 118f17b (#248); #211 remains pending.'
+              echo 'Candidate: PR254 79eea14 (#248); #211 remains pending.'
               echo 'Upgrade starts on unpublished v0.6.11; fresh starts on the candidate. Both restart on the candidate.'
               if ! jq -r 'select(.Test and (.Action == "pass" or .Action == "fail" or .Action == "skip")) |
                   "- \(.Test): **\(.Action)**"' "$EVIDENCE/$history-tests.json"; then
@@ -246,7 +246,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pr254-118-upgrade-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr254-79-upgrade-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.EVIDENCE }}
           retention-days: 14
           if-no-files-found: error
