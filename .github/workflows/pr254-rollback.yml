@@ -101,6 +101,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Keep routine module-download notices in setup evidence rather than
+          # the test driver's stderr, which the classifier requires to be empty.
+          go mod download 2>&1 | tee "$EVIDENCE/dependency-setup.log"
           status=0
           for repeat in 1 2 3; do
             set +e
