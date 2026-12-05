@@ -1,0 +1,50 @@
+name: Retry visibility portable demo
+
+on:
+  push:
+    branches: [codex/retry-visibility-demo]
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      PYTHONOPTIMIZE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run the exact documented command
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/tools/retry-visibility-demo/agentbus-retry-demo.zip" .
+          printf '%s  %s\n' 0e94233caa771694e3a68b9abc18bf861eb42859ed5bdf182a9d9f2880d308f2 agentbus-retry-demo.zip | sha256sum --check
+          (unzip -q agentbus-retry-demo.zip && bash agentbus-retry-demo/run-demo.sh) 2>&1 | tee "$GITHUB_WORKSPACE/retry-demo-console.log"
+      - name: Verify supervisor normal and abnormal exits
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I tools/retry-visibility-demo/check-supervisor.py "$RUNNER_TEMP/agentbus-retry-demo/supervise.py" > supervisor-controls.json
+      - name: Preserve comparison evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: retry-visibility-demo-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/agentbus-retry-demo-result.*/*.json
+            ${{ runner.temp }}/agentbus-retry-demo-result.*/COMPARISON.md
+            retry-demo-console.log
+            supervisor-controls.json
+          if-no-files-found: error
