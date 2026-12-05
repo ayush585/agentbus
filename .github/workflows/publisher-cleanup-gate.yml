@@ -1,0 +1,104 @@
+name: Refusal publisher test cleanup Linux gate
+
+on:
+  push:
+    branches: [codex/154-test-cleanup-gate]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      BASE_SHA: 0947be4fc273b510572b26830d84686dc80570d3
+      EXPECTED_TREE: 9c24ddafa89f255db12d59e9ba125fb737b517ad
+      PATCH_SHA256: bf4139aa906739311dcea2b86e26b9f7139a32fb96bc6085a1cb379b8bfd0839
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+      LOGS: ${{ github.workspace }}/publisher-cleanup-logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct original and exact revised test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LOGS"
+          patch="$GITHUB_WORKSPACE/tools/publisher-cleanup-ci/candidate.patch"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch" | sha256sum --check
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/cleanup-baseline" "$BASE_SHA"
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/cleanup-candidate" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/cleanup-candidate" apply --index "$patch"
+          test "$(git -C "$RUNNER_TEMP/cleanup-candidate" write-tree)" = "$EXPECTED_TREE"
+          git -C "$RUNNER_TEMP/cleanup-candidate" diff --exit-code
+          {
+            printf 'carrier=%s\nbase=%s\ncandidate_tree=%s\npatch_sha256=%s\n' "$GITHUB_SHA" "$BASE_SHA" "$EXPECTED_TREE" "$PATCH_SHA256"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } | tee "$LOGS/provenance.txt"
+      - name: Original and revised happy path race three times
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in baseline candidate; do
+            cd "$RUNNER_TEMP/cleanup-$tree"
+            set +e
+            go test -race -tags integration -count=3 -timeout=2m -v \
+              -run '^TestBlockedRefusalPublisherDoesNotBlockSchedulingAndStopsBetweenItems$' ./queue \
+              > "$LOGS/$tree-happy.log" 2>&1
+            code=$?
+            set -e
+            cat "$LOGS/$tree-happy.log"
+            printf '%s\n' "$code" > "$LOGS/$tree-happy.exit"
+            test "$code" -eq 0
+            test "$(grep -c '^--- PASS: TestBlockedRefusalPublisherDoesNotBlockSchedulingAndStopsBetweenItems ' "$LOGS/$tree-happy.log")" -eq 3
+          done
+      - name: Deliberately stuck worker and scheduler are contained
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/publisher-cleanup-ci/check-faults.py \
+            "$RUNNER_TEMP/cleanup-baseline" "$RUNNER_TEMP/cleanup-candidate" "$LOGS"
+          git -C "$RUNNER_TEMP/cleanup-baseline" diff --exit-code
+          git -C "$RUNNER_TEMP/cleanup-candidate" diff --exit-code
+          test "$(git -C "$RUNNER_TEMP/cleanup-candidate" write-tree)" = "$EXPECTED_TREE"
+      - name: Preserve focused and intentional-failure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: publisher-cleanup-focused-${{ github.run_id }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Full unmodified make gate
+        working-directory: ${{ runner.temp }}/cleanup-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          make gate 2>&1 | tee "$LOGS/make-gate.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$code" > "$LOGS/make-gate.exit"
+          test "$code" -eq 0
+          git diff --exit-code
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          ./agentbus version | tee "$LOGS/built-version.txt"
+      - name: Preserve complete gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: publisher-cleanup-gate-${{ github.run_id }}
+          path: ${{ env.LOGS }}
+          if-no-files-found: error
+          retention-days: 14
