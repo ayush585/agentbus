@@ -1,0 +1,579 @@
+diff --git a/api/asked_integration_test.go b/api/asked_integration_test.go
+index 8b53c10..a939b9b 100644
+--- a/api/asked_integration_test.go
++++ b/api/asked_integration_test.go
+@@ -35,6 +35,12 @@ func askEnv(t *testing.T) (*env, string) {
+ 
+ // askEnvWith is askEnv with permissions.toml at perm ("" for none).
+ func askEnvWith(t *testing.T, perm string) (*env, string) {
++	t.Helper()
++	return askEnvOf(t, stack{permissions: perm})
++}
++
++// askEnvOf is askEnvWith on stack s, with the fake agent wired in.
++func askEnvOf(t *testing.T, s stack) (*env, string) {
+ 	t.Helper()
+ 	dir := t.TempDir()
+ 	// The fake waits for its release, which the test always writes. Its cap
+@@ -49,7 +55,8 @@ func askEnvWith(t *testing.T, perm string) (*env, string) {
+ 		return run.Launch{Path: "/bin/sh", Args: []string{"-c", script, "sh"},
+ 			Env: []string{"PATH=/usr/bin:/bin", "D=" + dir, "ANTHROPIC_BASE_URL=" + baseURL}}, nil
+ 	}
+-	return stackEnv(t, stack{wire: wire, permissions: perm}), dir
++	s.wire = wire
++	return stackEnv(t, s), dir
+ }
+ 
+ // firstTurn runs the three calls a first turn now needs (POST /workspaces, POST
+diff --git a/api/refused_integration_test.go b/api/refused_integration_test.go
+new file mode 100644
+index 0000000..d521879
+--- /dev/null
++++ b/api/refused_integration_test.go
+@@ -0,0 +1,164 @@
++//go:build integration
++
++package api
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/jobs"
++	"github.com/staysup/agentbus/queue"
++	"github.com/staysup/agentbus/settings"
++	"github.com/staysup/agentbus/store"
++)
++
++// A reply an on over a session would deliver once its request tree has
++// reached the cost cap is not delivered, and the session it was for hears why
++// (#122): delivery.refused, with the cap. The tree is
++// TestSelfWatchHeldToTheCostCap's: a $0.25 cap and $0.30 spent. The on is the
++// public one (POST /api/v0/ons), made by the person's turn with its own token,
++// and control's sweep is driven by hand.
++
++// failRefused is the record with its first delivery.refused write failing,
++// as a record that is briefly unwritable. Every other write goes through.
++type failRefused struct {
++	*store.Store
++	failed atomic.Int32
++}
++
++func (f *failRefused) AppendOnce(e event.Event) (bool, error) {
++	if e.Kind == event.DeliveryRefused && f.failed.CompareAndSwap(0, 1) {
++		return false, errors.New("injected: the record is not writable")
++	}
++	return f.Store.AppendOnce(e)
++}
++
++// capWatch makes the tree on s: the person's turn, an on it registers over its
++// own session into a new session, $0.30 spent by the turn, and the turn ended
++// and in the record. It answers the env, the turn and the session the on
++// delivers to; the on has not fired.
++func capWatch(t *testing.T, s stack, report string) (*env, Started, string) {
++	t.Helper()
++	s.permissions = filepath.Join(t.TempDir(), settings.PolicyFile)
++	if err := os.WriteFile(s.permissions, []byte("[limits]\nmax_cost_usd_per_tree = 0.25\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	e, dir := askEnvOf(t, s)
++	p := e.firstTurn(t, gitRepo(t), "claude", "parent", true)
++	ptok := tokenOf(t, dir, "parent")
++	// This session receives the parent's result. An automatic report back
++	// to the parent would make the explicit on below a cycle.
++	code, out := as(t, e, ptok, "POST", "/api/v0/sessions", `{"report":"none"}`)
++	var sc SessionCreated
++	if code != 201 || json.Unmarshal([]byte(out), &sc) != nil {
++		t.Fatalf("open a session: %d %s", code, out)
++	}
++	if code, out := as(t, e, ptok, "POST", "/api/v0/ons", `{"event":"turn.completed","filter":{"session":"`+p.Session+`"},"session":"`+sc.Session+`","report":"`+report+`"}`); code != 201 {
++		t.Fatalf("an on: %d %s", code, out)
++	}
++	cost := 0.30
++	if _, err := e.store.AppendOnce(event.Event{ID: "mr-" + p.Turn, Kind: event.ModelResponded, Time: time.Now().UTC(),
++		Session: p.Session, Turn: p.Turn, CostUSD: &cost}); err != nil {
++		t.Fatal(err)
++	}
++	release(dir, "parent")
++	waitEnded(t, e, p.Turn)
++	if _, _, err := jobs.RecordTurnEnds(e.q, e.store, nil, time.Now().Add(time.Hour), 200); err != nil {
++		t.Fatal(err)
++	}
++	if ended, err := e.store.Ended(p.Turn); err != nil || !ended {
++		t.Fatalf("the turn's end is not in the record: %v %v", ended, err)
++	}
++	return e, p, sc.Session
++}
++
++// refusedIn reads session's delivery.refused and counts its turns, through
++// the API.
++func refusedIn(t *testing.T, e *env, session string) ([]event.Event, int) {
++	t.Helper()
++	code, out := as(t, e, token, "GET", "/api/v0/sessions/"+session+"/events?kind=delivery.refused", "")
++	var page struct {
++		Events []event.Event `json:"events"`
++	}
++	if code != 200 || json.Unmarshal([]byte(out), &page) != nil {
++		t.Fatalf("session events: %d %s", code, out)
++	}
++	code, out = as(t, e, token, "GET", "/api/v0/turns?session="+session, "")
++	var list struct {
++		Turns []json.RawMessage `json:"turns"`
++	}
++	if code != 200 || json.Unmarshal([]byte(out), &list) != nil {
++		t.Fatalf("turns: %d %s", code, out)
++	}
++	return page.Events, len(list.Turns)
++}
++
++// heldOnce checks the session the on was for: one notice, of the cost cap,
++// naming the turn whose reply it was, and no turn, shown or queued.
++func heldOnce(t *testing.T, e *env, p Started, session string) {
++	t.Helper()
++	got, turns := refusedIn(t, e, session)
++	if len(got) != 1 {
++		t.Fatalf("the receiving session has %d delivery.refused, want 1: %+v", len(got), got)
++	}
++	if n := got[0]; !strings.Contains(n.Error, "may cost at most $0.25") || n.Origin == nil || n.Origin.Turn != p.Turn {
++		t.Fatalf("the notice is %+v, want the $0.25 cap and the parent's turn as the work", n)
++	}
++	if turns != 0 {
++		t.Fatalf("the receiving session has %d turns, want none", turns)
++	}
++	queued, err := e.q.List(queue.DefaultTeam, queue.Filter{Session: session}, 10)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(queued) != 0 {
++		t.Fatalf("the receiving session has %d jobs queued, want none: %+v", len(queued), queued)
++	}
++}
++
++func TestCostCapRefusalReachesTheWatchingSession(t *testing.T) {
++	e, p, into := capWatch(t, stack{}, queue.OnReportDone)
++	if _, err := e.q.FireWatchOns(queue.DefaultTeam, recordReader(e.store), nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	heldOnce(t, e, p, into)
++}
++
++// The notice's write fails once. Both reporting modes keep the result
++// pending: every leaves its cursor, done retains its held result. Test the
++// observable outcome rather than requiring both to use the same cursor.
++func TestRefusedNoticeSurvivesAFailedWrite(t *testing.T) {
++	for _, report := range []string{queue.OnReportEvery, queue.OnReportDone} {
++		t.Run(report, func(t *testing.T) {
++			var rec *failRefused
++			e, p, into := capWatch(t, stack{record: func(st *store.Store) jobs.Recorder {
++				rec = &failRefused{Store: st}
++				return rec
++			}}, report)
++			read := recordReader(e.store)
++			n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil)
++			if rec.failed.Load() != 1 {
++				t.Fatal("the injected failure did not happen")
++			}
++			if n != 0 || err == nil || !strings.Contains(err.Error(), "injected") {
++				t.Fatalf("the failed write's sweep: %d, %v; want no delivery and the write error", n, err)
++			}
++			if got, turns := refusedIn(t, e, into); len(got) != 0 || turns != 0 {
++				t.Fatalf("after the failed write: notices %+v, turns %d; want none", got, turns)
++			}
++			for range 2 {
++				if n, err := e.q.FireWatchOns(queue.DefaultTeam, read, nil, nil, nil); n != 0 || err != nil {
++					t.Fatalf("recovery sweep: %d, %v", n, err)
++				}
++				heldOnce(t, e, p, into)
++			}
++		})
++	}
++}
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..a75b32c 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -279,7 +279,7 @@ var routes = slices.Concat([]route{
+ 			"Either way it stays until DELETE /api/v0/ons/{id} removes it. " +
+ 			"A turn token may watch a session it may read, its own too, and the replies go to a session it may read: its own when it leaves session out. " +
+ 			"The main token may watch any session and names the session to deliver to. " +
+-			"Registering an on costs nothing. Each turn it delivers is a turn the registering turn asked for, in its request tree, and held to the cost cap (Settings, Limits). It stays at the registering turn's level (level 1 for the person's own turn), since depth counts asking, not hearing back. One delivery is free: the person's own turn hearing back in the session it started. A delivery past a cap is not made, and delivery.refused in the session it was for says why. " +
++			"Registering an on costs nothing. Each turn it delivers is a turn the registering turn asked for, in its request tree, and held to the cost cap (Settings, Limits). It stays at the registering turn's level (level 1 for the person's own turn), since depth counts asking, not hearing back. One delivery is free: the person's own turn hearing back in the session it started. A delivery past a cap is not made, and delivery.refused in the session it was for says why. If recording that refusal fails, the result stays pending for another check. " +
+ 			"An on may not deliver in a circle: the session it delivers to may not be the one it watches, nor one whose replies already reach the watched session through other ons (409). " +
+ 			"A second on with the same event, filter, session and report returns the first, so a reply is delivered once, and an idempotency_key sent with it is bound to that first on; one with another report is 409. " +
+ 			"The same key with the same fields always returns the on it names, removed or not, so a retry never makes a second; with other fields it is 409. A session a turn opens already has one, delivering to that turn's session (POST /api/v0/sessions), so an on registered the same way returns it.\n\n" +
+diff --git a/api/stack_test.go b/api/stack_test.go
+index ae0aa4e..71516b0 100644
+--- a/api/stack_test.go
++++ b/api/stack_test.go
+@@ -36,6 +36,9 @@ type stack struct {
+ 	// settings, when set, is the settings store, in place of permissions.
+ 	settings settings.Store
+ 	homes    string
++	// record, when set, is the record the jobs server writes to, in place of
++	// the store: a test wraps the store to make one of its writes fail.
++	record func(st *store.Store) jobs.Recorder
+ }
+ 
+ // passWall is a stand-in for the wall that runs the harness as it is.
+@@ -87,8 +90,12 @@ func stackEnv(t *testing.T, s stack) *env {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	var rec jobs.Recorder = st
++	if s.record != nil {
++		rec = s.record(st)
++	}
+ 	js, err := jobs.New(jobs.Config{Queue: q, Token: token, EnrollToken: enrollTok, Heartbeat: 50 * time.Millisecond,
+-		MaxWait: 500 * time.Millisecond, Blobs: bs, Record: st, Settings: cfgStore})
++		MaxWait: 500 * time.Millisecond, Blobs: bs, Record: rec, Settings: cfgStore})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/jobs/jobs.go b/jobs/jobs.go
+index f0a3257..705584f 100644
+--- a/jobs/jobs.go
++++ b/jobs/jobs.go
+@@ -349,12 +349,14 @@ func New(cfg Config) (*Server, error) {
+ 	if rec := cfg.Record; rec != nil {
+ 		// A delivery an on refused, such as one past a cap, is the record's
+ 		// too, so the person sees why a result never came.
+-		cfg.Queue.ReportRefusedWith(func(on, session string, work queue.Job, why string) {
++		cfg.Queue.ReportRefusedWith(func(on, session string, work queue.Job, why string) error {
+ 			e := event.Event{ID: "dr_" + on + "_" + work.Turn, Kind: event.DeliveryRefused, Time: time.Now().UTC(),
+ 				Session: session, Error: why, Origin: &event.Origin{Kind: event.OriginResult, Session: queue.ResultSession(work), Turn: work.Turn}}
+-			if _, err := rec.AppendOnce(e); err != nil && s.Logf != nil {
++			_, err := rec.AppendOnce(e)
++			if err != nil && s.Logf != nil {
+ 				s.Logf("store.error what=%s", event.DeliveryRefused)
+ 			}
++			return err
+ 		})
+ 	}
+ 	return s, nil
+diff --git a/queue/exec_test.go b/queue/exec_test.go
+index bc38f28..0283fa8 100644
+--- a/queue/exec_test.go
++++ b/queue/exec_test.go
+@@ -1,6 +1,8 @@
+ package queue
+ 
+ import (
++	"database/sql"
++	"errors"
+ 	"strings"
+ 	"testing"
+ 
+@@ -201,6 +203,93 @@ func TestOwnerOnOverACommandDelivers(t *testing.T) {
+ 	}
+ }
+ 
++// A command's result whose delivery is refused (its agent was removed) is
++// reported to the receiving session. A report that fails leaves the one-shot
++// on live, so the next sweep refuses again and reports it once, and no sweep
++// queues a turn (#122).
++func TestRefusedCommandNoticeSurvivesAFailedReport(t *testing.T) {
++	q, _ := open(t)
++	rn := capsRunner(t, q, nil, &Capabilities{Wall: testWall(), Connector: conA})
++	first := makeJob(t, q, Spec{Harness: "claude", AgentID: "a_1", FolderRef: refX, Machine: conA, Isolate: true})
++	run(t, q, rn, Result{Changeset: hexOf('1'), Checkpoint: "cp1"})
++	ws, sess := ids.WorkspaceID(first.Session), first.Session
++	c := commandIn(t, q, ws, sess, first.Turn, "make gate")
++	cj, ca := startTaken(t, q, rn)
++	if cj.ID != c.ID {
++		t.Fatalf("took %s, want the command", cj.ID)
++	}
++	if _, err := q.End(rn.ID, ca.ID, ca.Number, Finish{Status: Finished, Result: mustResult(Result{ExitCode: ptr(0)})}); err != nil {
++		t.Fatal(err)
++	}
++	var onID string
++	if err := q.db.QueryRow(`SELECT id FROM ons WHERE subject = ?`, c.Turn).Scan(&onID); err != nil {
++		t.Fatalf("the command's delivery on: %v", err)
++	}
++	type refusal struct{ on, session, turn, why string }
++	injected := errors.New("injected: the record is not writable")
++	calls := 0
++	var notices []refusal
++	q.ReportRefusedWith(func(on, session string, work Job, why string) error {
++		calls++
++		if calls == 1 {
++			return injected
++		}
++		notices = append(notices, refusal{on, session, work.Turn, why})
++		return nil
++	})
++	const removed = "agent a_1 was removed, pick another"
++	agent := func(Spec) (Spec, string) { return Spec{}, removed }
++	turns := func() int {
++		list, err := q.List(DefaultTeam, Filter{Kind: KindTurn}, 50)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return len(list)
++	}
++	before := turns()
++	// sweep runs one check of the ons, driven here in place of control's tick,
++	// and says whether the on is handled after it: its fire written, or off.
++	sweep := func(name string) (int, bool, error) {
++		n, err := q.FireOns(DefaultTeam, func(s string) (bool, error) { return s == c.Turn, nil }, nil, nil, agent)
++		var fired sql.NullString
++		var off sql.NullInt64
++		if err := q.db.QueryRow(`SELECT off, (SELECT error FROM on_fires WHERE on_id = ons.id AND key = ?) FROM ons WHERE id = ?`,
++			c.Turn, onID).Scan(&off, &fired); err != nil {
++			t.Fatal(err)
++		}
++		t.Logf("%s sweep answered %d, %v; reporter calls %d, notices %d; on_fires %q (written %v), on off %v",
++			name, n, err, calls, len(notices), fired.String, fired.Valid, off.Valid)
++		return n, fired.Valid || off.Valid, err
++	}
++	n, handled, err := sweep("first")
++	if !errors.Is(err, injected) || n != 0 {
++		t.Errorf("the first sweep answered %d, %v, want the reporter's error", n, err)
++	}
++	if calls != 1 {
++		t.Fatalf("the reporter was called %d times, want once", calls)
++	}
++	if handled {
++		t.Errorf("after the failed report the on is handled, want it live for the next sweep")
++	}
++	n, handled, err = sweep("second")
++	if err != nil || n != 0 {
++		t.Errorf("the second sweep answered %d, %v", n, err)
++	}
++	if want := (refusal{onID, sess, c.Turn, removed}); len(notices) != 1 || notices[0] != want {
++		t.Fatalf("the receiving session has %d notices, want exactly 1 (%+v): %+v", len(notices), want, notices)
++	}
++	if !handled {
++		t.Errorf("after the notice the on is still live")
++	}
++	if got := turns(); got != before {
++		t.Errorf("%d turns after the sweeps, want %d: a refused delivery queues none", got, before)
++	}
++	// Handled now: a third sweep reports nothing more.
++	if n, _, err := sweep("third"); err != nil || n != 0 || calls != 2 || len(notices) != 1 {
++		t.Errorf("the third sweep: %d %v, reporter calls %d, notices %d", n, err, calls, len(notices))
++	}
++}
++
+ // Under the lanes rule a command is delegated work (an agent asked for it): a
+ // turn the person sends while the command still waits goes ahead of it, and the
+ // command does not start beside that turn, though the turn was made after it.
+diff --git a/queue/on.go b/queue/on.go
+index 5cc1e8b..367798e 100644
+--- a/queue/on.go
++++ b/queue/on.go
+@@ -413,7 +413,9 @@ func (q *Queue) FireOns(team string, ended func(turn string) (bool, error), to f
+ 		if why == "" {
+ 			n++
+ 		}
+-		q.reportRefused(p.id, p.session, j, why)
++		if err := q.reportRefused(p.id, p.session, j, why); err != nil {
++			return n, err // the on stays live: the next check reports it again
++		}
+ 		if _, err := q.db.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`,
+ 			p.id, p.subject, did, why, nanos(q.now())); err != nil {
+ 			return n, fmt.Errorf("queue: write on fire: %w", err)
+diff --git a/queue/refused_retry_external_test.go b/queue/refused_retry_external_test.go
+new file mode 100644
+index 0000000..96f76d6
+--- /dev/null
++++ b/queue/refused_retry_external_test.go
+@@ -0,0 +1,126 @@
++package queue_test
++
++import (
++	"errors"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/queue"
++)
++
++// A failed refusal report must not acknowledge the result. Exercise all three
++// delivery paths through the queue's public interface: one-shot, every turn,
++// and the held result released when a session is done. No runner process or
++// event store is needed; the record reader supplies the ended turn's event.
++func TestRefusedDeliveryRetriesBeforeAcknowledging(t *testing.T) {
++	for _, report := range []string{"once", queue.OnReportEvery, queue.OnReportDone} {
++		t.Run(report, func(t *testing.T) {
++			now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
++			path := filepath.Join(t.TempDir(), "jobs.db")
++			q, err := queue.Open(path, func() time.Time { return now })
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { q.Close() })
++			r, err := q.RegisterRunner(queue.DefaultTeam, "fixture", []string{"agent:claude"}, "fixture", nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			create := func() queue.Job {
++				t.Helper()
++				j, _, err := q.Create(queue.DefaultTeam, queue.KindTurn, "",
++					queue.Spec{Harness: "claude", Folder: "/fixture", Prompt: "work"}, queue.Links{})
++				if err != nil {
++					t.Fatal(err)
++				}
++				return j
++			}
++			target, work := create(), create()
++			var on queue.On
++			if report == "once" {
++				on, err = q.RegisterOn(queue.DefaultTeam, queue.OnTurnCompleted, work.Turn, target.Session, "", queue.Maker{})
++			} else {
++				on, err = q.RegisterWatchOn(queue.DefaultTeam, queue.OnTurnCompleted,
++					queue.OnFilter{Session: work.Session}, target.Session, report, "", queue.Maker{}, nil, 0)
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			// Finish both fixture turns through the runner protocol's queue
++			// operations. No program is started and no folder is read.
++			for range 2 {
++				_, a, ok, _, err := q.Take(r.ID, time.Minute, queue.LaneInteractive)
++				if err != nil || !ok {
++					t.Fatalf("take: %v, %v", ok, err)
++				}
++				if _, cancel, err := q.Start(r.ID, a.ID, a.Number, time.Minute); err != nil || cancel {
++					t.Fatalf("start: cancel %v, %v", cancel, err)
++				}
++				if _, err := q.End(r.ID, a.ID, a.Number, queue.Finish{Status: queue.Finished}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			injected := errors.New("injected refusal write failure")
++			calls, notices := 0, 0
++			const why = "agent was removed"
++			reportRefused := func(id, session string, j queue.Job, reason string) error {
++				if id != on.ID || session != target.Session || j.Turn != work.Turn || reason != why {
++					t.Fatalf("wrong refusal: %s %s %s %q", id, session, j.Turn, reason)
++				}
++				calls++
++				if calls == 1 {
++					return injected
++				}
++				notices++
++				return nil
++			}
++			q.ReportRefusedWith(reportRefused)
++			restart := func() {
++				t.Helper()
++				if err := q.Close(); err != nil {
++					t.Fatal(err)
++				}
++				q, err = queue.Open(path, func() time.Time { return now })
++				if err != nil {
++					t.Fatal(err)
++				}
++				q.ReportRefusedWith(reportRefused)
++			}
++			agent := func(queue.Spec) (queue.Spec, string) { return queue.Spec{}, why }
++			sweep := func() (int, error) {
++				if report == "once" {
++					return q.FireOns(queue.DefaultTeam, func(turn string) (bool, error) {
++						return turn == work.Turn, nil
++					}, nil, nil, agent)
++				}
++				return q.FireWatchOns(queue.DefaultTeam, func(kind string, after int64, limit int) ([]queue.RecordEvent, error) {
++					if kind == "turn.ended" && after < 1 {
++						return []queue.RecordEvent{{ID: "ended-work", Seq: 1, Turn: work.Turn}}, nil
++					}
++					return nil, nil
++				}, nil, nil, agent)
++			}
++			if n, err := sweep(); n != 0 || !errors.Is(err, injected) {
++				t.Errorf("failed report: deliveries %d, error %v; want 0 and the write error", n, err)
++			}
++			if calls != 1 || notices != 0 {
++				t.Fatalf("failed report: calls %d, notices %d", calls, notices)
++			}
++			for range 2 {
++				restart()
++				if n, err := sweep(); n != 0 || err != nil {
++					t.Fatalf("recovery: deliveries %d, error %v", n, err)
++				}
++			}
++			if calls != 2 || notices != 1 {
++				t.Fatalf("recovery: calls %d, notices %d; want 2 and 1", calls, notices)
++			}
++			jobs, err := q.List(queue.DefaultTeam, queue.Filter{Session: target.Session}, 10)
++			if err != nil || len(jobs) != 1 || jobs[0].ID != target.ID {
++				t.Fatalf("a refusal queued a turn: %+v, %v", jobs, err)
++			}
++			t.Logf("first write failed; after restart reported once; after another restart did nothing; no delivery turn")
++		})
++	}
++}
+diff --git a/queue/watchon.go b/queue/watchon.go
+index f4812ee..9cd2d9a 100644
+--- a/queue/watchon.go
++++ b/queue/watchon.go
+@@ -235,18 +235,20 @@ func (q *Queue) RegisterWatchOn(team, event string, filter OnFilter, to, report,
+ }
+ 
+ // RefusedReporter records that on did not deliver work's result to session,
+-// and why. Control writes it to the record (delivery.refused).
+-type RefusedReporter func(on, session string, work Job, why string)
++// and why. Control writes it to the record (delivery.refused). An error
++// leaves the result pending for another check.
++type RefusedReporter func(on, session string, work Job, why string) error
+ 
+ // ReportRefusedWith sets how the queue records a delivery it refused. Set it
+ // before the queue is used; without it a refusal is kept in on_fires only.
+ func (q *Queue) ReportRefusedWith(r RefusedReporter) { q.refused = r }
+ 
+ // reportRefused records why on did not deliver work's result, when set.
+-func (q *Queue) reportRefused(on, session string, work Job, why string) {
++func (q *Queue) reportRefused(on, session string, work Job, why string) error {
+ 	if why != "" && q.refused != nil {
+-		q.refused(on, session, work, why)
++		return q.refused(on, session, work, why)
+ 	}
++	return nil
+ }
+ 
+ // errFound ends RegisterWatchOn's transaction when a live on already does
+@@ -379,7 +381,9 @@ func (q *Queue) FireWatchOns(team string, read RecordReader, to func(session str
+ 				if why == "" {
+ 					n++
+ 				}
+-				q.reportRefused(o.id, o.session, j, why)
++				if err := q.reportRefused(o.id, o.session, j, why); err != nil {
++					return n, err // the cursor stays: the next check reports it again
++				}
+ 			}
+ 			if err := q.tx(func(tx *sql.Tx) error {
+ 				if fired {
+@@ -524,7 +528,9 @@ func (q *Queue) releaseHeld(team string, o watchOn, to func(session string) (Del
+ 	case err != nil:
+ 		return false, false, err
+ 	}
+-	q.reportRefused(o.id, o.session, j, why)
++	if err := q.reportRefused(o.id, o.session, j, why); err != nil {
++		return false, false, err
++	}
+ 	err = q.tx(func(tx *sql.Tx) error {
+ 		if _, err := tx.Exec(`INSERT INTO on_fires(on_id, key, job, error, created) VALUES(?,?,?,?,?)
+ 			ON CONFLICT(on_id, key) DO UPDATE SET job = excluded.job, error = excluded.error`,
+diff --git a/queue/watchon_test.go b/queue/watchon_test.go
+index fe7af27..02a5b76 100644
+--- a/queue/watchon_test.go
++++ b/queue/watchon_test.go
+@@ -330,8 +330,9 @@ func TestWatchChainStopsAtTheLimits(t *testing.T) {
+ 	read, last := endedRecord(t, q)
+ 	type refusal struct{ on, session, turn, why string }
+ 	var refused []refusal
+-	q.ReportRefusedWith(func(on, session string, work Job, why string) {
++	q.ReportRefusedWith(func(on, session string, work Job, why string) error {
+ 		refused = append(refused, refusal{on, session, work.Turn, why})
++		return nil
+ 	})
+ 	lim := Limits{MaxCostUSD: 1}
+ 	root := job(t, q, "")
