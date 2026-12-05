@@ -147,6 +147,9 @@ for build in ("main", "combined"):
                         "edit_in_runner_copy": observed["edit_in_runner_copy"]}
                     summary.append(row)
                     print(json.dumps(row), flush=True)
+                    print(f"=== {build}/{scenario}: original process output ===\n{text}", flush=True)
+                    print(f"=== {build}/{scenario}: browser observation ===\n" +
+                        (evidence / "visible-text.txt").read_text(), flush=True)
                 except BaseException:
                     if connection:
                         for args, name in [(("snapshot",), "failure.snapshot.txt"),
@@ -155,6 +158,11 @@ for build in ("main", "combined"):
                                 pw(*args, save=name)
                             except Exception:
                                 pass
+                    for diagnostic in evidence.glob("*.txt"):
+                        print(f"=== {build}/{scenario}: {diagnostic.name} ===\n" +
+                            diagnostic.read_text()[-20000:], flush=True)
+                    print(f"=== {build}/{scenario}: process.log ===\n" +
+                        (evidence / "process.log").read_text()[-20000:], flush=True)
                     raise
                 finally:
                     stop(proc)

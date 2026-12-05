@@ -184,7 +184,7 @@ func TestXProcReviewFilesClientDemo(t *testing.T) {
 	// The throwaway credential remains in private temp storage, never evidence.
 	write(filepath.Join(private, "connection.json"), map[string]string{"address": x.base, "token": x.tok,
 		"session": turn.Session, "turn": turn.Turn})
-	waitForN(t, "browser captured stock Cockpit", 120*time.Second, func() bool {
+	waitFor(t, "browser captured stock Cockpit", func() bool {
 		_, err := os.Stat(filepath.Join(private, "done"))
 		return err == nil
 	})
