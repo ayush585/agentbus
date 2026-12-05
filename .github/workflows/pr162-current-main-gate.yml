@@ -1,4 +1,4 @@
-name: PR162 current main focused comparison and Linux gate
+name: PR162 upstream Linux gate and paired overlay diagnosis
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 jobs:
   verify:
     if: github.repository == 'ayush585/agentbus'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
@@ -77,7 +77,14 @@ jobs:
           printf '%s  %s\n' "$GOLDEN_SHA256" cmd/agentbus/testdata/launch.golden | sha256sum -c -
           git diff --exit-code
           test "$(git write-tree)" = "$CHECK_TREE"
-      - name: Full Linux make gate on the exact candidate
+      - name: Preserve focused evidence before the long gate
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr162-focused-ubuntu24-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+      - name: Full Ubuntu 24.04 make gate on the exact candidate
         shell: bash
         run: |
           set -euo pipefail
@@ -93,5 +100,98 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: pr162-current-main-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+
+  overlay-comparison:
+    name: Ubuntu 22.04 baseline and candidate overlay failures
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      BASE_SHA: d9fe2e49fe3e1f1a5a0149b9af7dfc0966037e2a
+      CHECK_TREE: 5e32bccc0ca1dde9d8767a6da349344e538d680c
+      PATCH_SHA256: 8c35d9317c253ed8d9382ca3df01360176d973d436169b8109d2d134dd32b708
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct unchanged baseline and exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s  %s\n' "$PATCH_SHA256" .github/verify-162/pr162-current-main.patch | sha256sum -c -
+          git worktree add --detach "$RUNNER_TEMP/pr162-main" "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/pr162-candidate" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/pr162-candidate" apply --index "$GITHUB_WORKSPACE/.github/verify-162/pr162-current-main.patch"
+          test "$(git -C "$RUNNER_TEMP/pr162-candidate" write-tree)" = "$CHECK_TREE"
+          {
+            echo "carrier=$(git rev-parse HEAD)"
+            echo "base=$BASE_SHA"
+            echo "candidate_tree=$CHECK_TREE"
+            echo "patch_sha256=$PATCH_SHA256"
+            go version
+            uname -a
+          } > evidence/provenance.txt
+      - name: Run the same seven failing test groups on both trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GORACE
+          pattern='^(TestXProcWorkspaceActionsAnswerAtOnce|TestXProcCloseRebuildPreservesBase|TestXProcStopWhileTheCopyIsMade|TestXProcUpdateDuringATurn|TestUpdateFromFolderCleanThenApply|TestUpdateFromFolderConflictChangesNothing|TestMergeLeavesMarkersThenApply)$'
+          for side in main candidate; do
+            cd "$RUNNER_TEMP/pr162-$side"
+            set +e
+            go test -race -tags integration -run "$pattern" -count=1 -timeout=10m -json ./cmd/agentbus 2>&1 | tee "$GITHUB_WORKSPACE/evidence/$side-overlay.jsonl"
+            result=${PIPESTATUS[0]}
+            set -e
+            echo "$result" > "$GITHUB_WORKSPACE/evidence/$side-overlay.exit"
+            git diff --exit-code
+          done
+          test "$(git -C "$RUNNER_TEMP/pr162-candidate" write-tree)" = "$CHECK_TREE"
+      - name: Compare failures without describing them as passing tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          evidence = Path("evidence")
+          failures = {}
+          exits = {}
+          for side in ("main", "candidate"):
+              exits[side] = int((evidence / f"{side}-overlay.exit").read_text())
+              failed = set()
+              for line in (evidence / f"{side}-overlay.jsonl").read_text().splitlines():
+                  try:
+                      row = json.loads(line)
+                  except ValueError:
+                      continue
+                  if row.get("Action") == "fail" and row.get("Test"):
+                      failed.add(row["Test"])
+              failures[side] = sorted(failed)
+          summary = {"test_exit_codes": exits, "failed_tests": failures}
+          text = json.dumps(summary, indent=2) + "\n"
+          print(text)
+          (evidence / "comparison.json").write_text(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("## Overlay diagnosis: these tests failed\n\n")
+              out.write("This job compares failures; it is not a passing gate on Ubuntu 22.04.\n\n")
+              out.write("```json\n" + text + "```\n")
+          assert exits["main"] != 0 and exits["candidate"] != 0, "both test exits must be examined"
+          assert failures["main"] and failures["main"] == failures["candidate"], "failure sets differ"
+          PY
+      - name: Keep complete overlay comparison evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr162-overlay-ubuntu22-${{ github.run_id }}
           path: evidence/
           if-no-files-found: error
