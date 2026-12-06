@@ -1,5 +1,5 @@
 diff --git a/src/App.tsx b/src/App.tsx
-index 5acb074..6b60b1a 100644
+index 5acb074..f91ea85 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -1321,6 +1321,28 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
@@ -31,7 +31,16 @@ index 5acb074..6b60b1a 100644
    const shownSessionId = shownId;
    const onPending = useCallback(
      (update: PendingUpdate) => {
-@@ -1825,6 +1847,8 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+@@ -1819,12 +1841,17 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+             title: draft.title || 'New session',
+             folder: draft.req.folder,
+             folder_ref: draft.req.folder_ref,
++            workspace: draft.workspace,
++            mode: draft.req.mode,
++            sandbox: draft.req.mode !== 'direct',
+             resumable: true,
+             turnsList: [],
+           }}
            resumable
            focusOnOpen
            onSend={sendDraft}
@@ -40,7 +49,7 @@ index 5acb074..6b60b1a 100644
            pending={pendingBySession[draftKey(draft.id)] ?? NO_PENDING}
            onCancelQueued={cancelQueued}
            onPending={(u: PendingUpdate) => setPendingBySession((m) => ({ ...m, [draftKey(draft.id)]: u(m[draftKey(draft.id)] ?? []) }))}
-@@ -1848,6 +1872,9 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+@@ -1848,6 +1875,9 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
            archived={sessionView.archived}
            open={sessionView.open}
            onSend={sendMessage}
@@ -64,7 +73,7 @@ index bd185e5..119567d 100644
    });
  
 diff --git a/src/__tests__/start.test.tsx b/src/__tests__/start.test.tsx
-index d85404a..6498b3f 100644
+index d85404a..6b043d6 100644
 --- a/src/__tests__/start.test.tsx
 +++ b/src/__tests__/start.test.tsx
 @@ -1306,6 +1306,86 @@ describe('New session: name, no first message, folders', () => {
@@ -99,7 +108,7 @@ index d85404a..6498b3f 100644
 +      const input = r.container.querySelector('#input') as HTMLTextAreaElement;
 +      expect(input.value).toBe(prompt);
 +      expect(input.disabled).toBe(false);
-+      expect(r.container.querySelector('#convo')?.textContent).toContain('original-folder');
++      expect(r.container.querySelector('#convo [aria-label="Sandbox"]')).not.toBeNull();
 +      // Drafts use the existing per-conversation storage on page switches too.
 +      await click(r.container.querySelector('a[href="/settings"]'));
 +      await settle();
@@ -155,7 +164,7 @@ index d85404a..6498b3f 100644
      const svc = fakeService({
        sessions: [row('s1', { resumable: true })],
 diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
-index 5d331b1..8c4bdf3 100644
+index 5d331b1..f4278ea 100644
 --- a/src/components/ConvoColumn.tsx
 +++ b/src/components/ConvoColumn.tsx
 @@ -47,6 +47,9 @@ interface ConvoColumnProps {
@@ -183,7 +192,7 @@ index 5d331b1..8c4bdf3 100644
    const [draft, setDraft] = useState(savedDraft ?? '');
 +  const [recovering, setRecovering] = useState(false);
 +  const [recoveryError, setRecoveryError] = useState<string | null>(null);
-+  const firstFailed = session.turnsList.length === 1 && session.turnsList[0].state === 'failed'
++  const firstFailed = session.turns === 1 && session.turnsList.length === 1 && session.turnsList[0].state === 'failed'
 +    ? session.turnsList[0] : null;
 +  const recoverFirst = async () => {
 +    if (!firstFailed || !onRecoverFirst || recovering) return;

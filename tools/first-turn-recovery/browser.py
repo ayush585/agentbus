@@ -64,6 +64,27 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
             pw("reload")
             pw("snapshot", save="initial.snapshot.txt")
             pw("run-code", """async page => {
+                await page.locator('#sessions button.new-session').click();
+                const dialog = page.locator('.new-dialog');
+                await dialog.waitFor();
+                await dialog.locator('[name="agent"]').click();
+                await page.getByRole('option', {name:'Recovery agent', exact:true}).click();
+                await dialog.locator('input[name="folder"]').fill(""" + json.dumps(connection["folder"]) + """);
+                await dialog.evaluate(form => form.requestSubmit());
+                await page.locator('#input').waitFor();
+                await page.locator('#input').fill(""" + json.dumps(connection["prompt"]) + """);
+            }""")
+            capture("00-original-draft")
+            pw("run-code", """async page => {
+                await Promise.all([
+                    page.waitForResponse(response => response.request().method()==='POST' &&
+                        new URL(response.url()).pathname==='/api/v0/turns' && response.status()===202),
+                    page.getByRole('button',{name:'Send',exact:true}).click()
+                ]);
+            }""")
+            mark("first-sent")
+            connection.update(wait_file("failed.json"))
+            pw("run-code", """async page => {
                 const session = """ + json.dumps(connection["session"]) + """;
                 const row = page.locator('#sessions .sess[data-session="' + session + '"]');
                 await row.waitFor({timeout:30000});

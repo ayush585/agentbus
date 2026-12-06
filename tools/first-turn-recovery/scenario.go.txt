@@ -84,13 +84,31 @@ func TestFirstTurnRecoveryDemo(t *testing.T) {
 		t.Fatalf("saved agent: %d %s", code, raw)
 	}
 	const prompt = "Keep my exact prompt.\n  Check the workspace, then explain café recovery."
-	code, started := s.x.startTurnX(map[string]any{
-		"agent": agent.ID, "prompt": prompt, "folder_ref": s.ref.Ref,
-		"machine": s.ref.Machine, "isolate": true,
+	write(private, "connection.json", map[string]any{
+		"address": s.x.base, "token": s.x.tok, "agent": agent.ID, "prompt": prompt, "folder": s.folder,
 	})
-	if code != 202 {
-		t.Fatalf("first turn: %d %+v", code, started)
+	wait("first-sent")
+	code, raw = s.x.get("/api/v0/sessions")
+	var initial struct {
+		Sessions []struct {
+			ID string `json:"id"`
+		} `json:"sessions"`
 	}
+	if code != 200 || json.Unmarshal(raw, &initial) != nil || len(initial.Sessions) != 1 {
+		t.Fatalf("browser's first session: %d %s", code, raw)
+	}
+	var started struct{ Session, Turn string }
+	started.Session = initial.Sessions[0].ID
+	code, raw = s.x.get("/api/v0/turns?session=" + started.Session)
+	var initialTurns struct {
+		Turns []struct {
+			ID string `json:"id"`
+		} `json:"turns"`
+	}
+	if code != 200 || json.Unmarshal(raw, &initialTurns) != nil || len(initialTurns.Turns) != 1 {
+		t.Fatalf("browser's first turn: %d %s", code, raw)
+	}
+	started.Turn = initialTurns.Turns[0].ID
 	waitFor(t, "first turn failed", func() bool { return s.x.turnState(started.Turn) == "failed" })
 	s.session = started.Session
 	code, raw = s.x.get("/api/v0/sessions/" + s.session)
@@ -110,7 +128,7 @@ func TestFirstTurnRecoveryDemo(t *testing.T) {
 		t.Fatalf("expected one simulated 401: %d rejected=%d accepted=%d", code, rejected.Load(), accepted.Load())
 	}
 	write(out, "failed-turn.json", json.RawMessage(raw))
-	write(private, "connection.json", map[string]any{
+	write(private, "failed.json", map[string]any{
 		"address": s.x.base, "token": s.x.tok, "session": s.session,
 		"turn": started.Turn, "workspace": s.workspace, "agent": agent.ID, "prompt": prompt,
 		"folder_ref": s.ref.Ref, "machine": s.ref.Machine, "resumable": one.Session.Resumable,
