@@ -1,0 +1,55 @@
+name: Check queued Copy diagnostics with the gate source build
+on:
+  push:
+    branches: [codex/queued-copy-machine-source-check-ci]
+permissions:
+  contents: read
+jobs:
+  source-process-check:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Reconstruct the exact core tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source-check-evidence
+          (cd tools/queued-copy-machine; sha256sum -c SHA256SUMS)
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/queued-core" f443e93c8f989b1d37082d973667706f7cccc8c2
+          git -C "$RUNNER_TEMP/queued-core" apply --index "$PWD/tools/queued-copy-machine/core.patch"
+          git -C "$RUNNER_TEMP/queued-core" write-tree | tee source-check-evidence/core-before.tree
+          cmp source-check-evidence/core-before.tree tools/queued-copy-machine/core-tree.txt
+          git -C "$RUNNER_TEMP/queued-core" diff --exit-code
+          git -C "$RUNNER_TEMP/queued-core" diff --cached --check
+          go env GOVERSION GOOS GOARCH CGO_ENABLED | tee source-check-evidence/go-env.txt
+      - name: Run the same process regression through its default source build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOTOOLCHAIN=local
+          set +e
+          (cd "$RUNNER_TEMP/queued-core"; go test -race -tags integration -run '^TestQueuedCopyMachineDiagnostic$' -timeout 8m -count=1 -v ./cmd/agentbus) 2>&1 | tee source-check-evidence/process-test.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > source-check-evidence/test-exit.txt
+          test "${statuses[1]}" = 0
+          git -C "$RUNNER_TEMP/queued-core" diff --exit-code
+          git -C "$RUNNER_TEMP/queued-core" write-tree > source-check-evidence/core-after.tree
+          cmp source-check-evidence/core-before.tree source-check-evidence/core-after.tree
+          exit "${statuses[0]}"
+      - name: Preserve the source-build result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: queued-copy-source-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source-check-evidence
+          if-no-files-found: error
+          retention-days: 14
