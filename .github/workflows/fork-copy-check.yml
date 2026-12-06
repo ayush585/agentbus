@@ -1,0 +1,32 @@
+name: Compare failed-save cleanup in copies made from copies
+
+on:
+  push:
+    branches: [codex/262-fork-copy-comparison-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Build both pinned commits and compare the same process scenario
+        run: bash tools/fork-copy-check/run.sh
+      - name: Keep original evidence on Actions
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fork-copy-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fork-copy-evidence
+          if-no-files-found: error
+          retention-days: 14
