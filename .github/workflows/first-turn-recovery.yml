@@ -1,0 +1,37 @@
+name: First message sign-in recovery in packaged Cockpit
+on:
+  push:
+    branches: [codex/first-turn-recovery-demo-ci]
+permissions:
+  contents: read
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [published]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Packaged browser demonstration
+        run: bash tools/first-turn-recovery/run.sh "${{ matrix.variant }}"
+      - name: Preserve demo and all failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: first-turn-recovery-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: recovery-evidence
+          if-no-files-found: error
+          retention-days: 14
