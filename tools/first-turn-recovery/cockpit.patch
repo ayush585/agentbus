@@ -1,8 +1,16 @@
 diff --git a/src/App.tsx b/src/App.tsx
-index 5acb074..f91ea85 100644
+index 5acb074..ae3c9cf 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
-@@ -1321,6 +1321,28 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+@@ -58,6 +58,7 @@ import {
+   TurnDetail,
+   VersionInfo,
+   TurnText,
++  modeOf,
+ } from './types';
+ 
+ // Whether page is a page of its own that the source has the routes for:
+@@ -1321,6 +1322,28 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
      if (text === '') draftsRef.current.delete(id);
      else draftsRef.current.set(id, text);
    }, []);
@@ -23,7 +31,7 @@ index 5acb074..f91ea85 100644
 +      id, workspace: session.workspace, title: session.title,
 +      req: {
 +        agent: turn.agentId ?? session.first_agent_id ?? session.agent,
-+        folder: session.folder, folder_ref: session.folder_ref, mode: session.mode,
++        folder: session.folder, folder_ref: session.folder_ref, mode: modeOf(session),
 +      },
 +    });
 +    columns.forward('convo');
@@ -31,7 +39,7 @@ index 5acb074..f91ea85 100644
    const shownSessionId = shownId;
    const onPending = useCallback(
      (update: PendingUpdate) => {
-@@ -1819,12 +1841,17 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+@@ -1819,12 +1842,17 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
              title: draft.title || 'New session',
              folder: draft.req.folder,
              folder_ref: draft.req.folder_ref,
@@ -49,7 +57,7 @@ index 5acb074..f91ea85 100644
            pending={pendingBySession[draftKey(draft.id)] ?? NO_PENDING}
            onCancelQueued={cancelQueued}
            onPending={(u: PendingUpdate) => setPendingBySession((m) => ({ ...m, [draftKey(draft.id)]: u(m[draftKey(draft.id)] ?? []) }))}
-@@ -1848,6 +1875,9 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+@@ -1848,6 +1876,9 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
            archived={sessionView.archived}
            open={sessionView.open}
            onSend={sendMessage}
@@ -73,19 +81,23 @@ index bd185e5..119567d 100644
    });
  
 diff --git a/src/__tests__/start.test.tsx b/src/__tests__/start.test.tsx
-index d85404a..57e9743 100644
+index d85404a..c2a1bc8 100644
 --- a/src/__tests__/start.test.tsx
 +++ b/src/__tests__/start.test.tsx
-@@ -1306,6 +1306,109 @@ describe('New session: name, no first message, folders', () => {
+@@ -1306,6 +1306,114 @@ describe('New session: name, no first message, folders', () => {
  });
  
  describe('The prompt box', () => {
 +  // First-turn recovery finding: gpbcom, AgentBus #57:
 +  // https://github.com/StaysUp/agentbus/issues/57#issuecomment-7309957049
-+  it.each([true, false])('keeps the original first message and workspace in a fresh composer (resumable=%s), with Send explicit', async (resumable) => {
++  it.each([
++    { resumable: true, mode: 'sandbox', sandbox: true },
++    { resumable: false, mode: 'sandbox', sandbox: true },
++    { resumable: true, mode: undefined, sandbox: false },
++  ])('keeps the original first message and workspace in a fresh composer (%j), with Send explicit', async ({ resumable, mode, sandbox }) => {
 +    const prompt = 'Keep this exact prompt.\n  café <system-reminder>literal text</system-reminder>';
 +    const svc = fakeService({
-+      sessions: [row('s1', { workspace: 'ws_original', folder_ref: 'fld_1', mode: 'sandbox', resumable, first_agent_id: 'claude' })],
++      sessions: [row('s1', { workspace: 'ws_original', folder_ref: 'fld_1', mode, sandbox, resumable, first_agent_id: 'claude' })],
 +      events: { s1: oneTurn('s1', prompt) },
 +      turnFields: { 'T1-s1': { agent: 'claude', state: 'failed', error: 'sign-in expired', prompt } },
 +      folders: [{ ref: 'fld_1', name: 'original-folder', machine: 'machine_a' }],
@@ -108,7 +120,8 @@ index d85404a..57e9743 100644
 +      const input = r.container.querySelector('#input') as HTMLTextAreaElement;
 +      expect(input.value).toBe(prompt);
 +      expect(input.disabled).toBe(false);
-+      expect(r.container.querySelector('#convo [aria-label="Sandbox"]')).not.toBeNull();
++      if (sandbox) expect(r.container.querySelector('#convo [aria-label="Sandbox"]')).not.toBeNull();
++      else expect(r.container.querySelector('#convo .s-sandbox')).toBeNull();
 +      // Drafts use the existing per-conversation storage on page switches too.
 +      await click(r.container.querySelector('a[href="/settings"]'));
 +      await settle();
