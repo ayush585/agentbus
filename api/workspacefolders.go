@@ -6,6 +6,8 @@ package api
 // workspace.created, never computed again.
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -41,6 +43,7 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body 
 		return
 	}
 	parts := withMode([]string{body.Machine, "true"}, body)
+	typedRequest := false
 	for _, f := range body.Folders {
 		if (f.Folder == "") == (f.FolderRef == "") {
 			writeError(w, http.StatusBadRequest, "each of folders needs folder or folder_ref, not both and not neither")
@@ -54,12 +57,13 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body 
 			writeError(w, http.StatusBadRequest, badFolder)
 			return
 		}
+		typedRequest = typedRequest || f.Folder != ""
 		parts = append(parts, f.Folder, f.FolderRef)
 	}
 	hash := requestHash(withMaker(parts, maker)...)
 	// A retry of a workspace already made gets it, whatever its machine's
 	// runner does now.
-	if done := a.workspaceByKey(w, body.IdempotencyKey, hash); done {
+	if done := a.workspaceByKey(w, body.IdempotencyKey, hash, typedRequest); done {
 		return
 	}
 	folders, conn, typed, ok := a.resolveFolders(w, body)
@@ -81,10 +85,13 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body 
 		func(wsID string) { a.replyWorkspace(w, wsID) })
 }
 
-// workspaceByKey answers a retry of POST /api/v0/workspaces whose key already
-// made a workspace: 201 with it, or 409 when the key made it of other
-// fields. done is false when the key made none (or there is no key).
-func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string) (done bool) {
+// workspaceByKey answers a retry before resolving today's machines or folder
+// reports: the workspace once made, or its pending/refused typed-folder
+// check. The original request hash includes the fields and the maker.
+// typed also checks for a standalone folder registration under the shared
+// folder-job key; reference-only and fork workspaces do not use that key.
+// done is false when the key made neither (or there is no key).
+func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string, typed bool) (done bool) {
 	if key == "" {
 		return false
 	}
@@ -94,7 +101,33 @@ func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string) (done bool
 		a.internal(w)
 		return true
 	case !found:
-		return false
+		if a.cfg.Queue == nil {
+			return false
+		}
+		j, err := a.cfg.Queue.FolderByKey(queue.DefaultTeam, key)
+		switch {
+		case errors.Is(err, queue.ErrNotFound):
+			return false
+		case err != nil:
+			a.internal(w)
+			return true
+		}
+		// Folder registration shares the folder key namespace, but has no
+		// MakeWorkspace: it must not become a workspace on a retry.
+		var made event.Event
+		if len(j.Spec.MakeWorkspace) == 0 {
+			if !typed {
+				return false
+			}
+			writeError(w, http.StatusConflict, workspaceConflict)
+		} else if json.Unmarshal(j.Spec.MakeWorkspace, &made) != nil {
+			a.internal(w)
+		} else if made.RequestHash != hash {
+			writeError(w, http.StatusConflict, workspaceConflict)
+		} else {
+			a.replyWorkspaceCheck(w, j, key)
+		}
+		return true
 	case hitHash != hash:
 		writeError(w, http.StatusConflict, workspaceConflict)
 		return true
@@ -134,7 +167,7 @@ func (a *API) resolveFolders(w http.ResponseWriter, body WorkspaceRequest) (out 
 		}
 	}
 	if conn == "" {
-		machine, status, msg := a.typedMachine("")
+		machine, status, msg := a.typedMachine("", body.IdempotencyKey)
 		if msg != "" {
 			a.typedRefused(w, status, msg)
 			return nil, "", nil, false

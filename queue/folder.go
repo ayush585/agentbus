@@ -64,6 +64,25 @@ type FolderRequest struct {
 // ErrTypedCount: a folder job checks 1 to MaxTyped paths.
 var ErrTypedCount = errors.New("queue: a folder job checks 1 to 8 paths")
 
+// FolderByKey reads the folder check a request already made. It does not
+// register a path again: paths lost on a restart stay lost. The caller must
+// still check the request's identity and its authority before answering it.
+func (q *Queue) FolderByKey(team, key string) (Job, error) {
+	if key == "" {
+		return Job{}, ErrNotFound
+	}
+	var id string
+	err := q.db.QueryRow(`SELECT id FROM jobs WHERE team = ? AND kind = ? AND idem_key = ?`,
+		team, KindFolder, FolderKeyPrefix+key).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, ErrNotFound
+	}
+	if err != nil {
+		return Job{}, fmt.Errorf("queue: read folder check: %w", err)
+	}
+	return q.Get(team, id)
+}
+
 // RegisterFolder makes a folder job: the runner of the machine checks the
 // folders at the request's paths and registers them. The paths are kept in
 // memory only, until Take hands them out. created is false when the

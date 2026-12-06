@@ -211,6 +211,9 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 			event.Event{Sandbox: &sb, Mode: body.eventMode(), Origin: maker})
 		return
 	}
+	if a.workspaceByKey(w, body.IdempotencyKey, hash, false) {
+		return
+	}
 	id := queue.NewID("ws_")
 	a.idempotentCreate(w, event.WorkspaceCreated, "$.workspace", body.IdempotencyKey, hash, workspaceConflict, id,
 		func() (event.Event, bool) {

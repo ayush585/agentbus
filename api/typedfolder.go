@@ -46,7 +46,7 @@ const (
 type FolderRegisterRequest struct {
 	Folder         string `json:"folder" doc:"An absolute path, or one starting with ~/ for the home of the user the machine's runner runs as, to a directory on the machine named by machine. Typing it is the grant: that machine's runner checks and registers it."`
 	Machine        string `json:"machine,omitempty" doc:"The machine that holds the folder (con_ and 16 hex digits), from GET /api/v0/runners. Absent: the only machine online."`
-	IdempotencyKey string `json:"idempotency_key,omitempty" doc:"Optional, 1 to 128 characters of A-Z, a-z, 0-9 and . _ : -. A retry with the same key answers the same check and queues nothing new."`
+	IdempotencyKey string `json:"idempotency_key,omitempty" doc:"Optional, 1 to 128 characters of A-Z, a-z, 0-9 and . _ : -. A retry with the same key answers the same check and queues nothing new, even when its machine is offline. An omitted machine keeps the check's original machine; different folders or an explicitly different machine get 409."`
 }
 
 // Fixed wording of a folder check that did not get its answer.
@@ -56,15 +56,27 @@ const (
 	checkKey    = "idempotency_key already checked other folders, or on another machine; send a new key"
 )
 
-// typedMachine is the machine whose runner checks a typed folder: the one
-// named, when it is online; else the only one online. status and msg say why
-// not, when msg is not empty. The same rule in agentbus up and server:
-// control has no machine of its own.
-func (a *API) typedMachine(machine string) (string, int, string) {
-	if machine != "" {
-		if !queue.ConnectorShape.MatchString(machine) {
-			return "", http.StatusBadRequest, "machine must be con_ and 16 hex digits: a machine's id, from GET /api/v0/runners"
+// typedMachine keeps the machine of an existing check before resolving a
+// new request against today's online runners. An explicit different machine
+// stays different: RegisterFolder's request hash must refuse that retry.
+// status and msg say why not, when msg is not empty.
+func (a *API) typedMachine(machine, key string) (string, int, string) {
+	if machine != "" && !queue.ConnectorShape.MatchString(machine) {
+		return "", http.StatusBadRequest, "machine must be con_ and 16 hex digits: a machine's id, from GET /api/v0/runners"
+	}
+	if key != "" {
+		j, err := a.cfg.Queue.FolderByKey(queue.DefaultTeam, key)
+		switch {
+		case err == nil:
+			if machine == "" {
+				machine = j.Spec.Machine
+			}
+			return machine, 0, ""
+		case !errors.Is(err, queue.ErrNotFound):
+			return "", http.StatusInternalServerError, "internal"
 		}
+	}
+	if machine != "" {
 		seen, err := a.cfg.Queue.MachineSeen(queue.DefaultTeam, machine)
 		if err != nil {
 			return "", http.StatusInternalServerError, "internal"
@@ -165,7 +177,7 @@ func (a *API) registerFolder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, noTurns)
 		return
 	}
-	machine, status, msg := a.typedMachine(body.Machine)
+	machine, status, msg := a.typedMachine(body.Machine, body.IdempotencyKey)
 	if msg != "" {
 		a.typedRefused(w, status, msg)
 		return
@@ -233,10 +245,10 @@ func (a *API) folderCheck(w http.ResponseWriter, r *http.Request, id string) {
 // retry with the same key gets the workspace once it is made, or the
 // check's refusal.
 func (a *API) typedWorkspace(w http.ResponseWriter, machine string, paths []string, key, hash string, made event.Event) {
-	if done := a.workspaceByKey(w, key, hash); done {
+	if done := a.workspaceByKey(w, key, hash, true); done {
 		return
 	}
-	machine, status, msg := a.typedMachine(machine)
+	machine, status, msg := a.typedMachine(machine, key)
 	if msg != "" {
 		a.typedRefused(w, status, msg)
 		return
@@ -251,6 +263,11 @@ func (a *API) typedWorkspace(w http.ResponseWriter, machine string, paths []stri
 	if !ok {
 		return
 	}
+	a.replyWorkspaceCheck(w, job, key)
+}
+
+// replyWorkspaceCheck answers the persisted check before or after it ends.
+func (a *API) replyWorkspaceCheck(w http.ResponseWriter, job queue.Job, key string) {
 	c := checkOf(job)
 	switch {
 	case c.State == CheckRefused && key != "":
