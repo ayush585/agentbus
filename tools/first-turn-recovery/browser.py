@@ -80,10 +80,11 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
             if variant == "candidate":
                 # Observe real writes; opening Settings/recovery must make none.
                 pw("run-code", """async page => {
-                    globalThis.recoveryPosts = [];
-                    page.on('request', request => {
+                    await page.evaluate(() => { globalThis.recoveryPosts = []; });
+                    page.on('request', async request => {
                         if (request.method() === 'POST' && /\\/api\\/v0\\/(turns|sessions|workspaces)$/.test(new URL(request.url()).pathname))
-                            globalThis.recoveryPosts.push({path:new URL(request.url()).pathname, body:request.postDataJSON()});
+                            await page.evaluate(item => globalThis.recoveryPosts.push(item),
+                                {path:new URL(request.url()).pathname, body:request.postDataJSON()});
                     });
                     await page.getByRole('button',{name:'Open Settings',exact:true}).click();
                     await page.waitForURL('**/settings');
@@ -92,17 +93,18 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                 mark("settings-captured")
                 wait_file("signed-in.json")
                 pw("run-code", """async page => {
-                    await page.getByRole('button',{name:'Back to cockpit',exact:true}).click();
+                    await page.getByRole('link',{name:'Cockpit',exact:true}).click();
                     await page.getByRole('button',{name:'Use message in new session',exact:true}).click();
                     await page.waitForFunction(() => document.querySelector('#input')?.value === """ + json.dumps(connection["prompt"]) + """, null, {timeout:30000});
-                    if (globalThis.recoveryPosts.length) throw new Error('recovery sent work before explicit Send');
-                    return {prompt:await page.locator('#input').inputValue(), posts:globalThis.recoveryPosts};
+                    const posts = await page.evaluate(() => globalThis.recoveryPosts);
+                    if (posts.length) throw new Error('recovery sent work before explicit Send');
+                    return {prompt:await page.locator('#input').inputValue(), posts};
                 }""", save="draft-visible.txt")
                 capture("03-recovered-draft")
                 pw("run-code", """async page => {
                     await page.getByRole('button',{name:'Send',exact:true}).click();
                     await page.waitForFunction(() => globalThis.recoveryPosts.filter(p=>p.path==='/api/v0/turns').length===1, null, {timeout:30000});
-                    return globalThis.recoveryPosts;
+                    return await page.evaluate(() => globalThis.recoveryPosts);
                 }""", save="send-observations.txt")
                 mark("sent-captured")
                 process.wait(timeout=120)
@@ -110,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                     raise RuntimeError("fixture failed " + str(process.returncode))
                 pw("run-code", """async page => {
                     await page.waitForFunction(() => document.querySelector('#convo')?.textContent?.includes('finished'), null, {timeout:30000});
-                    const posts=globalThis.recoveryPosts;
+                    const posts=await page.evaluate(() => globalThis.recoveryPosts);
                     if (posts.filter(p=>p.path==='/api/v0/turns').length!==1 ||
                         posts.filter(p=>p.path==='/api/v0/sessions').length!==1 ||
                         posts.some(p=>p.path==='/api/v0/workspaces')) throw new Error('incorrect recovery write count');

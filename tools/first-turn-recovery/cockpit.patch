@@ -1,0 +1,243 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 5acb074..6b60b1a 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1321,6 +1321,28 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+     if (text === '') draftsRef.current.delete(id);
+     else draftsRef.current.set(id, text);
+   }, []);
++  // Keep the failed record and reuse its workspace and the normal draft/send
++  // path. No session or turn is created until the person sends.
++  const recoverFirst = async (session: SessionDetail, turn: Turn) => {
++    if (!session.workspace || !dataSource.getTurnText) return;
++    const gen = nextSend();
++    const text = await dataSource.getTurnText(session.id, turn.id);
++    // Reading may outlive a selection or a new draft. Do not replace it.
++    if (gen !== sendGenRef.current) return;
++    const id = ++draftSeq.current;
++    draftsRef.current.set(draftKey(id), text.rawPrompt ?? text.prompt);
++    setAwaitedTurn(null);
++    setAwaitedSession(null);
++    setPanelOpen(false);
++    setDraft({
++      id, workspace: session.workspace, title: session.title,
++      req: {
++        agent: turn.agentId ?? session.first_agent_id ?? session.agent,
++        folder: session.folder, folder_ref: session.folder_ref, mode: session.mode,
++      },
++    });
++    columns.forward('convo');
++  };
+   const shownSessionId = shownId;
+   const onPending = useCallback(
+     (update: PendingUpdate) => {
+@@ -1825,6 +1847,8 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+           resumable
+           focusOnOpen
+           onSend={sendDraft}
++          savedDraft={draftsRef.current.get(draftKey(draft.id))}
++          onDraftChange={onDraftChange}
+           pending={pendingBySession[draftKey(draft.id)] ?? NO_PENDING}
+           onCancelQueued={cancelQueued}
+           onPending={(u: PendingUpdate) => setPendingBySession((m) => ({ ...m, [draftKey(draft.id)]: u(m[draftKey(draft.id)] ?? []) }))}
+@@ -1848,6 +1872,9 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+           archived={sessionView.archived}
+           open={sessionView.open}
+           onSend={sendMessage}
++          onRecoverFirst={sessionView.workspace && dataSource.startInWorkspace && dataSource.getTurnText
++            ? (turn) => recoverFirst(sessionView, turn) : undefined}
++          onSettings={settingsApi ? openSettings : undefined}
+           prefill={prefill}
+           onPrefillTaken={() => setPrefill(null)}
+           savedDraft={draftsRef.current.get(sessionView.id)}
+diff --git a/src/__tests__/live.test.ts b/src/__tests__/live.test.ts
+index bd185e5..119567d 100644
+--- a/src/__tests__/live.test.ts
++++ b/src/__tests__/live.test.ts
+@@ -217,7 +217,7 @@ describe('LiveDataSource', () => {
+       })
+     );
+     const text = await new LiveDataSource({ baseUrl: BASE }).getTurnText('abc', 'T1');
+-    expect(text).toEqual({ prompt: 'the whole prompt', reply: 'the whole reply', replies: undefined });
++    expect(text).toEqual({ prompt: 'the whole prompt', rawPrompt: 'the whole prompt', reply: 'the whole reply', replies: undefined });
+     expect(paths[0]).toBe('/api/v0/turns/T1?session=abc');
+   });
+ 
+diff --git a/src/__tests__/start.test.tsx b/src/__tests__/start.test.tsx
+index d85404a..6498b3f 100644
+--- a/src/__tests__/start.test.tsx
++++ b/src/__tests__/start.test.tsx
+@@ -1306,6 +1306,86 @@ describe('New session: name, no first message, folders', () => {
+ });
+ 
+ describe('The prompt box', () => {
++  // First-turn recovery finding: gpbcom, AgentBus #57:
++  // https://github.com/StaysUp/agentbus/issues/57#issuecomment-7309957049
++  it.each([true, false])('keeps the original first message and workspace in a fresh composer (resumable=%s), with Send explicit', async (resumable) => {
++    const prompt = 'Keep this exact prompt.\n  café <system-reminder>literal text</system-reminder>';
++    const svc = fakeService({
++      sessions: [row('s1', { workspace: 'ws_original', folder_ref: 'fld_1', mode: 'sandbox', resumable, first_agent_id: 'claude' })],
++      events: { s1: oneTurn('s1', prompt) },
++      turnFields: { 'T1-s1': { agent: 'claude', state: 'failed', error: 'sign-in expired', prompt } },
++      folders: [{ ref: 'fld_1', name: 'original-folder', machine: 'machine_a' }],
++      agents: AGENTS,
++    });
++    const r = await mount(svc);
++    const action = (name: string) => Array.from(r.container.querySelectorAll('button')).find((b) => b.textContent === name)!;
++    const writes = () => svc.reqs.filter((q) => q.method === 'POST');
++    try {
++      await click(action('Open Settings'));
++      await settle();
++      expect(window.location.pathname).toBe('/settings');
++      // The real Settings routes are not part of this fake. Its navigation
++      // still takes the person back, with the failed record intact.
++      await click(r.container.querySelector('a[href="/"]'));
++      await settle();
++      await click(action('Use message in new session'));
++      await settle();
++      expect(writes()).toEqual([]);
++      const input = r.container.querySelector('#input') as HTMLTextAreaElement;
++      expect(input.value).toBe(prompt);
++      expect(input.disabled).toBe(false);
++      expect(r.container.querySelector('#convo')?.textContent).toContain('original-folder');
++      // Drafts use the existing per-conversation storage on page switches too.
++      await click(r.container.querySelector('a[href="/settings"]'));
++      await settle();
++      await click(r.container.querySelector('a[href="/"]'));
++      await settle();
++      expect((r.container.querySelector('#input') as HTMLTextAreaElement).value).toBe(prompt);
++      expect(writes()).toEqual([]);
++      await submitForm(r.container.querySelector('#c-reply form'));
++      expect(writes().filter((q) => q.path === '/api/v0/workspaces')).toEqual([]);
++      expect(writes().filter((q) => q.path === '/api/v0/sessions')).toHaveLength(1);
++      expect(sessionBody(svc)).toMatchObject({ workspace: 'ws_original', idempotency_key: expect.stringMatching(/^cockpit-msg-/) });
++      expect(writes().filter((q) => q.path === '/api/v0/turns')).toHaveLength(1);
++      expect(sentBody(svc)).toEqual({ session: 'new1', agent: 'claude', prompt, idempotency_key: sentKey(svc) });
++    } finally {
++      r.unmount();
++      window.history.replaceState(null, '', '/');
++    }
++  });
++
++  it('does not offer first-message recovery without a workspace, or for a later failure', async () => {
++    for (const later of [false, true]) {
++      const svc = fakeService({
++        sessions: [row('s1', { ...(later ? { workspace: 'ws_original' } : {}), resumable: false })],
++        events: { s1: [...oneTurn('s1', 'first'), ...(later ? oneTurn('s1', 'second', 2) : [])] },
++        turnFields: { [later ? 'T2-s1' : 'T1-s1']: { agent: 'claude', state: 'failed', error: 'sign-in expired' } },
++      });
++      const r = await mount(svc);
++      expect(r.container.textContent).not.toContain('Use message in new session');
++      r.unmount();
++    }
++  });
++
++  it('keeps the failed record and offers the API error when recovery cannot read the prompt', async () => {
++    const svc = fakeService({
++      sessions: [row('s1', { workspace: 'ws_original', resumable: false })],
++      events: { s1: oneTurn('s1', 'first') },
++      turnFields: { 'T1-s1': { agent: 'claude', state: 'failed' } },
++    });
++    const r = await mount(svc);
++    const normal = svc.fn.getMockImplementation()!;
++    svc.fn.mockImplementation(async (input, init) =>
++      new URL(input).pathname === '/api/v0/turns/T1-s1'
++        ? json({ error: 'the record could not be read' }, 500) : normal(input, init));
++    await click(Array.from(r.container.querySelectorAll('button')).find((b) => b.textContent === 'Use message in new session')!);
++    await settle();
++    expect(r.container.textContent).toContain('the record could not be read');
++    expect(shownSession(r.container)).toBe('s1');
++    expect(svc.reqs.some((q) => q.method === 'POST')).toBe(false);
++    r.unmount();
++  });
++
+   it('is enabled when the session is resumable, and sends to /turns with session and a pending message', async () => {
+     const svc = fakeService({
+       sessions: [row('s1', { resumable: true })],
+diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
+index 5d331b1..8c4bdf3 100644
+--- a/src/components/ConvoColumn.tsx
++++ b/src/components/ConvoColumn.tsx
+@@ -47,6 +47,9 @@ interface ConvoColumnProps {
+   // message's idempotency_key, which its turn carries. A message sent while
+   // a turn runs is queued behind it: the answer says queued.
+   onSend?: (prompt: string, agent: string | undefined, key: string) => Promise<Started | undefined | void>;
++  // Carry a failed first message into a fresh composer, without sending it.
++  onRecoverFirst?: (turn: Turn) => Promise<void>;
++  onSettings?: () => void;
+   // Reads a queued message's turn by its id, so one that ends without
+   // starting shows as failed rather than queued for good.
+   queuedTurn?: (session: string, turn: string) => Promise<QueuedTurn>;
+@@ -419,6 +422,8 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+   resumable,
+   open,
+   onSend,
++  onRecoverFirst,
++  onSettings,
+   onStop,
+   onCancelQueued,
+   onNearTurns,
+@@ -461,6 +466,22 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+   const sessionFolder = folderLabel(session.folder, sessionFolderRef(session), folders);
+   const turnFolder = (t: Turn) => folderLabel(t.folder, t.folderRef, folders);
+   const [draft, setDraft] = useState(savedDraft ?? '');
++  const [recovering, setRecovering] = useState(false);
++  const [recoveryError, setRecoveryError] = useState<string | null>(null);
++  const firstFailed = session.turnsList.length === 1 && session.turnsList[0].state === 'failed'
++    ? session.turnsList[0] : null;
++  const recoverFirst = async () => {
++    if (!firstFailed || !onRecoverFirst || recovering) return;
++    setRecovering(true);
++    setRecoveryError(null);
++    try {
++      await onRecoverFirst(firstFailed);
++    } catch (err) {
++      setRecoveryError((err as Error).message);
++    } finally {
++      setRecovering(false);
++    }
++  };
+   useEffect(() => {
+     onDraftChange?.(session.id, draft);
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+@@ -1622,6 +1643,15 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+           </div>
+         )}
+         {sendError && <Notice kind="error">{sendError}</Notice>}
++        {firstFailed && onRecoverFirst && (
++          <div className="reply-foot">
++            {onSettings && <Button kind="link" onClick={onSettings}>Open Settings</Button>}
++            <Button kind="link" onClick={recoverFirst} disabled={recovering}>
++              {recovering ? 'Reading message…' : 'Use message in new session'}
++            </Button>
++          </div>
++        )}
++        {recoveryError && <Notice kind="error">{recoveryError}</Notice>}
+       </div>
+     </main>
+   );
+diff --git a/src/data/LiveDataSource.ts b/src/data/LiveDataSource.ts
+index 55fbe1a..5d2d907 100644
+--- a/src/data/LiveDataSource.ts
++++ b/src/data/LiveDataSource.ts
+@@ -388,6 +388,7 @@ export class LiveDataSource implements DataSource {
+     const replies = Array.isArray(t?.replies) ? t.replies.filter((r) => typeof r?.text === 'string' && r.text !== '') : [];
+     return {
+       prompt: extractCleanPrompt(t?.prompt ?? ''),
++      rawPrompt: t?.prompt ?? '',
+       reply: t?.reply || undefined,
+       replies: replies.length ? replies : undefined,
+       output: typeof t?.output === 'string' && t.output !== '' ? t.output : undefined,
+diff --git a/src/types.ts b/src/types.ts
+index 72d6e0a..02c8bfa 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -179,6 +179,8 @@ export interface Answer {
+ // answer (reply), and every answer in order (replies), absent until it answered.
+ export interface TurnText {
+   prompt: string;
++  // The original message before display removes system reminders.
++  rawPrompt?: string;
+   reply?: string;
+   replies?: Answer[];
+   // A turn of the shell agent, once it ended: the end of what its line wrote.
