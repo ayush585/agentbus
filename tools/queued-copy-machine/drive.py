@@ -1,5 +1,7 @@
 """Capture real Cockpit responses; never inject or replace API data."""
 import html
+import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -8,12 +10,17 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
+from functools import partial
 
 work, out = (Path(p).resolve() for p in sys.argv[1:3])
 variant, binary = sys.argv[3:]
 cli = ["npx", "--yes", "--package", "@playwright/cli@0.1.25", "playwright-cli"]
 connection = {}
+client_server = None
+client_thread = None
 
 
 def wait_file(path, process, timeout=150):
@@ -47,9 +54,14 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
     }}))
 
     def pw(*args, save=None):
-        response = subprocess.run(cli + [f"-s=queued-copy-{variant}"] + list(args),
-            cwd=private, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, timeout=90)
+        try:
+            response = subprocess.run(cli + [f"-s=queued-copy-{variant}"] + list(args),
+                cwd=private, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            # Command arguments can contain the throwaway service token.
+            # The default exception text repeats those arguments.
+            raise RuntimeError("browser command timed out") from None
         text = response.stdout
         if connection.get("token"):
             text = text.replace(connection["token"], "[redacted]")
@@ -72,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
 
     env = dict(os.environ, AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK="1",
         AGENTBUS_QUEUED_DEMO_BIN=binary,
-        AGENTBUS_QUEUED_DEMO_EXPECT=variant,
+        AGENTBUS_QUEUED_DEMO_EXPECT="published" if variant == "compatibility" else variant,
         AGENTBUS_QUEUED_DEMO_PRIVATE=str(private),
         AGENTBUS_QUEUED_DEMO_OUT=str(out))
     with (out / "process.log").open("w") as log:
@@ -83,7 +95,41 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
         try:
             connection = wait_file(private / "connection.json", process)
             wait_file(private / "waiting.json", process)
-            pw("open", connection["address"], "--browser=chrome", "--config=" + str(config))
+            client_address = connection["address"]
+            if variant == "compatibility":
+                # Serve the exact new client as a separate static site.
+                # Its API calls go directly to the unmodified release;
+                # nothing intercepts, rewrites, or fabricates API replies.
+                class QuietStatic(http.server.SimpleHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+                    def do_GET(self):
+                        # Chrome may request an optional icon even though
+                        # this client declares none. It is not an API call.
+                        if self.path == "/favicon.ico" and not (dist / "favicon.ico").exists():
+                            self.send_response(204)
+                            self.end_headers()
+                            return
+                        super().do_GET()
+                dist = work / "cockpit" / "dist"
+                client_server = http.server.ThreadingHTTPServer(
+                    ("127.0.0.1", 0), partial(QuietStatic, directory=str(dist)))
+                client_thread = threading.Thread(target=client_server.serve_forever, daemon=True)
+                client_thread.start()
+                client_address = f"http://127.0.0.1:{client_server.server_port}"
+                with urllib.request.urlopen(client_address, timeout=10) as response:
+                    served = response.read()
+                if served != (dist / "index.html").read_bytes():
+                    raise RuntimeError("served client differs from the pinned build")
+                (out / "client-assets.json").write_text(json.dumps({
+                    "mode": "new Cockpit served separately; direct API calls to unmodified v0.6.11",
+                    "client_address": client_address,
+                    "service_address": connection["address"],
+                    "absent_optional_favicon": "204; all other paths use the built static files",
+                    "files": {str(p.relative_to(dist)): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for p in sorted(dist.rglob("*")) if p.is_file()},
+                }, indent=2) + "\n")
+            pw("open", client_address, "--browser=chrome", "--config=" + str(config))
             pw("sessionstorage-set", "agentbus.address", connection["address"])
             pw("sessionstorage-set", "agentbus.token", connection["token"])
             pw("reload")
@@ -97,7 +143,7 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
                 await current.click();
                 await page.locator('#convo[data-session="' + session + '"]').waitFor({timeout:30000});
             }""")
-            expected = ("queued · waiting for a runner" if variant == "published" else
+            expected = ("queued · waiting for a runner" if variant in ("published", "compatibility") else
                         "Waiting for Machine A — it holds the workspace copy. Bring it online.")
             pw("run-code", """async page => {
                 const expected = """ + json.dumps(expected) + """;
@@ -171,6 +217,7 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
             (out / "capture-result.json").write_text(json.dumps({
                 "variant": variant, "result": "pass", "session": connection["session"],
                 "turn": connection["turn"], "api_interception": False,
+                "separate_static_client": variant == "compatibility",
                 "stages": ["waiting", "running", "finished"],
             }, indent=2) + "\n")
         except BaseException:
@@ -192,8 +239,14 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
                 pw("close")
             except Exception:
                 pass
+            if client_server is not None:
+                client_server.shutdown()
+                client_server.server_close()
+                client_thread.join(timeout=10)
 
-label = "BEFORE: published v0.6.11" if variant == "published" else "AFTER: core and Cockpit diagnostic patches"
+label = {"published": "BEFORE: published v0.6.11",
+         "candidate": "AFTER: core and Cockpit diagnostic patches",
+         "compatibility": "COMPATIBILITY: new Cockpit with unmodified v0.6.11 core"}[variant]
 cards = []
 for stage in ("waiting", "running", "finished"):
     api = json.loads((out / f"{stage}-api.json").read_text())

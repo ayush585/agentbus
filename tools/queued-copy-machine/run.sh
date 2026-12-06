@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-MODE=${1:?published, candidate or gate required}
-case "$MODE" in published|candidate|gate) ;; *) exit 2 ;; esac
+MODE=${1:?published, candidate, compatibility or gate required}
+case "$MODE" in published|candidate|compatibility|gate) ;; *) exit 2 ;; esac
 ROOT=$(pwd)
 TOOLS="$ROOT/tools/queued-copy-machine"
 BASE=f443e93c8f989b1d37082d973667706f7cccc8c2
@@ -53,19 +53,24 @@ sum=$(cd "$WORK/core"; go run ./tools/toolsum "$WORK/published/libexec/agentbus-
 test "$sum" = "$want"
 printf '%s\n' "$sum" > "$OUT/bundle.sha256"
 bin="$WORK/published/agentbus"
-if [ "$MODE" = candidate ]; then
+if [ "$MODE" = candidate ] || [ "$MODE" = compatibility ]; then
   git clone --quiet --no-checkout https://github.com/StaysUp/agentbus-cockpit.git "$WORK/cockpit"
   git -C "$WORK/cockpit" -c core.autocrlf=false checkout --detach "$COCKPIT"
   git -C "$WORK/cockpit" apply --index "$TOOLS/cockpit.patch"
   test "$(git -C "$WORK/cockpit" write-tree)" = "$CLIENT_TREE"
+  git -C "$WORK/cockpit" write-tree > "$OUT/cockpit-before.tree"
   (
     cd "$WORK/cockpit"
     npm ci --no-audit --no-fund
-    npm test
+    if [ "$MODE" = candidate ]; then npm test; fi
     npm run build
   ) 2>&1 | tee "$OUT/cockpit-checks.log"
   git -C "$WORK/cockpit" diff --exit-code
   test "$(git -C "$WORK/cockpit" write-tree)" = "$CLIENT_TREE"
+  git -C "$WORK/cockpit" write-tree > "$OUT/cockpit-after.tree"
+  cmp "$OUT/cockpit-before.tree" "$OUT/cockpit-after.tree"
+fi
+if [ "$MODE" = candidate ]; then
   cp -a "$WORK/published" "$WORK/candidate"
   bin="$WORK/candidate/agentbus"
   (

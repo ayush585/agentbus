@@ -1,0 +1,36 @@
+name: Compare queued Copy diagnostics and older-core compatibility
+on:
+  push:
+    branches: [codex/queued-copy-machine-compat-ci]
+permissions:
+  contents: read
+jobs:
+  demo:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [published, candidate, compatibility]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+      - name: Capture the pinned client and service combination
+        run: bash tools/queued-copy-machine/run.sh "${{ matrix.build }}"
+      - name: Preserve the browser and process observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: queued-copy-${{ matrix.build }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: queued-copy-evidence
+          if-no-files-found: error
+          retention-days: 14
