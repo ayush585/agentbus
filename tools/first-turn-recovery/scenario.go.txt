@@ -196,4 +196,6 @@ func TestFirstTurnRecoveryDemo(t *testing.T) {
 		"rejected_vendor_requests": rejected.Load(), "accepted_vendor_requests": accepted.Load(),
 		"new_session_turns": 1,
 	})
+	write(private, "finished.json", map[string]bool{"verified": true})
+	wait("finished-captured")
 }

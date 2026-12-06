@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -48,6 +49,12 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
     def capture(stage):
         pw("snapshot", save=stage + ".snapshot.txt")
         pw("screenshot", "--filename=" + str(out / (stage + ".png")))
+
+    def check_console():
+        text = pw("console", "error", save="console-errors.txt")
+        count = re.search(r"Errors: (\d+)", text)
+        if not count or count[1] != "0":
+            raise RuntimeError("browser console contains errors")
 
     env = dict(os.environ, AGENTBUS_UNRECORDED_BINARY=binary,
                RECOVERY_PRIVATE=str(private), RECOVERY_OUT=str(out), RECOVERY_VARIANT=variant)
@@ -97,6 +104,8 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                         recoveryActions: await page.getByRole('button', {name:'Use message in new session', exact:true}).count()};
             }""", save="failed-visible.txt")
             capture("01-failed")
+            if variant == "published":
+                check_console()
             mark("failed-captured")
             if variant == "candidate":
                 # Observe real writes; opening Settings/recovery must make none.
@@ -128,9 +137,7 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                     return await page.evaluate(() => globalThis.recoveryPosts);
                 }""", save="send-observations.txt")
                 mark("sent-captured")
-                process.wait(timeout=120)
-                if process.returncode:
-                    raise RuntimeError("fixture failed " + str(process.returncode))
+                wait_file("finished.json")
                 pw("run-code", """async page => {
                     await page.waitForFunction(() => document.querySelector('#convo')?.textContent?.includes('finished'), null, {timeout:30000});
                     const posts=await page.evaluate(() => globalThis.recoveryPosts);
@@ -140,11 +147,15 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                     return {posts,text:await page.locator('#convo').innerText()};
                 }""", save="finished-visible.txt")
                 capture("04-finished")
+                check_console()
+                mark("finished-captured")
+                process.wait(timeout=30)
+                if process.returncode:
+                    raise RuntimeError("fixture failed " + str(process.returncode))
             else:
                 process.wait(timeout=30)
                 if process.returncode:
                     raise RuntimeError("published fixture failed")
-            pw("console", "error", save="console-errors.txt")
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)

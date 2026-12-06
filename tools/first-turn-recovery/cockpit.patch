@@ -73,10 +73,10 @@ index bd185e5..119567d 100644
    });
  
 diff --git a/src/__tests__/start.test.tsx b/src/__tests__/start.test.tsx
-index d85404a..6b043d6 100644
+index d85404a..57e9743 100644
 --- a/src/__tests__/start.test.tsx
 +++ b/src/__tests__/start.test.tsx
-@@ -1306,6 +1306,86 @@ describe('New session: name, no first message, folders', () => {
+@@ -1306,6 +1306,109 @@ describe('New session: name, no first message, folders', () => {
  });
  
  describe('The prompt box', () => {
@@ -156,6 +156,29 @@ index d85404a..6b043d6 100644
 +    await settle();
 +    expect(r.container.textContent).toContain('the record could not be read');
 +    expect(shownSession(r.container)).toBe('s1');
++    expect(svc.reqs.some((q) => q.method === 'POST')).toBe(false);
++    r.unmount();
++  });
++
++  it('does not replace a different conversation when a recovery read finishes late', async () => {
++    const svc = fakeService({
++      sessions: [row('s1', { workspace: 'ws_original', resumable: false }), row('s2', { resumable: true })],
++      events: { s1: oneTurn('s1', 'first'), s2: oneTurn('s2', 'other work') },
++      turnFields: { 'T1-s1': { agent: 'claude', state: 'failed' } },
++    });
++    const r = await mount(svc);
++    const normal = svc.fn.getMockImplementation()!;
++    let finish!: (value: Response) => void;
++    const slow = new Promise<Response>((resolve) => { finish = resolve; });
++    svc.fn.mockImplementation(async (input, init) =>
++      new URL(input).pathname === '/api/v0/turns/T1-s1' ? slow : normal(input, init));
++    await click(Array.from(r.container.querySelectorAll('button')).find((b) => b.textContent === 'Use message in new session')!);
++    await click(r.container.querySelector('.sess[data-session="s2"]'));
++    await settle();
++    await act(async () => finish(json({ turn: { prompt: 'first' } })));
++    await settle();
++    expect(shownSession(r.container)).toBe('s2');
++    expect(r.container.querySelector('#convo')?.textContent).toContain('other work');
 +    expect(svc.reqs.some((q) => q.method === 'POST')).toBe(false);
 +    r.unmount();
 +  });
