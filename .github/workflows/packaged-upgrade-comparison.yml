@@ -1,0 +1,67 @@
+name: Packaged Copy upgrade comparison
+
+on:
+  push:
+    branches: [codex/packaged-upgrade-comparison]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'ayush585/agentbus'
+    name: ${{ matrix.name }} - eight packaged checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main
+            sha: f443e93c8f989b1d37082d973667706f7cccc8c2
+            tree: 73389c5c27c242897e820ea20d66cc67c9b721b7
+            version: 0.6.12-main-f443e93
+          - name: pr254
+            sha: f49c14e3badcc4ea788cc255696a7b3960f60703
+            tree: 5879ed4fd875c28fb663bc46f7253a92350239e1
+            version: 0.6.12-pr254-f49c14e
+          - name: pr257
+            sha: bd5b0b427a16c96eb86d60a823ac0054a075d1ca
+            tree: daddabd2d23af39a46cb274b848384c4ebc010e0
+            version: 0.6.12-pr257-bd5b0b4
+    env:
+      TARGET_NAME: ${{ matrix.name }}
+      TARGET_SHA: ${{ matrix.sha }}
+      TARGET_TREE: ${{ matrix.tree }}
+      TARGET_VERSION: ${{ matrix.version }}
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.23.5
+      - name: Package exact source and run every upgrade and fresh case
+        run: bash tools/packaged-upgrade-comparison/run.sh
+      - name: Preserve exact candidate package on Actions
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: packaged-upgrade-package-${{ matrix.name }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/upgrade-target-release
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Preserve every outcome and original log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: packaged-upgrade-evidence-${{ matrix.name }}-${{ github.run_id }}
+          path: upgrade-evidence
+          retention-days: 14
+          if-no-files-found: error
