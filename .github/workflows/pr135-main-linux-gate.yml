@@ -1,0 +1,40 @@
+name: Check PR 135 merged with pinned main on Linux
+on:
+  push:
+    branches: [codex/135-main-linux-gate-ci]
+permissions:
+  contents: read
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Full Linux gate on the exact merge
+        id: candidate
+        timeout-minutes: 75
+        env:
+          GOTOOLCHAIN: local
+        run: bash tools/pr135-main-gate/run.sh merged 32496121e317dc2996d1066f95e5f72879ebf8f4 537929ef9e0b8fe1f686737b986670ee7bd726ce
+      - name: Compare a failed gate against unchanged main
+        if: failure() && steps.candidate.outcome == 'failure'
+        timeout-minutes: 75
+        env:
+          GOTOOLCHAIN: local
+        run: bash tools/pr135-main-gate/run.sh main f443e93c8f989b1d37082d973667706f7cccc8c2 73389c5c27c242897e820ea20d66cc67c9b721b7
+      - name: Preserve output and source receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr135-main-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gate-evidence
+          if-no-files-found: error
+          retention-days: 14
