@@ -29,7 +29,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p gate-evidence
-          (cd tools/queued-copy-machine; sha256sum -c SHA256SUMS)
+          printf 'carrier=%s\nbuild=%s\n' "$(git rev-parse HEAD)" "$BUILD" > gate-evidence/provenance.txt
+          (cd tools/queued-copy-machine; sha256sum -c SHA256SUMS) 2>&1 | tee gate-evidence/payload-check.log
           git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/queued-core" f443e93c8f989b1d37082d973667706f7cccc8c2
           if [ "$BUILD" = candidate ]; then
             git -C "$RUNNER_TEMP/queued-core" apply --index "$PWD/tools/queued-copy-machine/core.patch"
