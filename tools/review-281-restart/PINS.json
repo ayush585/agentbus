@@ -1,0 +1,19 @@
+{
+  "fixture_path": "jobs/retry_restart_review_test.go",
+  "fixture_sha256": "e1c9adcac256b42c2d21af7f8ffbe8bc76f4bde5ae410bc17f127946c42a7f9f",
+  "fixture_blob": "33b96dabad03e7620718f0df30152b78e579f1d1",
+  "test_name": "TestQueuedContinueSupersededSurvivesRestart",
+  "count": 3,
+  "variants": {
+    "main": {
+      "commit": "f443e93c8f989b1d37082d973667706f7cccc8c2",
+      "source_tree": "73389c5c27c242897e820ea20d66cc67c9b721b7",
+      "test_tree": "fbe61af5f7ea8127b1652624609ab36631c77c8d"
+    },
+    "pr281": {
+      "commit": "b5797bd595b21ad0b2ea8514ea94c51fdf9b4cbc",
+      "source_tree": "05f33c8b50f01304cc1aec52d01f6d2bf653de51",
+      "test_tree": "09e82df36cb0a6122644b569d68b778dbe2c07be"
+    }
+  }
+}

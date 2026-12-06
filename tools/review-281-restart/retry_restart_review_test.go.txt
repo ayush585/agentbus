@@ -1,0 +1,233 @@
+package jobs
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/gateway"
+	"github.com/staysup/agentbus/ids"
+	"github.com/staysup/agentbus/queue"
+	"github.com/staysup/agentbus/store"
+)
+
+// The replacement admission and the record append live in different databases.
+// Reopen both before reconciling the queued continuation's new terminal state.
+// This file uses helpers already present on pinned main, not PR-only helpers.
+func TestQueuedContinueSupersededSurvivesRestart(t *testing.T) {
+	clock := &testClock{t: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)}
+	home := t.TempDir()
+	e := &retryEnv{}
+	t.Cleanup(func() {
+		if e.q != nil {
+			if err := e.q.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+		if e.st != nil {
+			if err := e.st.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	open := func() {
+		t.Helper()
+		var err error
+		e.q, err = queue.Open(filepath.Join(home, "jobs.db"), clock.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.st, err = store.Open(filepath.Join(home, "events.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.q.ReadRetryLimitsWith(func() (queue.Limits, error) { return queue.Limits{}, nil })
+		e.q.ReadCostWith(func([]string) (float64, error) { return 0, nil })
+	}
+	reopen := func() {
+		t.Helper()
+		if err := e.q.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.q = nil
+		if err := e.st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.st = nil
+		open()
+	}
+	create := func(session, prompt string) queue.Job {
+		t.Helper()
+		j, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{
+			Harness: "claude", Prompt: prompt, Session: ids.SessionID(session),
+		}, queue.Links{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	get := func(id string) queue.Job {
+		t.Helper()
+		j, err := e.q.Get(queue.DefaultTeam, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	open()
+	var err error
+	e.r, err = e.q.RegisterRunner(queue.DefaultTeam, "restart review", nil, "review-hash",
+		&queue.Capabilities{Inventory: &queue.Inventory{
+			Turns: queue.Class{Total: 2}, FolderJobs: queue.Class{Total: queue.FolderCapacity},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstAsked := create("s_review_retry", "original work")
+	first := e.run(t, agentFailed, func(j queue.Job) {
+		e.call(t, j, 1, 502, gateway.Unreached)
+	})
+	if first.ID != firstAsked.ID || first.State != queue.Failed || first.Reason != queue.ReasonContinued {
+		t.Fatalf("setup did not produce the continued failure: %s %s %s", first.ID, first.State, first.Reason)
+	}
+	waiting := e.queued(t, first.Session)
+	if len(waiting) != 1 {
+		t.Fatalf("setup produced %d waiting turns, want one continuation", len(waiting))
+	}
+	continuation := get(waiting[0].ID)
+	if continuation.Links.Retry == nil || continuation.Links.Retry.Of != first.Turn ||
+		continuation.Links.Retry.First != first.Turn || continuation.Links.Retry.Try != 1 ||
+		continuation.State != queue.Queued || len(continuation.Attempts) != 0 ||
+		continuation.NotBefore == nil || !continuation.NotBefore.After(clock.now()) {
+		t.Fatal("setup did not produce an unattempted continuation in backoff")
+	}
+	ends := func() []event.Event {
+		t.Helper()
+		rows, err := e.st.After(0, store.Filter{Turn: continuation.Turn}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []event.Event
+		for _, row := range rows {
+			if row.Kind == event.TurnEnded {
+				var ev event.Event
+				if err := json.Unmarshal(row.Data, &ev); err != nil {
+					t.Fatal(err)
+				}
+				events = append(events, ev)
+			}
+		}
+		return events
+	}
+	if len(ends()) != 0 {
+		t.Fatal("continuation already has a terminal record before replacement")
+	}
+	clock.add(10 * time.Second)
+	if !continuation.NotBefore.After(clock.now()) {
+		t.Fatal("setup advanced beyond the continuation's backoff")
+	}
+	unrelated := create("s_review_unrelated", "unrelated queued work")
+	replacement := create(first.Session, "replacement work")
+	admitted := get(continuation.ID)
+
+	// Do not assert the PR's queue-state change before crossing the restart
+	// boundary: unchanged main must exercise the same full observation path.
+	reopen()
+	reopened := get(continuation.ID)
+	if len(ends()) != 0 {
+		t.Fatal("the terminal record appeared before explicit reconciliation")
+	}
+	reconcile := func() int {
+		t.Helper()
+		n, _, err := RecordTurnEnds(e.q, e.st, nil, clock.now(), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	firstStored, secondStored := reconcile(), reconcile()
+	firstEnds := ends()
+	pendingControls := map[string]bool{replacement.ID: true, unrelated.ID: true}
+	for range 2 {
+		got := e.run(t, queue.Finish{Status: queue.Finished}, nil)
+		if !pendingControls[got.ID] || got.State != queue.Finished {
+			t.Fatalf("normal queued control was replaced or blocked: %s %s", got.ID, got.State)
+		}
+		delete(pendingControls, got.ID)
+	}
+	if len(pendingControls) != 0 {
+		t.Fatal("normal queued controls did not complete")
+	}
+
+	// A second restart tests the saved record, not just AppendOnce's live
+	// connection. Advancing only the injected clock makes the retry due.
+	reopen()
+	clock.add(2 * time.Minute)
+	if !clock.now().After(*continuation.NotBefore) {
+		t.Fatal("late probe did not cross the saved backoff")
+	}
+	probe, _, revived, _, err := e.q.Take(e.r.ID, time.Minute, queue.LaneInteractive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Take refreshes this runner's presence. A fresh unrelated turn must also
+	// run after the clock jump, so no-revival cannot mean an ineligible runner.
+	lateControl := create("s_review_late", "unrelated work after backoff")
+	if got := e.run(t, queue.Finish{Status: queue.Finished}, nil); got.ID != lateControl.ID || got.State != queue.Finished {
+		t.Fatalf("late positive control did not finish: %s %s", got.ID, got.State)
+	}
+	thirdStored := reconcile()
+	final := get(continuation.ID)
+	finalEnds := ends()
+
+	var failures []string
+	check := func(ok bool, why string) {
+		if !ok {
+			failures = append(failures, why)
+		}
+	}
+	check(admitted.State == queue.Cancelled && admitted.Reason == "superseded" && admitted.Ended != nil,
+		"replacement did not terminally supersede the queued continuation")
+	check(reopened.State == queue.Cancelled && reopened.Reason == "superseded" && reopened.Ended != nil,
+		"superseded queue state did not survive reopening")
+	check(firstStored == 1 && secondStored == 0 && thirdStored == 0,
+		"reconciliation did not publish exactly once across reopening")
+	for _, records := range [][]event.Event{firstEnds, finalEnds} {
+		check(len(records) == 1, "continuation must have exactly one terminal event")
+		if len(records) == 1 {
+			ev := records[0]
+			check(ev.ID == "evt_tn_"+continuation.ID && ev.Turn == continuation.Turn &&
+				ev.Session == "" && ev.State == "stopped" && ev.Error == "superseded",
+				"terminal event has the wrong identity, state or reason")
+			check(admitted.Ended != nil && ev.Time.Equal(*admitted.Ended),
+				"terminal event lost the saved end time")
+		}
+	}
+	check(!revived, "continuation was admitted after its backoff")
+	check(final.State == queue.Cancelled && final.Reason == "superseded" && len(final.Attempts) == 0,
+		"continuation revived or acquired an attempt")
+	receipt, err := json.Marshal(map[string]any{
+		"preconditions_passed": true, "reopened_before_reconciliation": true,
+		"continuation_job": continuation.ID, "continuation_turn": continuation.Turn,
+		"admitted_state": admitted.State, "admitted_reason": admitted.Reason,
+		"reopened_state": reopened.State, "reopened_reason": reopened.Reason,
+		"reconcile_stored": []int{firstStored, secondStored, thirdStored},
+		"first_events":     firstEnds, "final_events": finalEnds,
+		"replacement_finished": replacement.ID, "unrelated_finished": unrelated.ID,
+		"late_control_finished": lateControl.ID,
+		"late_probe_took":       revived, "late_probe_job": probe.ID,
+		"final_state": final.State, "final_reason": final.Reason,
+		"continuation_attempts": len(final.Attempts), "contract_failures": failures,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("REVIEW_281_RESTART_OBSERVATION %s", receipt)
+	if len(failures) != 0 {
+		t.Fatalf("REVIEW_281_CONTRACT_MISSING: %s", strings.Join(failures, "; "))
+	}
+	t.Log("REVIEW_281_RESTART_ASSERTIONS_PASSED")
+}
