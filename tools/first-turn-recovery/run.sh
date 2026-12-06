@@ -15,7 +15,9 @@ archive=agentbus_0.6.11_linux_amd64.tar.gz
 curl -fsSL "https://github.com/StaysUp/agentbus/releases/download/v0.6.11/$archive" -o "$WORK/release/$archive"
 printf 'eea8d64a549dff03550684858f5b027f17347afab28fafc709e3dd200d2d30b1  %s\n' "$WORK/release/$archive" | sha256sum -c
 tar -xzf "$WORK/release/$archive" -C "$WORK/published"
-bin="$WORK/published/agentbus"
+mkdir -p "$WORK/published/bin"
+mv "$WORK/published/agentbus" "$WORK/published/bin/agentbus"
+bin="$WORK/published/bin/agentbus"
 "$bin" version | tee "$OUT/published-version.txt"
 grep -F "agentbus 0.6.11 (commit $BASE)" "$OUT/published-version.txt"
 if [ "$MODE" = candidate ]; then
@@ -34,7 +36,7 @@ if [ "$MODE" = candidate ]; then
   test "$(git -C "$WORK/ui" write-tree)" = "$(cat "$TOOLS/cockpit-tree.txt")"
   git worktree add --detach "$WORK/core" "$BASE"
   cp -a "$WORK/published" "$WORK/candidate"
-  bin="$WORK/candidate/agentbus"
+  bin="$WORK/candidate/bin/agentbus"
   (
     cd "$WORK/core"
     sh tools/pack-cockpit.sh --from "$WORK/ui/dist"
