@@ -18,6 +18,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify and test the public evidence exporter
+        run: |
+          (cd tools/queued-copy-machine; sha256sum -c SHA256SUMS)
+          python3 -I -m unittest discover -s tools/queued-copy-machine -p test_public_export.py -v
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
@@ -26,11 +30,15 @@ jobs:
           node-version: 22.23.5
       - name: Capture the pinned client and service combination
         run: bash tools/queued-copy-machine/run.sh "${{ matrix.build }}"
-      - name: Preserve the browser and process observations
+      - name: Prepare a separate public artifact
+        id: public_export
         if: always()
+        run: python3 -I tools/queued-copy-machine/public_export.py queued-copy-evidence queued-copy-public
+      - name: Preserve the browser and process observations
+        if: always() && steps.public_export.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: queued-copy-${{ matrix.build }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: queued-copy-evidence
+          path: queued-copy-public
           if-no-files-found: error
           retention-days: 14
