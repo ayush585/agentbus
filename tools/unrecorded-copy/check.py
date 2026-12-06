@@ -14,6 +14,8 @@ names = {
     "TestUnrecordedCopySurvivesPutAwayAndRestart": {
         "UNRECORDED_PUT_AWAY_LOSS": 2, "UNRECORDED_RECOVERY_LOSS": 2},
     "TestUnrecordedCopyCleanPutAway": {},
+    "TestUnrecordedCopyDiscardWithoutRestart": {
+        "UNRECORDED_DISCARD_NOOP": 2, "UNRECORDED_DISCARD_RESURRECTION": 2},
     "TestUnrecordedCopyDiscardSurvivesRestart": {
         "UNRECORDED_DISCARD_NOOP": 2, "UNRECORDED_DISCARD_RESURRECTION": 2},
     "TestUnrecordedCopyFailedDiscardRetainsWork": {
@@ -70,8 +72,9 @@ for variant, (events, stderr) in raw.items():
                 ), (variant, name, "unexpected test output", message)
         counts = collections.Counter(o["phase"] for o in observations)
         assert counts["build"] == 2 and counts["t1"] == 2, (variant, name, counts)
-        assert counts["restarted"] >= 2, (variant, name, "missing process restart")
-        starts = 6 if "Discard" in name else 4
+        restart_before = "Discard" in name and name != "TestUnrecordedCopyDiscardWithoutRestart"
+        assert counts["restarted"] == (4 if restart_before else 2), (variant, name, "wrong process restart count", counts)
+        starts = 6 if restart_before else 4
         assert counts["runner_bundle"] == starts, (variant, name, "missing fresh bundle selection", counts)
         assert counts["settings"] == 2, (variant, name, "missing explicit Copy settings")
         if name == "TestUnrecordedCopyCleanPutAway":
@@ -83,6 +86,7 @@ for variant, (events, stderr) in raw.items():
                 assert counts["folder_after_recovery"] == 2 and counts["put_away"] == 2, (variant, name, counts)
             else:
                 assert counts["folder_after_discard_restart_apply"] == 2 and counts["discard_response"] == 2, (variant, name, counts)
+                assert counts["before_discard"] == 2 and counts["copy_after_discard"] == 2, (variant, name, counts)
                 assert counts["discard_outcome"] == (2 if variant == "candidate" else 0), (variant, name, counts)
                 if name == "TestUnrecordedCopyFailedDiscardRetainsWork":
                     assert counts["failed_discard_response"] == 2 and counts["failed_discard_kept"] == 2, (variant, name, counts)
@@ -101,6 +105,47 @@ for variant, (events, stderr) in raw.items():
                 assert value["release_bundle"] is True, (variant, name, "not an installed binary")
                 expected_version = "agentbus 0.6.11 " if variant == "published" else "agentbus 0.6.11-262-tree."
                 assert expected_version in value["version"], (variant, name, value)
+        if "Discard" in name:
+            # Each execution starts with settings. Check the order per run:
+            # aggregate counts alone could hide a restart in the new live path.
+            executions = []
+            for observation in observations:
+                if observation["phase"] == "settings":
+                    executions.append([])
+                assert executions, (variant, name, "observation before settings")
+                executions[-1].append(observation)
+            assert len(executions) == 2, (variant, name, "wrong repetition count")
+            for execution in executions:
+                phases = [o["phase"] for o in execution]
+                before_index = phases.index("before_discard")
+                response_index = phases.index("discard_response")
+                after_index = phases.index("copy_after_discard")
+                assert phases.index("t2") < before_index < response_index < after_index, (variant, name, phases)
+                assert phases[:response_index].count("restarted") == int(restart_before), (variant, name, "wrong pre-Discard restart", phases)
+                assert phases[after_index:].count("restarted") == 1, (variant, name, "missing post-Discard restart", phases)
+                assert after_index < phases.index("restarted", after_index) < phases.index("t3"), (variant, name, phases)
+                before = execution[before_index]["value"]
+                assert before["restart_before_discard"] is restart_before, (variant, name, before)
+                assert before["b.txt"] == "t2 work\n", (variant, name, before)
+                for owner in ("control", "runner"):
+                    old, current = before[f"failed_checkpoint_{owner}_pid"], before[f"{owner}_pid"]
+                    assert old > 0 and current > 0 and ((old != current) == restart_before), (variant, name, owner, before)
+                response = execution[response_index]["value"]
+                after = execution[after_index]["value"]
+                final = execution[phases.index("folder_after_discard_restart_apply")]["value"]
+                if variant == "published":
+                    assert response == {"status": 200, "body": {"already": True}}, (variant, name, response)
+                    expected_work = "t2 work\n"
+                else:
+                    assert response["status"] == 202 and response["body"]["state"] == "queued", (variant, name, response)
+                    outcome = execution[phases.index("discard_outcome")]["value"]
+                    assert outcome["kind"] == "workspace.discarded", (variant, name, outcome)
+                    assert outcome["id"] == response["body"]["event"], (variant, name, outcome, response)
+                    failed_turn = execution[phases.index("t2")]["value"]["turn"]["id"]
+                    assert failed_turn in outcome["discarded"]["dropped_turns"], (variant, name, failed_turn, outcome)
+                    expected_work = "<absent>"
+                assert after["b.txt"] == expected_work and final["b.txt"] == expected_work, (variant, name, after, final)
+                assert final["a.txt"] == "ours\n" and final["c.txt"] == "t3\n" and final["inner"] == "base inner\n", (variant, name, final)
         result["tests"][name] = {
             "outcomes": dict(outcomes),
             "expected_assertions": dict(markers),
@@ -116,4 +161,4 @@ for variant, (events, stderr) in raw.items():
 out = json.dumps(results, indent=2)
 (root / "paired-results.json").write_text(out + "\n")
 print(out, flush=True)
-print("PASS: both published-package regressions reproduced; candidate and clean controls passed twice.")
+print("PASS: published-package regressions reproduced, including immediate Discard; all five candidate cases and clean controls passed twice.")
