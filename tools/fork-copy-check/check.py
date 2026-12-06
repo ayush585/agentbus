@@ -30,6 +30,7 @@ for variant, (events, stderr) in raw.items():
                          r"\[build failed\]|FAIL.*\[setup failed\]|error obtaining buildID|"
                          r"TempDir RemoveAll cleanup|race detected during execution", text), variant
     assert not any(e.get("Action") == "skip" for e in events), (variant, "skipped")
+    assert {e["Test"] for e in events if e.get("Action") in ("pass", "fail") and "Test" in e} == set(names)
     status = int((root / f"{variant}-exit.txt").read_text())
     assert status == (0 if variant == "ours" else 1), (variant, status)
     results[variant] = {"go_exit": status, "tests": {}}
@@ -64,7 +65,7 @@ for variant, (events, stderr) in raw.items():
                     assert location[1].startswith(("UNRECORDED_EVIDENCE ", "FORK_COPY_EDIT_LOSS:",
                                                    "[unrecorded-control]", "[unrecorded-runner]")), line
             phases = collections.Counter(o["phase"] for o in observations)
-            expected = {"settings": 1, "runner_bundle": 2, "build": 1, "t1": 1,
+            expected = {"settings": 1, "runner_bundle": 2, "restarted": 1, "build": 1, "t1": 1,
                         "fork_created": 1, "fork_before_checkpoint": 1, "fork_turn": 1,
                         "fork_ended": 1, "fork_cleanup": 1, "fork_after_cleanup": 1}
             if not failure_case:
@@ -72,6 +73,16 @@ for variant, (events, stderr) in raw.items():
             assert phases == expected, (variant, name, phases)
             one = {o["phase"]: o["value"] for o in observations}
             before, after = one["fork_before_checkpoint"], one["fork_after_cleanup"]
+            assert one["settings"] == {"isolation": "copy", "workspaces": {"put_away_after_minutes": 1}}
+            sha = ("aa27d460e4df5bae60083fd1601a6f18fd409f26" if variant == "ours"
+                   else "aa1c249136352bab6e27a37b2daf703a7dfb7919")
+            assert sha in one["build"]["version"] and one["build"]["release_bundle"]
+            bundles = [o["value"] for o in observations if o["phase"] == "runner_bundle"]
+            assert all(b["git"] == "bundle" for b in bundles)
+            assert bundles[-1]["pid"] == before["runner_pid"]
+            assert one["restarted"]["clock_skew_ms"] == 0
+            assert one["restarted"]["runner_pid"] == before["runner_pid"]
+            assert one["restarted"]["control_pid"] == before["control_pid"]
             created = one["fork_created"]["body"]
             ended, cleanup = one["fork_ended"], one["fork_cleanup"]
             assert one["fork_created"]["status"] == 201

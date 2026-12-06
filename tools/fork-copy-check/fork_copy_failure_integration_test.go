@@ -11,13 +11,16 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/staysup/agentbus/event"
 	"github.com/staysup/agentbus/queue"
+	"github.com/staysup/agentbus/testwait"
 )
 
 func TestForkCopyFailedSaveKeepsEdit(t *testing.T) {
@@ -38,7 +41,33 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 	s := newUnrecordedCopy(t, true)
 	parentTurn := s.turn("t1", "finished")
 	parentWS, parentDir := s.workspace, s.copyDir()
-	report, release := filepath.Join(t.TempDir(), "files.json"), filepath.Join(t.TempDir(), "release")
+	ready, release := make(chan struct{}), make(chan struct{})
+	var signalReady, releaseOnce sync.Once
+	releaseAgent := func() { releaseOnce.Do(func() { close(release) }) }
+	// A file wait in the fake agent can return when its parent is PID 0/1
+	// inside the real sandbox. Hold a vendor request instead, on a channel
+	// owned by this test, so the checkpoint cannot race our disk observation.
+	const barrier = "fork-checkpoint-barrier"
+	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return
+		}
+		if strings.Contains(string(body), barrier) {
+			signalReady.Do(func() { close(ready) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, streamedReply)
+	}))
+	t.Cleanup(func() {
+		releaseAgent()
+		vendor.Close()
+	})
 
 	// Configure the fake child before starting it. The latch lets the test read
 	// actual copy bytes before the checkpoint, without touching the queue or
@@ -47,7 +76,7 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 	if edit {
 		steps = append(steps, map[string]any{"write": "b.txt=t2 work\n"})
 	}
-	steps = append(steps, map[string]any{"files": report}, map[string]any{"wait": release})
+	steps = append(steps, map[string]any{"call": json.RawMessage(claudeMain(barrier, "s1"))})
 	if fail {
 		steps = append(steps, map[string]any{"sh": "chmod 0 data", "out": s.shellOut})
 	}
@@ -56,9 +85,9 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.runner.stop()
-	s.x.setAgentEnv("AGENTBUS_FAKE_STEPS=" + string(raw))
-	s.startRunner()
+	s.upstream = vendor.URL
+	s.x.setAgentEnv("AGENTBUS_FAKE_STEPS="+string(raw), "AGENTBUS_TEST_UPSTREAM="+vendor.URL)
+	s.restart(0)
 	controlPID, runnerPID := s.server.cmd.Process.Pid, s.runner.cmd.Process.Pid
 
 	code, raw := s.x.post("/api/v0/workspaces", map[string]any{
@@ -91,10 +120,7 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 	if code/100 != 2 || turn.Turn == "" {
 		t.Fatalf("child turn: %d %+v", code, turn)
 	}
-	waitFor(t, "child files before checkpoint", func() bool {
-		_, err := os.Stat(report)
-		return err == nil
-	})
+	testwait.Recv(t, "child vendor call before checkpoint", ready)
 	wantEdit := "<absent>"
 	if edit {
 		wantEdit = "t2 work\n"
@@ -115,9 +141,7 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 		before["original_b"] != "<absent>" || parentDir == s.copyDir() {
 		t.Fatalf("wrong bytes before checkpoint: %v", before)
 	}
-	if err := os.WriteFile(release, []byte("continue\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	releaseAgent()
 	waitFor(t, "child turn ends", func() bool {
 		state := s.x.turnState(turn.Turn)
 		return state == "finished" || state == "failed" || state == "stopped"
