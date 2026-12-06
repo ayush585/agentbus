@@ -194,6 +194,7 @@ var routes = slices.Concat([]route{
 			"the machine is picked, and the folder typed or named, when the workspace is made.\n\n" +
 			"The reply comes at once, once the turn is recorded; it never waits for a runner. It answers 202 with state queued, even when a runner takes the turn at once: " +
 			"the turn runs once no turn runs in its workspace (one copy runs one turn at a time) and its session's earlier turns have ended, and GET /api/v0/turns/{id} follows it. A retry of a turn already running answers running; one of a turn that has ended answers how it ended.\n\n" +
+			"waiting_for names the machine holding the workspace's open copy when that machine is offline. It is read again for an idempotent retry and on GET /api/v0/turns and /api/v0/turns/{id}; it disappears when the machine is online or the turn starts or ends. It describes an observed obstacle, not every reason a turn may wait.\n\n" +
 			"A turn the main token sends is the person's: it is not counted against any limit, and it goes ahead of delegated turns of its workspace that have not started, since those hold no copy yet. No job passes a discard, update or close of the workspace. A turn a turn token sends is delegated work: " +
 			"one machine runs at most its turns at once of those at once (capacity in GET /api/v0/runners, which says how many are busy and waiting; by default what its runner reports), and the rest wait, oldest first.\n\n" +
 			"A session whose turn runs, or has turns waiting, is never refused: the new turn queues behind them and runs next, in order, " +
@@ -228,6 +229,7 @@ var routes = slices.Concat([]route{
 		tag:     "Turns",
 		summary: "List turns",
 		doc: "The turns, newest first, and the seq they were computed at.\n\n" +
+			"A queued turn's waiting_for names the machine holding its open copy when that machine is offline. Another idle machine cannot take that copy's turn. The field is read from current control records, disappears once the machine is online or the turn starts or ends, and is not a complete list of scheduling obstacles.\n\n" +
 			"The first page starts with the turns still queued, then the turns that started, newest first. " +
 			"A turn that ended before it started, such as one stopped while queued, is listed among them where it was asked for, on one page only. " +
 			"Page older turns with before set to the next_before of the page before. Stream from the list's store and seq to follow new events.",
@@ -245,6 +247,7 @@ var routes = slices.Concat([]route{
 		tag:     "Turns",
 		summary: "Get a turn",
 		doc: "One turn, from the moment it is asked for: its state (queued, running, finished, failed or stopped), its agent, prompt and reply, and its cost. A review is a normal turn (the review_turn app): what it found is its reply.\n\n" +
+			"While queued, waiting_for names an offline machine holding its open copy, as on POST /api/v0/turns and the turn list. Bring that machine's runner online to let the same turn continue; no new turn is needed. A stale CLI report alone does not mean the machine is offline.\n\n" +
 			"A turn can answer more than once (Claude Code resumes after its own background command ends): replies holds every answer, oldest first, with its text and time, and reply is the text of the last. " +
 			"Poll it to wait for a turn to end, or stream from its store and seq.",
 		query:     []param{{name: "session", doc: turnSessionDoc}},

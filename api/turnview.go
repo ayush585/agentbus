@@ -28,10 +28,11 @@ type Turn struct {
 	Output string `json:"output,omitempty" doc:"Only on GET /api/v0/turns/{id}, for a turn with no model (agent shell) once it ended: the end of what its command line wrote to stdout and stderr together, at most 16 KiB, from its run.ended. output_bytes says how much it wrote in all. Absent on the turn list, and for any other turn."`
 	Reply  string `json:"reply,omitempty" doc:"Only on GET /api/v0/turns/{id}: the whole text of the reply to the turn's last model call, read from the record. Absent on the turn list, and absent here while that reply has not come, when it carried no text, or when the turn has no calls."`
 	// Replies are every answer the turn gave, oldest first (store.TurnAnswers).
-	Replies []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
-	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
-	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
-	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
+	Replies    []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
+	Kind       string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
+	Asked      *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
+	Ahead      int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
+	WaitingFor *TurnWait      `json:"waiting_for,omitempty" doc:"An observed reason this queued turn cannot start: currently, its copy's machine is offline. Read anew on each request; absent once the turn starts or ends, when the machine is online, or when no such obstacle is established."`
 }
 
 // TurnList is a page of turns.
@@ -177,7 +178,12 @@ func (a *API) turns(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, j := range waiting {
 			if !started(j) && (tq.Session == "" || turnSession(j) == tq.Session) {
-				out.Turns = append(out.Turns, a.waiting(j))
+				v, err := a.waitingView(j)
+				if err != nil {
+					a.internal(w)
+					return
+				}
+				out.Turns = append(out.Turns, v)
 			}
 		}
 	}
@@ -271,7 +277,11 @@ func (a *API) oneTurn(w http.ResponseWriter, r *http.Request, id string) (Turn, 
 		return Turn{}, false, nil
 	}
 	if rec == nil {
-		v := a.waiting(*j)
+		v, err := a.waitingView(*j)
+		if err != nil {
+			a.internal(w)
+			return Turn{}, false, err
+		}
 		// A queued turn has no record yet: its whole prompt is the one it was
 		// asked with, from the job's spec.
 		v.Prompt = j.Spec.Prompt

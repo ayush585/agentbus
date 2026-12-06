@@ -66,8 +66,9 @@ type Started struct {
 	BaseURL string `json:"base_url,omitempty" doc:"The address the agent uses, <service>/s/<session>/t/<turn>. Present only when this service runs the turn itself. Absent while queued, and since 0.6.7 on agentbus up too: every turn runs on a runner, and that runner serves its gateway (up's built-in runner is a process of its own)."`
 	// Existing marks the answer to a retry: the idempotency key had already
 	// made this turn.
-	Existing bool `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
-	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
+	Existing   bool      `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
+	Ahead      int       `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
+	WaitingFor *TurnWait `json:"waiting_for,omitempty" doc:"An observed reason this queued turn cannot start, as on GET /api/v0/turns/{id}. A retry reads the current reason; absent when no copy machine is known to be offline or the turn has started or ended."`
 }
 
 // idempotencyKey is the shape of any idempotency_key a request sends. It
@@ -243,19 +244,23 @@ func (a *API) run(w http.ResponseWriter, r *http.Request) {
 }
 
 // answerCreated answers the call that made the turn's job: queued, as it was
-// recorded, as a new Apply, Discard and Close answer. The job is never read
+// recorded, as a new Apply, Discard and Close answer. Its state is never read
 // back for it: the queue wakes the runners when it records the job, so by the
 // time it is read back one may have started it, or even ended it, and the
 // answer would say running for a turn the call had only queued. A turn queued
 // behind its session's earlier turns says how many are ahead.
 func (a *API) answerCreated(w http.ResponseWriter, j queue.Job) {
 	st := Started{Session: j.Session, Turn: j.Turn, State: queue.TurnQueued}
+	var err error
 	if j.Session != "" {
-		var err error
 		if st.Ahead, err = a.turnsAhead(j.ID); err != nil {
 			a.internal(w)
 			return
 		}
+	}
+	if st.WaitingFor, err = a.waitingFor(j); err != nil {
+		a.internal(w)
+		return
 	}
 	writeJSON(w, http.StatusAccepted, st)
 }
@@ -353,6 +358,10 @@ func (a *API) answerStarted(w http.ResponseWriter, id string, existing bool) {
 			a.internal(w)
 			return
 		}
+	}
+	if st.WaitingFor, err = a.waitingFor(j); err != nil {
+		a.internal(w)
+		return
 	}
 	writeJSON(w, http.StatusAccepted, st)
 }
