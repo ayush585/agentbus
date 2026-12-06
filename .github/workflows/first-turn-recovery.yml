@@ -5,6 +5,42 @@ on:
 permissions:
   contents: read
 jobs:
+  node20:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Same exact Cockpit tree on the other supported Node version
+        run: |
+          set -euo pipefail
+          mkdir -p recovery-evidence
+          git clone -q https://github.com/StaysUp/agentbus-cockpit.git "$RUNNER_TEMP/ui"
+          git -C "$RUNNER_TEMP/ui" checkout -q --detach 540502be81c88d9c0fd21723a214b8a1dc26b559
+          git -C "$RUNNER_TEMP/ui" apply --index "$GITHUB_WORKSPACE/tools/first-turn-recovery/cockpit.patch"
+          git -C "$RUNNER_TEMP/ui" write-tree | tee recovery-evidence/ui.tree
+          test "$(cat recovery-evidence/ui.tree)" = "$(cat tools/first-turn-recovery/cockpit-tree.txt)"
+          (
+            cd "$RUNNER_TEMP/ui"
+            node --version
+            npm ci --no-audit --no-fund
+            npm test
+            npm run build
+          ) 2>&1 | tee recovery-evidence/ui-node20.log
+          git -C "$RUNNER_TEMP/ui" diff --exit-code
+          test "$(git -C "$RUNNER_TEMP/ui" write-tree)" = "$(cat tools/first-turn-recovery/cockpit-tree.txt)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: first-turn-recovery-node20-${{ github.run_id }}-${{ github.run_attempt }}
+          path: recovery-evidence
+          if-no-files-found: error
+          retention-days: 14
   demo:
     if: github.repository == 'ayush585/agentbus'
     runs-on: ubuntu-22.04

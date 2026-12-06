@@ -139,7 +139,9 @@ with tempfile.TemporaryDirectory(prefix="first-turn-private-") as temporary:
                 mark("sent-captured")
                 wait_file("finished.json")
                 pw("run-code", """async page => {
-                    await page.waitForFunction(() => document.querySelector('#convo')?.textContent?.includes('finished'), null, {timeout:30000});
+                    await page.waitForFunction(() => document.querySelector('#convo')?.textContent?.includes('Noted: kiwi.') &&
+                        !Array.from(document.querySelectorAll('#convo button')).some(b => b.textContent?.trim()==='Stop'),
+                        null, {timeout:30000});
                     const posts=await page.evaluate(() => globalThis.recoveryPosts);
                     if (posts.filter(p=>p.path==='/api/v0/turns').length!==1 ||
                         posts.filter(p=>p.path==='/api/v0/sessions').length!==1 ||
