@@ -1,0 +1,39 @@
+{
+  "prepared_at_utc": "2026-12-06T04:54:53.335783+00:00",
+  "base": "f443e93c8f989b1d37082d973667706f7cccc8c2",
+  "branch": "codex/idempotent-folder-replay",
+  "trees": {
+    "candidate": "d08b61af490df33397f787ca6d6f1841896ebeeb",
+    "baseline": "f123b57cacc3d48d88e3c2a23fb46d5a7ecaa090"
+  },
+  "patches": {
+    "candidate.patch": "d76335be38ef4846c983b595737d7a02442ce72748d5f9967d28ea2dc4c3c2ea",
+    "baseline-tests.patch": "612bb02b2fab6f663d3b884c129a8e9abdb7788eaf9c83bb50ed74db163f92f9",
+    "production-only.patch": "3ccc2a98224a13303398a56f2d39f3e2c248d1f778bdfbfa5ee9aa88933bcfa4"
+  },
+  "files": {
+    "queue/folder.go": "92fc7d6d5402b00dbe4ee74610a244856f98dbf16b46dc4b5f38c1ec89c6c100",
+    "api/typedfolder.go": "ffb16f008e7e64f2a9a48406992120175eb53cd9f7e19482b2c85154ca845f58",
+    "api/workspacefolders.go": "90ab650060573c095289cadabb6c42b2b6e3d8efd94ba5aab74fb8c6e8bb8d4f",
+    "api/workspaces.go": "da65ff90806835802208009af0b4a6132eaf1ea170c7b0e1f3406d6b75af1b41",
+    "api/workspacefork.go": "70262812a1f3dc30291d3fe45cf791287ade2a6043ba93bc0d924fb9567db3ae",
+    "api/routes.go": "211fe363afaa1e6b1f9f6f1e84d1d1fbffd9ae34461e10b75bf03822ecba31a1",
+    "api/typedfolder_replay_test.go": "6005a4c60c5454dd5101672d74e9c55315f74ee16660e7cd7044cf36af7e0cd8",
+    "cmd/agentbus/typed_folder_replay_integration_test.go": "21ce4ef5e058b9fcad33d07bd5328a5572368d58336e755da7044e35c341343e",
+    "queue/folder_replay_test.go": "34eaf549a7fc6287b9bc0de43b95256a202ecf450e5d3d8bf45e6a2881c10331"
+  },
+  "preserved_untracked_queued_fixture_sha256": "edde785f351c22c35c94ab8b778f296ffde418e28eeeb211fe03ca7535faffdb",
+  "baseline_test_files": [
+    "api/typedfolder_replay_test.go",
+    "cmd/agentbus/typed_folder_replay_integration_test.go"
+  ],
+  "candidate_only_test": "queue/folder_replay_test.go",
+  "validation": {
+    "gofmt": true,
+    "git_diff_check": true,
+    "alternate_index_patch_reconstruction": true,
+    "local_build": false,
+    "local_test_run": false,
+    "ci_runtime": false
+  }
+}

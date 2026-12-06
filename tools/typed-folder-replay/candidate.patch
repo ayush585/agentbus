@@ -1,0 +1,933 @@
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..ef0b60a 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -425,7 +425,7 @@ var routes = slices.Concat([]route{
+ 		summary: "Create a workspace",
+ 		doc: "Create a workspace: where turns run. Send folder (an absolute path, or ~/... on the folder's machine) or folder_ref, optionally machine, and mode (copy by default: turns run in a copy of the folder behind a wall, with no permission rules; sandbox: the same, under the permission rules; direct: in the folder as it is). The older sandbox (true or false) is still read. The reply names the workspace; create a session in it (POST /api/v0/sessions), then run the session's turns.\n\n" +
+ 			"A typed folder (folder, or folder in folders) is checked on its machine first: the request answers 202 at once with the check (GET /api/v0/folder-checks/{id} reads it), and the workspace it names is made once its machine's runner has registered every typed folder, keeping only their references. The machine is the one named, or else the only machine online; 503 when that machine, or every machine, is offline, and 400 with no machine named while several are online, naming each (name and id) so the caller can pass machine. agentbus up and server answer alike: up's own runner is one machine among them. A folder_ref with no machine is on the one machine whose report lists it. " +
+-			"With idempotency_key a retry returns the same workspace (201) once made, the same check (202) while it runs, or its refusal (400), and makes nothing new.\n\n" +
++			"With idempotency_key a retry returns the same workspace (201) once made, the same check (202) while it runs, or its refusal (400), and makes nothing new. The check keeps its original machine and folders even when that machine goes offline or its next report changes.\n\n" +
+ 			"Send from {workspace, checkpoint} instead of a folder to make the workspace from another workspace's copy, as it was at one of its checkpoints: base, or a turn of it that changed files. It has that workspace's folders and machine and works in a copy. Its first turn makes the copy on the runner that holds the other copy, from the files the checkpoint recorded and the ignored folders that copy holds (a copy that keeps no history of its own, such as an overlay on Linux, gives its files as they are when the fork is made); that turn ends failed when the other copy is gone or holds no such checkpoint. Its turns run beside the other workspace's and never write in its copy. Their changes are recorded, never applied: apply, update and the preview refuse it. Once a turn of it ends, its copy is put away. A turn token makes one only from a workspace it may read.",
+ 		body: WorkspaceRequest{},
+ 		replies: createReplies(ok(201, store.Workspace{}, "The workspace."), ok(202, FolderCheck{}, "The check of the typed folders, queued: the workspace is made once it registers them."),
+diff --git a/api/typedfolder.go b/api/typedfolder.go
+index 5c1bb66..58e6828 100644
+--- a/api/typedfolder.go
++++ b/api/typedfolder.go
+@@ -46,7 +46,7 @@ const (
+ type FolderRegisterRequest struct {
+ 	Folder         string `json:"folder" doc:"An absolute path, or one starting with ~/ for the home of the user the machine's runner runs as, to a directory on the machine named by machine. Typing it is the grant: that machine's runner checks and registers it."`
+ 	Machine        string `json:"machine,omitempty" doc:"The machine that holds the folder (con_ and 16 hex digits), from GET /api/v0/runners. Absent: the only machine online."`
+-	IdempotencyKey string `json:"idempotency_key,omitempty" doc:"Optional, 1 to 128 characters of A-Z, a-z, 0-9 and . _ : -. A retry with the same key answers the same check and queues nothing new."`
++	IdempotencyKey string `json:"idempotency_key,omitempty" doc:"Optional, 1 to 128 characters of A-Z, a-z, 0-9 and . _ : -. A retry with the same key answers the same check and queues nothing new, even when its machine is offline. An omitted machine keeps the check's original machine; different folders or an explicitly different machine get 409."`
+ }
+ 
+ // Fixed wording of a folder check that did not get its answer.
+@@ -56,15 +56,27 @@ const (
+ 	checkKey    = "idempotency_key already checked other folders, or on another machine; send a new key"
+ )
+ 
+-// typedMachine is the machine whose runner checks a typed folder: the one
+-// named, when it is online; else the only one online. status and msg say why
+-// not, when msg is not empty. The same rule in agentbus up and server:
+-// control has no machine of its own.
+-func (a *API) typedMachine(machine string) (string, int, string) {
+-	if machine != "" {
+-		if !queue.ConnectorShape.MatchString(machine) {
+-			return "", http.StatusBadRequest, "machine must be con_ and 16 hex digits: a machine's id, from GET /api/v0/runners"
++// typedMachine keeps the machine of an existing check before resolving a
++// new request against today's online runners. An explicit different machine
++// stays different: RegisterFolder's request hash must refuse that retry.
++// status and msg say why not, when msg is not empty.
++func (a *API) typedMachine(machine, key string) (string, int, string) {
++	if machine != "" && !queue.ConnectorShape.MatchString(machine) {
++		return "", http.StatusBadRequest, "machine must be con_ and 16 hex digits: a machine's id, from GET /api/v0/runners"
++	}
++	if key != "" {
++		j, err := a.cfg.Queue.FolderByKey(queue.DefaultTeam, key)
++		switch {
++		case err == nil:
++			if machine == "" {
++				machine = j.Spec.Machine
++			}
++			return machine, 0, ""
++		case !errors.Is(err, queue.ErrNotFound):
++			return "", http.StatusInternalServerError, "internal"
+ 		}
++	}
++	if machine != "" {
+ 		seen, err := a.cfg.Queue.MachineSeen(queue.DefaultTeam, machine)
+ 		if err != nil {
+ 			return "", http.StatusInternalServerError, "internal"
+@@ -165,7 +177,7 @@ func (a *API) registerFolder(w http.ResponseWriter, r *http.Request) {
+ 		writeError(w, http.StatusNotFound, noTurns)
+ 		return
+ 	}
+-	machine, status, msg := a.typedMachine(body.Machine)
++	machine, status, msg := a.typedMachine(body.Machine, body.IdempotencyKey)
+ 	if msg != "" {
+ 		a.typedRefused(w, status, msg)
+ 		return
+@@ -233,10 +245,10 @@ func (a *API) folderCheck(w http.ResponseWriter, r *http.Request, id string) {
+ // retry with the same key gets the workspace once it is made, or the
+ // check's refusal.
+ func (a *API) typedWorkspace(w http.ResponseWriter, machine string, paths []string, key, hash string, made event.Event) {
+-	if done := a.workspaceByKey(w, key, hash); done {
++	if done := a.workspaceByKey(w, key, hash, true); done {
+ 		return
+ 	}
+-	machine, status, msg := a.typedMachine(machine)
++	machine, status, msg := a.typedMachine(machine, key)
+ 	if msg != "" {
+ 		a.typedRefused(w, status, msg)
+ 		return
+@@ -251,6 +263,11 @@ func (a *API) typedWorkspace(w http.ResponseWriter, machine string, paths []stri
+ 	if !ok {
+ 		return
+ 	}
++	a.replyWorkspaceCheck(w, job, key)
++}
++
++// replyWorkspaceCheck answers the persisted check before or after it ends.
++func (a *API) replyWorkspaceCheck(w http.ResponseWriter, job queue.Job, key string) {
+ 	c := checkOf(job)
+ 	switch {
+ 	case c.State == CheckRefused && key != "":
+diff --git a/api/typedfolder_replay_test.go b/api/typedfolder_replay_test.go
+new file mode 100644
+index 0000000..8b42e19
+--- /dev/null
++++ b/api/typedfolder_replay_test.go
+@@ -0,0 +1,388 @@
++package api
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++	"github.com/staysup/agentbus/queue"
++	"github.com/staysup/agentbus/run"
++)
++
++const replayMachineA = "con_1111111111111111"
++const replayMachineB = "con_2222222222222222"
++const replayFolderRef = "fld_1111111111111111"
++
++// No runner takes jobs in this API fixture. Its clock and reports change
++// only when the test says so, so a retry cannot race a real-time sweep.
++func folderReplayEnv(t *testing.T) (*env, *atomic.Int64, func()) {
++	t.Helper()
++	at := &atomic.Int64{}
++	at.Store(time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC).UnixNano())
++	now := func() time.Time { return time.Unix(0, at.Load()) }
++	e := newEnv(t)
++	path := filepath.Join(t.TempDir(), "jobs.db")
++	open := func() {
++		t.Helper()
++		q, err := queue.Open(path, now)
++		if err != nil {
++			t.Fatal(err)
++		}
++		e.q, e.api.cfg.Queue = q, q
++	}
++	open()
++	t.Cleanup(func() { e.q.Close() })
++	return e, at, func() {
++		t.Helper()
++		if err := e.q.Close(); err != nil {
++			t.Fatal(err)
++		}
++		open()
++	}
++}
++
++func folderReplayRunner(t *testing.T, e *env, machine string) queue.Runner {
++	t.Helper()
++	caps := &queue.Capabilities{Machine: machine, Inventory: &queue.Inventory{FolderJobs: queue.Class{Total: 1}},
++		Folders: []queue.FolderInfo{{Ref: replayFolderRef, Name: "original-name"}}}
++	r, err := e.q.RegisterRunner(queue.DefaultTeam, machine, nil, queue.HashToken(queue.NewID("tok_")), caps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := e.q.RunnerBeat(r.ID, queue.Beat{Generation: 1, Probed: true, Report: caps}); err != nil {
++		t.Fatal(err)
++	}
++	return r
++}
++
++func folderReplayPost(t *testing.T, e *env, route string, body map[string]any) (int, FolderCheck, string) {
++	t.Helper()
++	b, err := json.Marshal(body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, raw := do(t, e.req(t, "POST", route, strings.NewReader(string(b))))
++	var c FolderCheck
++	_ = json.Unmarshal([]byte(raw), &c)
++	return resp.StatusCode, c, raw
++}
++
++func folderReplayOnlyJob(t *testing.T, e *env, id string) {
++	t.Helper()
++	jobs, err := e.q.List(queue.DefaultTeam, queue.Filter{}, 10)
++	if err != nil || len(jobs) != 1 || jobs[0].ID != id || jobs[0].Spec.Machine != replayMachineA {
++		t.Fatalf("retry changed the one job: %+v, %v", jobs, err)
++	}
++}
++
++// The key names the check that already exists, not whichever machines are
++// online when a lost POST response is retried.
++func TestTypedFolderReplayKeepsMachine(t *testing.T) {
++	for _, shape := range []string{"folder", "workspace", "several", "mixed"} {
++		for _, explicit := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/explicit=%v", shape, explicit), func(t *testing.T) {
++				e, at, _ := folderReplayEnv(t)
++				folderReplayRunner(t, e, replayMachineA)
++				route := "/api/v0/workspaces"
++				body := map[string]any{"folder": "~/code", "idempotency_key": "replay"}
++				switch shape {
++				case "folder":
++					route = "/api/v0/folders"
++				case "several", "mixed":
++					delete(body, "folder")
++					second := map[string]string{"folder": "~/other"}
++					if shape == "mixed" {
++						second = map[string]string{"folder_ref": replayFolderRef}
++					}
++					body["folders"] = []map[string]string{{"folder": "~/code"}, second}
++				}
++				if explicit {
++					body["machine"] = replayMachineA
++				}
++				code, first, raw := folderReplayPost(t, e, route, body)
++				if code != http.StatusAccepted || first.Job == "" || first.Machine != replayMachineA || first.State != CheckChecking {
++					t.Fatalf("initial check: %d %s", code, raw)
++				}
++				replay := func(stage string) {
++					t.Helper()
++					code, got, raw := folderReplayPost(t, e, route, body)
++					if code != http.StatusAccepted || got.Job != first.Job || got.Machine != first.Machine || got.State != CheckChecking || got.Workspace != first.Workspace {
++						t.Fatalf("%s: retry must return original check: %d %s", stage, code, raw)
++					}
++					folderReplayOnlyJob(t, e, first.Job)
++				}
++				// A second machine must not make an omitted machine ambiguous.
++				b := folderReplayRunner(t, e, replayMachineB)
++				replay("A and B online")
++				// Nor may an explicit different machine turn into a successful
++				// replay. Check this while B is online and again when it is not.
++				conflict := func(stage string) {
++					t.Helper()
++					different := map[string]any{}
++					for k, v := range body {
++						different[k] = v
++					}
++					different["machine"] = replayMachineB
++					if code, _, raw := folderReplayPost(t, e, route, different); code != http.StatusConflict {
++						t.Fatalf("%s: different explicit machine: %d %s", stage, code, raw)
++					}
++				}
++				conflict("B online")
++				at.Add(int64(queue.RunnerFresh + time.Second))
++				if _, err := e.q.RunnerBeat(b.ID, queue.Beat{}); err != nil {
++					t.Fatal(err)
++				}
++				if seen, err := e.q.MachineSeen(queue.DefaultTeam, replayMachineA); err != nil || seen {
++					t.Fatalf("A must be offline: %v %v", seen, err)
++				}
++				replay("only B online")
++				at.Add(int64(queue.RunnerFresh + time.Second))
++				conflict("B offline")
++				replay("both offline")
++				// New work must still refuse an offline explicit or inferred
++				// machine. None of these refusals may use the new key.
++				for _, machine := range []string{"", replayMachineA} {
++					fresh := map[string]any{"folder": "~/fresh", "idempotency_key": "new", "machine": machine}
++					if code, _, raw := folderReplayPost(t, e, route, fresh); code != http.StatusServiceUnavailable {
++						t.Fatalf("new check on offline machine: %d %s", code, raw)
++					}
++				}
++				changed := map[string]any{"folder": "~/different", "idempotency_key": "replay"}
++				if explicit {
++					changed["machine"] = replayMachineA
++				}
++				if code, _, raw := folderReplayPost(t, e, route, changed); code != http.StatusConflict {
++					t.Fatalf("different folders under existing key: %d %s", code, raw)
++				}
++				folderReplayOnlyJob(t, e, first.Job)
++			})
++		}
++	}
++}
++
++// A changed folder report must not change a pending workspace's frozen
++// folder names, or make an existing reference impossible to retry.
++func TestTypedWorkspaceReplayKeepsFolderReport(t *testing.T) {
++	e, _, _ := folderReplayEnv(t)
++	a := folderReplayRunner(t, e, replayMachineA)
++	body := map[string]any{"folders": []map[string]string{{"folder": "~/code"}, {"folder_ref": replayFolderRef}},
++		"idempotency_key": "mixed"}
++	code, first, raw := folderReplayPost(t, e, "/api/v0/workspaces", body)
++	if code != http.StatusAccepted || first.Job == "" {
++		t.Fatalf("initial mixed check: %d %s", code, raw)
++	}
++	before, err := e.q.Get(queue.DefaultTeam, first.Job)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i, folders := range [][]queue.FolderInfo{
++		{{Ref: replayFolderRef, Name: "renamed-in-report"}}, {},
++	} {
++		if _, err := e.q.RunnerBeat(a.ID, queue.Beat{Generation: int64(i + 2), Probed: true,
++			Report: &queue.Capabilities{Machine: replayMachineA, Folders: folders}}); err != nil {
++			t.Fatal(err)
++		}
++		if code, got, raw := folderReplayPost(t, e, "/api/v0/workspaces", body); code != http.StatusAccepted || got.Job != first.Job {
++			t.Fatalf("retry after changed report %d: %d %s", i, code, raw)
++		}
++	}
++	after, err := e.q.Get(queue.DefaultTeam, first.Job)
++	if err != nil || string(after.Spec.MakeWorkspace) != string(before.Spec.MakeWorkspace) {
++		t.Fatalf("retry changed the recorded workspace request: %v", err)
++	}
++	folderReplayOnlyJob(t, e, first.Job)
++}
++
++// A restart keeps the check but deliberately loses its typed paths. A retry
++// reads the check; it never puts those paths back into the runner's next take.
++func TestTypedFolderReplayAfterRestart(t *testing.T) {
++	for _, route := range []string{"/api/v0/folders", "/api/v0/workspaces"} {
++		t.Run(route, func(t *testing.T) {
++			e, at, reopen := folderReplayEnv(t)
++			a := folderReplayRunner(t, e, replayMachineA)
++			body := map[string]any{"folder": "~/private", "idempotency_key": "restart"}
++			code, first, raw := folderReplayPost(t, e, route, body)
++			if code != http.StatusAccepted || first.Job == "" {
++				t.Fatalf("initial check: %d %s", code, raw)
++			}
++			reopen()
++			if code, got, raw := folderReplayPost(t, e, route, body); code != http.StatusAccepted || got.Job != first.Job {
++				t.Fatalf("retry after restart: %d %s", code, raw)
++			}
++			j, att, ok, _, err := e.q.Take(a.ID, time.Minute, queue.LaneFolders)
++			if err != nil || !ok || j.ID != first.Job || j.Spec.Folder != "" || len(j.Spec.TypedFolders) != 0 {
++				t.Fatalf("take after restart restored paths: %+v %v %v", j, ok, err)
++			}
++			const why = "the folder check lost its typed path"
++			if _, err := e.q.End(a.ID, att.ID, att.Number, queue.Finish{Status: queue.Failed,
++				Reason: queue.ReasonSetup, Result: json.RawMessage(`{"refused":"` + why + `"}`)}); err != nil {
++				t.Fatal(err)
++			}
++			at.Add(int64(queue.RunnerFresh + time.Second))
++			reopen()
++			code, got, raw := folderReplayPost(t, e, route, body)
++			if route == "/api/v0/folders" {
++				if code != http.StatusAccepted || got.Job != first.Job || got.State != CheckRefused || got.Refused != why {
++					t.Fatalf("persisted folder refusal: %d %s", code, raw)
++				}
++			} else if code != http.StatusBadRequest || !strings.Contains(raw, why) {
++				t.Fatalf("persisted workspace refusal: %d %s", code, raw)
++			}
++			folderReplayOnlyJob(t, e, first.Job)
++		})
++	}
++}
++
++func TestTypedFolderReplayRetainsKeyAndAuthorityBoundaries(t *testing.T) {
++	for _, firstRoute := range []string{"/api/v0/folders", "/api/v0/workspaces"} {
++		t.Run(firstRoute, func(t *testing.T) {
++			e, at, _ := folderReplayEnv(t)
++			folderReplayRunner(t, e, replayMachineA)
++			body := map[string]any{"folder": "~/private", "machine": replayMachineA, "idempotency_key": "shared"}
++			code, first, raw := folderReplayPost(t, e, firstRoute, body)
++			if code != http.StatusAccepted || first.Job == "" {
++				t.Fatalf("initial check: %d %s", code, raw)
++			}
++			at.Add(int64(queue.RunnerFresh + time.Second))
++			other := "/api/v0/folders"
++			if firstRoute == other {
++				other = "/api/v0/workspaces"
++			}
++			if code, _, raw := folderReplayPost(t, e, other, body); code != http.StatusConflict {
++				t.Fatalf("cross-endpoint key reuse: %d %s", code, raw)
++			}
++			// Current authority is checked even when the owner already made
++			// this check. A Copy token and a Direct token on B cannot read it
++			// by replaying its key. A's Direct token may read its folder check.
++			seedWorkspaceOn(t, e.store, "copy-a", "", replayFolderRef, replayMachineA, true)
++			seedWorkspaceOn(t, e.store, "direct-a", "", replayFolderRef, replayMachineA, false)
++			seedWorkspaceOn(t, e.store, "direct-b", "", replayFolderRef, replayMachineB, false)
++			grants := map[string]run.Grant{}
++			for _, session := range []string{"copy-a", "direct-a", "direct-b"} {
++				grants["abr_"+session] = run.ForTurn(run.Grant{Session: session, Root: session, Turn: "t_" + session}, "")
++			}
++			e.api.cfg.RunnerTokens = func(tok string) (run.Grant, bool) { g, ok := grants[tok]; return g, ok }
++			b, err := json.Marshal(body)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for _, session := range []string{"copy-a", "direct-b"} {
++				if code, raw := callAs(t, e, "abr_"+session, "POST", firstRoute, string(b)); code != http.StatusForbidden {
++					t.Fatalf("%s replayed check outside authority: %d %s", session, code, raw)
++				}
++			}
++			want := http.StatusAccepted
++			if firstRoute == "/api/v0/workspaces" {
++				// A workspace's request hash also distinguishes its maker.
++				want = http.StatusConflict
++			}
++			if code, raw := callAs(t, e, "abr_direct-a", "POST", firstRoute, string(b)); code != want {
++				t.Fatalf("Direct A replay: %d %s, want %d", code, raw, want)
++			}
++			folderReplayOnlyJob(t, e, first.Job)
++		})
++	}
++}
++
++// The completed workspace path remains the recorded workspace, even with
++// no machine online. A different body still conflicts against its hash.
++func TestTypedWorkspaceReplayAfterCompletion(t *testing.T) {
++	e, at, _ := folderReplayEnv(t)
++	a := folderReplayRunner(t, e, replayMachineA)
++	body := map[string]any{"folder": "~/code", "idempotency_key": "complete"}
++	code, first, raw := folderReplayPost(t, e, "/api/v0/workspaces", body)
++	if code != http.StatusAccepted || first.Workspace == "" {
++		t.Fatalf("initial check: %d %s", code, raw)
++	}
++	j, err := e.q.Get(queue.DefaultTeam, first.Job)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var made event.Event
++	if err := json.Unmarshal(j.Spec.MakeWorkspace, &made); err != nil {
++		t.Fatal(err)
++	}
++	made.ID, made.Kind, made.Workspace = "wc_"+first.Workspace, event.WorkspaceCreated, first.Workspace
++	made.Time, made.FolderRef, made.Machine = time.Unix(0, at.Load()), replayFolderRef, replayMachineA
++	if _, _, err := e.store.Append(made); err != nil {
++		t.Fatal(err)
++	}
++	taken, att, ok, _, err := e.q.Take(a.ID, time.Minute, queue.LaneFolders)
++	if err != nil || !ok || taken.ID != first.Job {
++		t.Fatalf("take to finish check: %+v %v %v", taken, ok, err)
++	}
++	if _, err := e.q.End(a.ID, att.ID, att.Number, queue.Finish{Status: queue.Finished,
++		Result: json.RawMessage(`{"folder_ref":"` + replayFolderRef + `"}`)}); err != nil {
++		t.Fatal(err)
++	}
++	at.Add(int64(queue.RunnerFresh + time.Second))
++	if code, _, raw := folderReplayPost(t, e, "/api/v0/workspaces", body); code != http.StatusCreated || !strings.Contains(raw, first.Workspace) {
++		t.Fatalf("completed workspace replay: %d %s", code, raw)
++	}
++	body["folder"] = "~/different"
++	if code, _, raw := folderReplayPost(t, e, "/api/v0/workspaces", body); code != http.StatusConflict {
++		t.Fatalf("completed workspace conflict: %d %s", code, raw)
++	}
++	folderReplayOnlyJob(t, e, first.Job)
++}
++
++// The pending workspace's original request hash, including raw machine and
++// mode fields, applies even when a retry switches to a reference or a fork.
++// A standalone folder registration remains a separate namespace for those
++// reference-only/fork workspace requests.
++func TestTypedWorkspaceReplayAcrossBodyShapes(t *testing.T) {
++	e, _, _ := folderReplayEnv(t)
++	a := folderReplayRunner(t, e, replayMachineA)
++	const secondRef = "fld_2222222222222222"
++	if _, err := e.q.RunnerBeat(a.ID, queue.Beat{Generation: 2, Probed: true,
++		Report: &queue.Capabilities{Machine: replayMachineA, Folders: []queue.FolderInfo{
++			{Ref: replayFolderRef, Name: "one"}, {Ref: secondRef, Name: "two"},
++		}}}); err != nil {
++		t.Fatal(err)
++	}
++	source := e.makeWorkspace(t, replayFolderRef, replayMachineA, true)
++	body := map[string]any{"folder": "~/code", "idempotency_key": "pending"}
++	code, first, raw := folderReplayPost(t, e, "/api/v0/workspaces", body)
++	if code != http.StatusAccepted || first.Job == "" {
++		t.Fatalf("initial pending workspace: %d %s", code, raw)
++	}
++	for _, changed := range []map[string]any{
++		{"folder": "~/code", "machine": replayMachineA},
++		{"folder": "~/code", "mode": "sandbox"},
++		{"folder": "~/code", "sandbox": false},
++		{"folder_ref": replayFolderRef, "machine": replayMachineA},
++		{"folders": []map[string]string{{"folder_ref": replayFolderRef}, {"folder_ref": secondRef}}, "machine": replayMachineA},
++		{"from": map[string]string{"workspace": source, "checkpoint": "base"}},
++	} {
++		changed["idempotency_key"] = "pending"
++		if code, _, raw := folderReplayPost(t, e, "/api/v0/workspaces", changed); code != http.StatusConflict {
++			t.Fatalf("changed raw fields/body shape: %d %s, body %+v", code, raw, changed)
++		}
++	}
++	workspaces, err := e.store.Workspaces()
++	if err != nil || len(workspaces) != 1 || workspaces[0].ID != source {
++		t.Fatalf("conflicting retry created a workspace: %+v %v", workspaces, err)
++	}
++	folderReplayOnlyJob(t, e, first.Job)
++	for i, request := range []map[string]any{
++		{"folder_ref": replayFolderRef, "machine": replayMachineA},
++		{"folders": []map[string]string{{"folder_ref": replayFolderRef}, {"folder_ref": secondRef}}, "machine": replayMachineA},
++		{"from": map[string]string{"workspace": source, "checkpoint": "base"}},
++	} {
++		key := fmt.Sprintf("standalone-%d", i)
++		if code, _, raw := folderReplayPost(t, e, "/api/v0/folders",
++			map[string]any{"folder": "~/code", "idempotency_key": key}); code != http.StatusAccepted {
++			t.Fatalf("standalone folder: %d %s", code, raw)
++		}
++		request["idempotency_key"] = key
++		if code, _, raw := folderReplayPost(t, e, "/api/v0/workspaces", request); code != http.StatusCreated {
++			t.Fatalf("standalone folder key changed reference/fork namespace: %d %s", code, raw)
++		}
++	}
++}
+diff --git a/api/workspacefolders.go b/api/workspacefolders.go
+index c3c8a06..ac8e886 100644
+--- a/api/workspacefolders.go
++++ b/api/workspacefolders.go
+@@ -6,6 +6,8 @@ package api
+ // workspace.created, never computed again.
+ 
+ import (
++	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"path"
+ 	"path/filepath"
+@@ -41,6 +43,7 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body
+ 		return
+ 	}
+ 	parts := withMode([]string{body.Machine, "true"}, body)
++	typedRequest := false
+ 	for _, f := range body.Folders {
+ 		if (f.Folder == "") == (f.FolderRef == "") {
+ 			writeError(w, http.StatusBadRequest, "each of folders needs folder or folder_ref, not both and not neither")
+@@ -54,12 +57,13 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body
+ 			writeError(w, http.StatusBadRequest, badFolder)
+ 			return
+ 		}
++		typedRequest = typedRequest || f.Folder != ""
+ 		parts = append(parts, f.Folder, f.FolderRef)
+ 	}
+ 	hash := requestHash(withMaker(parts, maker)...)
+ 	// A retry of a workspace already made gets it, whatever its machine's
+ 	// runner does now.
+-	if done := a.workspaceByKey(w, body.IdempotencyKey, hash); done {
++	if done := a.workspaceByKey(w, body.IdempotencyKey, hash, typedRequest); done {
+ 		return
+ 	}
+ 	folders, conn, typed, ok := a.resolveFolders(w, body)
+@@ -81,10 +85,13 @@ func (a *API) createMultiWorkspace(w http.ResponseWriter, r *http.Request, body
+ 		func(wsID string) { a.replyWorkspace(w, wsID) })
+ }
+ 
+-// workspaceByKey answers a retry of POST /api/v0/workspaces whose key already
+-// made a workspace: 201 with it, or 409 when the key made it of other
+-// fields. done is false when the key made none (or there is no key).
+-func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string) (done bool) {
++// workspaceByKey answers a retry before resolving today's machines or folder
++// reports: the workspace once made, or its pending/refused typed-folder
++// check. The original request hash includes the fields and the maker.
++// typed also checks for a standalone folder registration under the shared
++// folder-job key; reference-only and fork workspaces do not use that key.
++// done is false when the key made neither (or there is no key).
++func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string, typed bool) (done bool) {
+ 	if key == "" {
+ 		return false
+ 	}
+@@ -94,7 +101,33 @@ func (a *API) workspaceByKey(w http.ResponseWriter, key, hash string) (done bool
+ 		a.internal(w)
+ 		return true
+ 	case !found:
+-		return false
++		if a.cfg.Queue == nil {
++			return false
++		}
++		j, err := a.cfg.Queue.FolderByKey(queue.DefaultTeam, key)
++		switch {
++		case errors.Is(err, queue.ErrNotFound):
++			return false
++		case err != nil:
++			a.internal(w)
++			return true
++		}
++		// Folder registration shares the folder key namespace, but has no
++		// MakeWorkspace: it must not become a workspace on a retry.
++		var made event.Event
++		if len(j.Spec.MakeWorkspace) == 0 {
++			if !typed {
++				return false
++			}
++			writeError(w, http.StatusConflict, workspaceConflict)
++		} else if json.Unmarshal(j.Spec.MakeWorkspace, &made) != nil {
++			a.internal(w)
++		} else if made.RequestHash != hash {
++			writeError(w, http.StatusConflict, workspaceConflict)
++		} else {
++			a.replyWorkspaceCheck(w, j, key)
++		}
++		return true
+ 	case hitHash != hash:
+ 		writeError(w, http.StatusConflict, workspaceConflict)
+ 		return true
+@@ -134,7 +167,7 @@ func (a *API) resolveFolders(w http.ResponseWriter, body WorkspaceRequest) (out
+ 		}
+ 	}
+ 	if conn == "" {
+-		machine, status, msg := a.typedMachine("")
++		machine, status, msg := a.typedMachine("", body.IdempotencyKey)
+ 		if msg != "" {
+ 			a.typedRefused(w, status, msg)
+ 			return nil, "", nil, false
+diff --git a/api/workspacefork.go b/api/workspacefork.go
+index 30ab6ff..c051642 100644
+--- a/api/workspacefork.go
++++ b/api/workspacefork.go
+@@ -117,6 +117,9 @@ func (a *API) createForkWorkspace(w http.ResponseWriter, r *http.Request, body W
+ 		parts = append(parts, "mode", body.Mode)
+ 	}
+ 	hash := requestHash(withMaker(parts, maker)...)
++	if a.workspaceByKey(w, body.IdempotencyKey, hash, false) {
++		return
++	}
+ 	id := queue.NewID("ws_")
+ 	a.idempotentCreate(w, event.WorkspaceCreated, "$.workspace", body.IdempotencyKey, hash, fromConflict, id,
+ 		func() (event.Event, bool) {
+diff --git a/api/workspaces.go b/api/workspaces.go
+index 99b51c7..bf252bb 100644
+--- a/api/workspaces.go
++++ b/api/workspaces.go
+@@ -211,6 +211,9 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
+ 			event.Event{Sandbox: &sb, Mode: body.eventMode(), Origin: maker})
+ 		return
+ 	}
++	if a.workspaceByKey(w, body.IdempotencyKey, hash, false) {
++		return
++	}
+ 	id := queue.NewID("ws_")
+ 	a.idempotentCreate(w, event.WorkspaceCreated, "$.workspace", body.IdempotencyKey, hash, workspaceConflict, id,
+ 		func() (event.Event, bool) {
+diff --git a/cmd/agentbus/typed_folder_replay_integration_test.go b/cmd/agentbus/typed_folder_replay_integration_test.go
+new file mode 100644
+index 0000000..3767814
+--- /dev/null
++++ b/cmd/agentbus/typed_folder_replay_integration_test.go
+@@ -0,0 +1,232 @@
++//go:build integration
++
++package main
++
++import (
++	"database/sql"
++	"encoding/json"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++
++	"github.com/staysup/agentbus/testwait"
++)
++
++// TestTypedFolderReplayAcrossProcesses starts real control and a separate
++// runner, then stops the runner and restarts control with two pending folder
++// checks. A replay must read their recorded refusals after A goes offline
++// for the queue's machine-selection clock.
++// No turn, agent or model is run.
++//
++// An optional published-binary comparison uses AGENTBUS_FOLDER_REPLAY_BIN
++// and EXPECT=published (unmodified 0.6.11, expected to answer the defect's 503).
++// Default EXPECT=candidate asserts the fixed contract. OUT, when set, holds
++// only API observations and row counts, never a token or process environment.
++// Both variants advance the supported queue clock by 120000ms at restart.
++// Machine-selection refusal is proved by a new request's offline 503;
++// /runners Online is recorded separately, since it uses the API clock.
++func TestTypedFolderReplayAcrossProcesses(t *testing.T) {
++	bin := os.Getenv("AGENTBUS_FOLDER_REPLAY_BIN")
++	if bin == "" {
++		bin = built(t)
++	}
++	expect := os.Getenv("AGENTBUS_FOLDER_REPLAY_EXPECT")
++	if expect == "" {
++		expect = "candidate"
++	}
++	if expect != "candidate" && expect != "published" {
++		t.Fatal("AGENTBUS_FOLDER_REPLAY_EXPECT must be candidate or published")
++	}
++	// Start both variants at the same unshifted queue clock.
++	t.Setenv("AGENTBUS_TEST_CLOCK_SKEW_MS", "")
++	bins := standInDir(t)
++	home, addr := t.TempDir(), freeAddr(t)
++	control := startProc(t, bin, home, bins, "server", "-listen", addr, "-replay=false")
++	c := waitService(t, control, addr, home)
++	var version struct {
++		Version, Commit string
++		Modified        bool
++	}
++	if code, _ := c.call("GET", "/api/v0/version", nil, &version); code != http.StatusOK {
++		t.Fatal("control version could not be read")
++	}
++	if expect == "published" && (version.Version != "0.6.11" || version.Modified ||
++		version.Commit != "f443e93c8f989b1d37082d973667706f7cccc8c2") {
++		t.Fatal("published comparison requires unmodified v0.6.11 at f443e93")
++	}
++	runnerHome := t.TempDir()
++	signInRunner(t, c.base, c.token, runnerHome, "Folder replay A")
++	a := startProc(t, bin, runnerHome, bins, "runner", "-server", c.base,
++		"-name", "Folder replay A", "-folder", personFolder(t), "-replay=false")
++	type machine struct {
++		ID, Machine, Name string
++		Online            bool
++	}
++	readMachine := func() machine {
++		t.Helper()
++		var list struct{ Runners []machine }
++		if code, _ := c.call("GET", "/api/v0/runners", nil, &list); code != http.StatusOK {
++			t.Fatal("runner inventory could not be read")
++		}
++		for _, r := range list.Runners {
++			if r.Name == "Folder replay A" {
++				return r
++			}
++		}
++		return machine{}
++	}
++	var before machine
++	testwait.Until(t, "runner A to report its machine", func() bool {
++		before = readMachine()
++		return before.Online && before.ID != "" && before.Machine != ""
++	})
++	stop := func(p *proc) {
++		t.Helper()
++		select {
++		case <-p.done:
++			t.Fatal("fixture process exited before it was stopped")
++		default:
++		}
++		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
++			t.Fatal("fixture process could not be stopped")
++		}
++		testwait.Recv(t, "fixture process to stop", p.done)
++	}
++	stop(a)
++	type check struct {
++		Job, Machine, State, Workspace, Refused string
++	}
++	type observation struct {
++		Route       string          `json:"route"`
++		Key         string          `json:"key"`
++		Before      check           `json:"before"`
++		After       check           `json:"after"`
++		FreshStatus int             `json:"fresh_status"`
++		FreshReply  json.RawMessage `json:"fresh_reply"`
++		Status      int             `json:"status"`
++		Reply       json.RawMessage `json:"reply"`
++	}
++	observed := []observation{
++		{Route: "/api/v0/folders", Key: "folder-replay"},
++		{Route: "/api/v0/workspaces", Key: "workspace-replay"},
++	}
++	body := func(key string) map[string]string {
++		return map[string]string{"folder": "~/folder-replay", "machine": before.Machine, "idempotency_key": key}
++	}
++	for i := range observed {
++		o := &observed[i]
++		code, _ := c.call("POST", o.Route, body(o.Key), &o.Before)
++		if code != http.StatusAccepted || o.Before.State != "checking" || o.Before.Job == "" || o.Before.Machine != before.Machine {
++			t.Fatalf("initial %s must queue while A's last report is fresh: HTTP %d", o.Route, code)
++		}
++	}
++	if observed[0].Before.Job == observed[1].Before.Job {
++		t.Fatal("the two requests must make distinct folder checks")
++	}
++	stop(control)
++	t.Setenv("AGENTBUS_TEST_CLOCK_SKEW_MS", "120000")
++	control = startProc(t, bin, home, bins, "server", "-listen", addr, "-replay=false")
++	c = waitService(t, control, addr, home)
++	var after machine
++	testwait.Until(t, "both saved checks refused after queue-clock advance", func() bool {
++		after = readMachine()
++		ready := after.ID == before.ID && after.Machine == before.Machine
++		for i := range observed {
++			o := &observed[i]
++			if code, _ := c.call("GET", "/api/v0/folder-checks/"+o.Before.Job, nil, &o.After); code != http.StatusOK {
++				t.Fatal("saved check was not readable after control restart")
++			}
++			if o.After.Job != o.Before.Job || o.After.Machine != before.Machine {
++				t.Fatal("control restart changed the check's identity")
++			}
++			ready = ready && o.After.State == "refused" && o.After.Refused != ""
++		}
++		return ready
++	})
++	for i := range observed {
++		o := &observed[i]
++		var raw string
++		o.FreshStatus, raw = c.call("POST", o.Route, body(o.Key+"-new"), nil)
++		var offline struct{ Error string }
++		if json.Unmarshal([]byte(raw), &offline) != nil || o.FreshStatus != http.StatusServiceUnavailable ||
++			!strings.Contains(offline.Error, before.Machine) || !strings.Contains(offline.Error, "offline") {
++			t.Fatalf("precondition: machine selection must refuse fresh request because A is offline: HTTP %d", o.FreshStatus)
++		}
++		o.FreshReply = json.RawMessage(raw)
++		o.Status, raw = c.call("POST", o.Route, body(o.Key), nil)
++		if !json.Valid([]byte(raw)) {
++			t.Fatal("replay did not answer JSON")
++		}
++		o.Reply = json.RawMessage(raw)
++	}
++	stop(control)
++	// The two real processes are stopped before reading their durable
++	// queue. No replay/new-key refusal may create a job, attempt or copy.
++	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(home, "jobs.db"))+"?mode=ro")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	counts := map[string]int{}
++	for _, table := range []string{"jobs", "attempts", "copies"} {
++		var n int
++		if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
++			t.Fatal("could not count the saved fixture rows")
++		}
++		counts[table] = n
++	}
++	if counts["jobs"] != 2 || counts["attempts"] != 0 || counts["copies"] != 0 {
++		t.Fatalf("replay changed jobs/attempts/copies: %v", counts)
++	}
++	for _, o := range observed {
++		var kind, state string
++		if err := db.QueryRow(`SELECT kind, state FROM jobs WHERE id = ?`, o.Before.Job).Scan(&kind, &state); err != nil ||
++			kind != "folder" || state != "cancelled" {
++			t.Fatalf("saved check did not retain its cancellation: %s %s", kind, state)
++		}
++	}
++	receipt, err := json.MarshalIndent(map[string]any{
++		"expect": expect, "version": version, "queue_clock_skew_ms": 120000,
++		"clock":         "queue clock advanced at restart; fresh-key 503 proves offline machine selection; inventory Online uses the separate API clock",
++		"runner_before": before, "runner_after": after, "observations": observed, "rows": counts,
++	}, "", "  ")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if out := os.Getenv("AGENTBUS_FOLDER_REPLAY_OUT"); out != "" {
++		if err := os.MkdirAll(out, 0o700); err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(string(receipt), c.token) {
++			t.Fatal("receipt contains a credential")
++		}
++		if err := os.WriteFile(filepath.Join(out, "observations.json"), append(receipt, '\n'), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, o := range observed {
++		if expect == "published" {
++			var failure struct{ Error string }
++			if json.Unmarshal(o.Reply, &failure) != nil || o.Status != http.StatusServiceUnavailable ||
++				!strings.Contains(failure.Error, before.Machine) || !strings.Contains(failure.Error, "offline") {
++				t.Fatalf("published defect must be an offline-machine refusal: HTTP %d", o.Status)
++			}
++			continue
++		}
++		if o.Route == "/api/v0/folders" {
++			var got check
++			if json.Unmarshal(o.Reply, &got) != nil || o.Status != http.StatusAccepted || got != o.After {
++				t.Fatalf("TYPED_FOLDER_REPLAY_MISSING: folder retry must return the saved refused check, got HTTP %d", o.Status)
++			}
++		} else {
++			var failure struct{ Error string }
++			if json.Unmarshal(o.Reply, &failure) != nil || o.Status != http.StatusBadRequest || failure.Error != o.After.Refused {
++				t.Fatalf("TYPED_FOLDER_REPLAY_MISSING: workspace retry must return its saved refusal, got HTTP %d", o.Status)
++			}
++		}
++	}
++	t.Log("TYPED_FOLDER_REPLAY_ASSERTIONS_PASSED")
++}
+diff --git a/queue/folder.go b/queue/folder.go
+index 18277c6..925041a 100644
+--- a/queue/folder.go
++++ b/queue/folder.go
+@@ -64,6 +64,25 @@ type FolderRequest struct {
+ // ErrTypedCount: a folder job checks 1 to MaxTyped paths.
+ var ErrTypedCount = errors.New("queue: a folder job checks 1 to 8 paths")
+ 
++// FolderByKey reads the folder check a request already made. It does not
++// register a path again: paths lost on a restart stay lost. The caller must
++// still check the request's identity and its authority before answering it.
++func (q *Queue) FolderByKey(team, key string) (Job, error) {
++	if key == "" {
++		return Job{}, ErrNotFound
++	}
++	var id string
++	err := q.db.QueryRow(`SELECT id FROM jobs WHERE team = ? AND kind = ? AND idem_key = ?`,
++		team, KindFolder, FolderKeyPrefix+key).Scan(&id)
++	if errors.Is(err, sql.ErrNoRows) {
++		return Job{}, ErrNotFound
++	}
++	if err != nil {
++		return Job{}, fmt.Errorf("queue: read folder check: %w", err)
++	}
++	return q.Get(team, id)
++}
++
+ // RegisterFolder makes a folder job: the runner of the machine checks the
+ // folders at the request's paths and registers them. The paths are kept in
+ // memory only, until Take hands them out. created is false when the
+diff --git a/queue/folder_replay_test.go b/queue/folder_replay_test.go
+new file mode 100644
+index 0000000..0505ea2
+--- /dev/null
++++ b/queue/folder_replay_test.go
+@@ -0,0 +1,43 @@
++package queue
++
++import (
++	"errors"
++	"testing"
++)
++
++// A folder check key stays inside its team and kind. A similarly named
++// ordinary job must never supply a machine for replay.
++func TestFolderByKeyBoundaries(t *testing.T) {
++	q, _ := open(t)
++	if _, err := q.db.Exec(`INSERT INTO teams(id, created) VALUES ('other', ?)`, nanos(q.now())); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct{ team, machine string }{
++		{DefaultTeam, conA}, {"other", conB},
++	} {
++		want, _, err := q.RegisterFolder(tc.team, FolderRequest{Machine: tc.machine, Paths: []string{"~/private"}, Key: "same"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		got, err := q.FolderByKey(tc.team, "same")
++		if err != nil || got.ID != want.ID || got.Team != tc.team || got.Kind != KindFolder || got.Spec.Machine != tc.machine {
++			t.Fatalf("team %s: %+v, %v", tc.team, got, err)
++		}
++		// The path is held in memory for Take only, never returned by a
++		// read of the persisted check.
++		if got.Spec.Folder != "" || len(got.Spec.TypedFolders) != 0 {
++			t.Fatal("lookup returned a typed path")
++		}
++	}
++	for _, key := range []string{"", "absent", FolderKeyPrefix + "same"} {
++		if _, err := q.FolderByKey(DefaultTeam, key); !errors.Is(err, ErrNotFound) {
++			t.Fatalf("key %q: %v, want not found", key, err)
++		}
++	}
++	if _, _, err := q.Create(DefaultTeam, KindTurn, FolderKeyPrefix+"ordinary", Spec{Harness: "claude", Prompt: "hello"}, Links{}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := q.FolderByKey(DefaultTeam, "ordinary"); !errors.Is(err, ErrNotFound) {
++		t.Fatalf("ordinary turn supplied a folder check: %v", err)
++	}
++}

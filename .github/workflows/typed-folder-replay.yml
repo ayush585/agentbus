@@ -1,0 +1,33 @@
+name: Replay a workspace request after its machine goes offline
+on:
+  push:
+    branches: [codex/idempotent-folder-replay-ci]
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [baseline, published, candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Run the pinned before-and-after checks
+        run: bash tools/typed-folder-replay/run.sh "${{ matrix.build }}"
+      - name: Preserve observations and failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: typed-folder-replay-${{ matrix.build }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: typed-folder-replay-evidence
+          if-no-files-found: error
+          retention-days: 14
