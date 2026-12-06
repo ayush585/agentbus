@@ -1,5 +1,5 @@
 diff --git a/src/App.tsx b/src/App.tsx
-index 5acb074..68666f3 100644
+index 5acb074c66b5668e74745ffcbaed092a451ce7a4..68666f3bc5bb2ea980be34ab9359b16c13e57050 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -399,7 +399,7 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
@@ -13,7 +13,7 @@ index 5acb074..68666f3 100644
    // A session's title, from the sessions the cockpit holds (GET /sessions).
 diff --git a/src/__tests__/queuedCopyMachine.test.tsx b/src/__tests__/queuedCopyMachine.test.tsx
 new file mode 100644
-index 0000000..a0b2e38
+index 0000000000000000000000000000000000000000..d3a332084707265cf965188d1f08d5c0cf4fa844
 --- /dev/null
 +++ b/src/__tests__/queuedCopyMachine.test.tsx
 @@ -0,0 +1,148 @@
@@ -32,7 +32,7 @@ index 0000000..a0b2e38
 +import { ev, liveReplay, MachinesView, render, shownSession, unmountAll } from './helpers';
 +
 +const blocker: TurnWaitingFor = { reason: 'copy_machine_offline', machine: 'con_a', runner: 'r_a', name: 'Machine A' };
-+const message = 'Waiting for Machine A — this machine holds the workspace copy. Bring it online to continue.';
++const message = 'Waiting for Machine A — it holds the workspace copy. Bring it online.';
 +const agents: SavedAgent[] = [{ id: 'claude', name: 'Claude Code', harness: 'claude', access: 'subscription' }];
 +const session = { id: 'p', title: 'p', agent: 'claude', turns: 0, turnsList: [], usage: createEmptyUsage(), resumable: true } as unknown as SessionDetail;
 +const turn = (extra: Partial<ApiTurn> = {}): ApiTurn => ({ id: 'Tq', session: 'p', agent: 'claude', agent_id: 'claude', folder: '/w', state: 'queued', ...extra });
@@ -166,7 +166,7 @@ index 0000000..a0b2e38
 +  });
 +});
 diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
-index 5d331b1..224eacf 100644
+index 5d331b19f24395d40b8ee26910ac92a08c2759b3..224eacf5884960e0d343ce01b7db0893944be267 100644
 --- a/src/components/ConvoColumn.tsx
 +++ b/src/components/ConvoColumn.tsx
 @@ -3,7 +3,7 @@ import { ArrowDown } from 'lucide-react';
@@ -272,7 +272,7 @@ index 5d331b1..224eacf 100644
                  <div key={g.id} className="wait-group" data-session={g.id}>
                    <div className="wait-row" data-type="agent" data-state={w.state}>
 diff --git a/src/components/MachinesTab.tsx b/src/components/MachinesTab.tsx
-index 834529b..8cfea57 100644
+index 834529b238b589f9f43a08fdf75368c21e990140..8cfea576b136bafd5a693f2fb2bc8172bda67a04 100644
 --- a/src/components/MachinesTab.tsx
 +++ b/src/components/MachinesTab.tsx
 @@ -1,6 +1,6 @@
@@ -293,7 +293,7 @@ index 834529b..8cfea57 100644
                  <td className="t">{formatAgo(t.asked) || '—'}</td>
                </tr>
 diff --git a/src/data/LiveDataSource.ts b/src/data/LiveDataSource.ts
-index 55fbe1a..21d74a1 100644
+index 55fbe1aab2784c5478e02938eaf49f9e8563a4bb..21d74a1d0f3ea3490913993e8bd1824eb0167428 100644
 --- a/src/data/LiveDataSource.ts
 +++ b/src/data/LiveDataSource.ts
 @@ -373,7 +373,7 @@ export class LiveDataSource implements DataSource {
@@ -306,7 +306,7 @@ index 55fbe1a..21d74a1 100644
  
    // GET /api/v0/turns/<id>?session=<id>: the whole prompt and reply of one
 diff --git a/src/data/askedWork.ts b/src/data/askedWork.ts
-index 7c428b7..19a121a 100644
+index 7c428b7ec44d9b341f92bf3627b038e67fd3b594..19a121a83a62f2cffbdfbcef2ad9c997461ef32e 100644
 --- a/src/data/askedWork.ts
 +++ b/src/data/askedWork.ts
 @@ -4,8 +4,8 @@
@@ -360,7 +360,7 @@ index 7c428b7..19a121a 100644
    if (w.ahead) {
      const b = w.behind;
 diff --git a/src/data/jobs.ts b/src/data/jobs.ts
-index 09f5237..f434cee 100644
+index 09f5237efdd0a67a7d237da112f7580961f02bfe..8b00da2914a8d34c66d26337b9e8119f7d031810 100644
 --- a/src/data/jobs.ts
 +++ b/src/data/jobs.ts
 @@ -5,7 +5,7 @@ import { STATE } from '../words';
@@ -395,14 +395,14 @@ index 09f5237..f434cee 100644
 +// Only explain blockers the API names; do not infer one from the runner list.
 +export function waitingForText(waiting?: TurnWaitingFor): string | undefined {
 +  if (waiting?.reason !== 'copy_machine_offline') return undefined;
-+  return `Waiting for ${waiting.name || waiting.machine} — this machine holds the workspace copy. Bring it online to continue.`;
++  return `Waiting for ${waiting.name || waiting.machine} — it holds the workspace copy. Bring it online.`;
 +}
 +
  export function ended(t: { state: string }): boolean {
    return ENDED.has(t.state as QueueState);
  }
 diff --git a/src/types.ts b/src/types.ts
-index 72d6e0a..062561d 100644
+index 72d6e0a309f4050d7bfb73fc4fd886e507d756d4..062561d47c63ced986c30c68fb594ba02f9376b3 100644
 --- a/src/types.ts
 +++ b/src/types.ts
 @@ -624,6 +624,14 @@ export interface TurnChangesPage {

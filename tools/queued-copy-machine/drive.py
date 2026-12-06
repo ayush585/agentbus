@@ -97,14 +97,19 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
                 await page.locator('#convo[data-session="' + session + '"]').waitFor({timeout:30000});
             }""")
             expected = ("queued · waiting for a runner" if variant == "published" else
-                        "Waiting for Machine A — this machine holds the workspace copy. Bring it online to continue.")
+                        "Waiting for Machine A — it holds the workspace copy. Bring it online.")
             pw("run-code", """async page => {
                 const expected = """ + json.dumps(expected) + """;
                 const selector = """ + json.dumps('#convo .tb.pending.queued[data-key="turn:' + connection["turn"] + '"] .tb-state') + """;
                 await page.waitForFunction(({selector, expected}) =>
                     document.querySelector(selector)?.textContent?.trim() === expected,
                     {selector, expected}, {timeout:30000});
-                return {text: await page.locator(selector).innerText()};
+                const geometry = await page.locator(selector).evaluate(el => ({
+                    visibleWidth: el.clientWidth, textWidth: el.scrollWidth
+                }));
+                if (geometry.textWidth > geometry.visibleWidth)
+                    throw new Error('waiting instruction is clipped');
+                return {text: await page.locator(selector).innerText(), geometry};
             }""", save="waiting-check.txt")
             capture("waiting")
             (private / "waiting-captured").write_text("captured")
