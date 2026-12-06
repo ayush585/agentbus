@@ -1,0 +1,30 @@
+name: Upgrade published failed Copy work to exact PR 262
+on:
+  push:
+    branches: [codex/262-inplace-upgrade-ci]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run in-place upgrade fixtures twice under race
+        run: bash tools/262-inplace-upgrade/run.sh
+      - name: Preserve actual results, including any failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr262-inplace-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
+          path: upgrade-evidence
+          if-no-files-found: error
+          retention-days: 14

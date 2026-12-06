@@ -1,0 +1,190 @@
+//go:build integration
+
+package main
+
+// Reuse the real-process fixture credited to Ahmed Elnashar in
+// unrecorded_copy_xprocess_integration_test.go. Only the harness/vendor are fake.
+// The old package creates the record and copy. No patched process touches
+// either until both old processes have stopped.
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/staysup/agentbus/event"
+	"github.com/staysup/agentbus/queue"
+)
+
+func upgradeEvidence(t *testing.T, phase string, value any) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"phase": phase, "value": value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("UPGRADE_EVIDENCE %s", raw)
+}
+
+func upgradeFiles(s *unrecordedCopy, root string) map[string]string {
+	return map[string]string{
+		"a.txt": s.file(root, "a.txt"), "b.txt": s.file(root, "b.txt"),
+		"c.txt": s.file(root, "c.txt"), "inner": s.file(root, "inner"),
+	}
+}
+
+func assertUpgradeFiles(t *testing.T, files map[string]string, b, c string) {
+	t.Helper()
+	if files["a.txt"] != "ours\n" || files["b.txt"] != b ||
+		files["c.txt"] != c || files["inner"] != "base inner\n" {
+		t.Fatalf("unexpected files: %+v; want b=%q c=%q", files, b, c)
+	}
+}
+
+func upgradeInPlace(s *unrecordedCopy, skew int) {
+	s.t.Helper()
+	candidate := os.Getenv("AGENTBUS_UPGRADE_BINARY")
+	if candidate == "" || os.Getenv("AGENTBUS_UNRECORDED_BINARY") == "" {
+		s.t.Fatal("both installed binaries are required")
+	}
+	oldVersion, err := exec.Command(s.x.bin, "version").CombinedOutput()
+	if err != nil || !strings.Contains(string(oldVersion), "agentbus 0.6.11 (commit f443e93c8f989b1d37082d973667706f7cccc8c2)") {
+		s.t.Fatalf("not the published source build: %v %s", err, oldVersion)
+	}
+	controlPID, runnerPID := s.server.cmd.Process.Pid, s.runner.cmd.Process.Pid
+	controlHome, runnerHome, copyPath, session, workspace := s.x.serverHome, s.runnerHome, s.copyDir(), s.session, s.workspace
+	before := upgradeFiles(s, copyPath)
+	upgradeEvidence(s.t, "before_upgrade", map[string]any{
+		"version": strings.TrimSpace(string(oldVersion)), "copy": before,
+		"folder": upgradeFiles(s, s.folder), "workspace": workspace, "session": session,
+		"control_home": controlHome, "runner_home": runnerHome, "copy_path": copyPath,
+		"control_pid": controlPID, "runner_pid": runnerPID,
+	})
+	s.runner.stop()
+	s.server.stop()
+	select {
+	case <-s.runner.done:
+	default:
+		s.t.Fatal("old runner remains alive")
+	}
+	select {
+	case <-s.server.done:
+	default:
+		s.t.Fatal("old control remains alive")
+	}
+	// Change only the executable. Keep the same data directories, copy,
+	// machine login, folder, workspace and session.
+	s.x.bin = candidate
+	version, err := exec.Command(candidate, "version").CombinedOutput()
+	if err != nil || !strings.Contains(string(version), "aa27d460e4df5bae60083fd1601a6f18fd409f26") {
+		s.t.Fatalf("wrong candidate: %v %s", err, version)
+	}
+	s.startServer(skew)
+	s.startRunner()
+	if s.x.serverHome != controlHome || s.runnerHome != runnerHome || s.copyDir() != copyPath ||
+		s.session != session || s.workspace != workspace ||
+		s.server.cmd.Process.Pid == controlPID || s.runner.cmd.Process.Pid == runnerPID {
+		s.t.Fatal("upgrade did not reuse the same data with new processes")
+	}
+	upgradeEvidence(s.t, "after_upgrade", map[string]any{
+		"version": strings.TrimSpace(string(version)), "copy": upgradeFiles(s, s.copyDir()),
+		"folder": upgradeFiles(s, s.folder), "workspace": s.workspace, "session": s.session,
+		"control_home": s.x.serverHome, "runner_home": s.runnerHome, "copy_path": s.copyDir(),
+		"control_pid": s.server.cmd.Process.Pid, "runner_pid": s.runner.cmd.Process.Pid,
+		"old_processes_stopped": true, "clock_skew_ms": skew,
+	})
+}
+
+func TestInPlace262RecoveryAfterEarlierApply(t *testing.T) {
+	inPlace262Recovery(t, true)
+}
+
+func TestInPlace262RecoveryApplyAfterFailedSave(t *testing.T) {
+	inPlace262Recovery(t, false)
+}
+
+func inPlace262Recovery(t *testing.T, applyBeforeFailure bool) {
+	s := newUnrecordedCopy(t, true)
+	first := s.turn("t1", "finished")
+	var applied event.Event
+	if applyBeforeFailure {
+		applied = s.apply(first)
+	}
+	second := s.turn("t2", "failed")
+	if !applyBeforeFailure {
+		applied = s.apply(first)
+	}
+	assertUpgradeFiles(t, upgradeFiles(s, s.copyDir()), "t2 work\n", "<absent>")
+	assertUpgradeFiles(t, upgradeFiles(s, s.folder), "<absent>", "<absent>")
+	upgradeEvidence(t, "source_sequence", map[string]any{
+		"first_turn": first, "failed_turn": second, "apply": applied.ID,
+		"applied_before_failure": applyBeforeFailure,
+	})
+	upgradeInPlace(s, 120000) // Exercise eligible cleanup without a wall-clock sleep.
+	decision := s.putAway(applied)
+	want := queue.KeptUnapplied
+	if applyBeforeFailure {
+		want = queue.KeptUsed
+	}
+	upgradeEvidence(t, "cleanup", decision)
+	if decision.Kind != event.WorkspaceKept || decision.PutAway.Kept != want || s.closed() {
+		t.Fatalf("upgrade cleanup did not keep the old copy for %q: %+v", want, decision)
+	}
+	assertUpgradeFiles(t, upgradeFiles(s, s.copyDir()), "t2 work\n", "<absent>")
+	upgradeEvidence(t, "copy_after_cleanup", upgradeFiles(s, s.copyDir()))
+	s.makeReadable() // Permission repair only; never rewrite b.txt.
+	third := s.turn("t3", "finished")
+	s.apply(third)
+	files := upgradeFiles(s, s.folder)
+	upgradeEvidence(t, "folder_after_recovery", files)
+	assertUpgradeFiles(t, files, "t2 work\n", "t3\n")
+}
+
+func TestInPlace262Discard(t *testing.T) {
+	s := newUnrecordedCopy(t, false)
+	first := s.turn("t1", "finished")
+	s.apply(first)
+	second := s.turn("t2", "failed")
+	upgradeInPlace(s, 0)
+	assertUpgradeFiles(t, upgradeFiles(s, s.copyDir()), "t2 work\n", "<absent>")
+	code, raw := s.x.post("/api/v0/workspaces/"+s.workspace+"/discard", nil)
+	upgradeEvidence(t, "discard_response", map[string]any{"status": code, "body": json.RawMessage(raw)})
+	if code != http.StatusAccepted {
+		t.Fatalf("old failed work must require real Discard: %d %s", code, raw)
+	}
+	e := awaitAction(t, s.x.get, s.workspace, code, raw)
+	upgradeEvidence(t, "discard_outcome", e)
+	if e.Kind != event.WorkspaceDiscarded || e.Discarded == nil || !slices.Contains(e.Discarded.DroppedTurns, second) {
+		t.Fatalf("Discard did not reset and name the old failed turn: %+v", e)
+	}
+	assertUpgradeFiles(t, upgradeFiles(s, s.copyDir()), "<absent>", "<absent>")
+	upgradeEvidence(t, "copy_after_discard", upgradeFiles(s, s.copyDir()))
+	s.restart(0)
+	s.makeReadable()
+	third := s.turn("t3", "finished")
+	s.apply(third)
+	files := upgradeFiles(s, s.folder)
+	upgradeEvidence(t, "folder_after_discard_restart_apply", files)
+	assertUpgradeFiles(t, files, "<absent>", "t3\n")
+}
+
+func TestInPlace262CleanCopy(t *testing.T) {
+	s := newUnrecordedCopy(t, true)
+	first := s.turn("t1", "finished")
+	applied := s.apply(first)
+	upgradeInPlace(s, 120000)
+	e := s.putAway(applied)
+	upgradeEvidence(t, "cleanup", e)
+	if e.Kind != event.WorkspaceClosed || !s.closed() {
+		t.Fatalf("clean applied copy was not put away after upgrade: %+v", e)
+	}
+	if _, err := os.Stat(s.copyDir()); !os.IsNotExist(err) {
+		t.Fatalf("closed clean copy remains: %v", err)
+	}
+	files := upgradeFiles(s, s.folder)
+	upgradeEvidence(t, "clean_folder", files)
+	assertUpgradeFiles(t, files, "<absent>", "<absent>")
+}
