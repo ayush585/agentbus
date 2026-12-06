@@ -1,0 +1,65 @@
+name: Compare queued Copy API checks with main
+on:
+  push:
+    branches: [codex/queued-copy-machine-api-check-ci]
+permissions:
+  contents: read
+jobs:
+  api:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [base, candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+      - name: Prepare the pinned base or exact candidate
+        shell: bash
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          set -euo pipefail
+          mkdir -p api-check-evidence
+          (cd tools/queued-copy-machine; sha256sum -c SHA256SUMS)
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/queued-core" f443e93c8f989b1d37082d973667706f7cccc8c2
+          if [ "$BUILD" = candidate ]; then
+            git -C "$RUNNER_TEMP/queued-core" apply --index "$PWD/tools/queued-copy-machine/core.patch"
+            test "$(git -C "$RUNNER_TEMP/queued-core" write-tree)" = "$(cat tools/queued-copy-machine/core-tree.txt)"
+          else
+            test "$(git -C "$RUNNER_TEMP/queued-core" write-tree)" = "$(git rev-parse 'f443e93c8f989b1d37082d973667706f7cccc8c2^{tree}')"
+          fi
+          git -C "$RUNNER_TEMP/queued-core" write-tree | tee api-check-evidence/core-before.tree
+          git -C "$RUNNER_TEMP/queued-core" diff --exit-code
+          git -C "$RUNNER_TEMP/queued-core" diff --cached --check
+          go env GOVERSION GOOS GOARCH CGO_ENABLED | tee api-check-evidence/go-env.txt
+      - name: Run every API test with the gate tags and race detector
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOTOOLCHAIN=local
+          set +e
+          (cd "$RUNNER_TEMP/queued-core"; go test -race -tags integration -timeout 8m -count=1 -v ./api) 2>&1 | tee api-check-evidence/api-test.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > api-check-evidence/test-exit.txt
+          test "${statuses[1]}" = 0
+          git -C "$RUNNER_TEMP/queued-core" diff --exit-code
+          git -C "$RUNNER_TEMP/queued-core" write-tree > api-check-evidence/core-after.tree
+          cmp api-check-evidence/core-before.tree api-check-evidence/core-after.tree
+          exit "${statuses[0]}"
+      - name: Preserve the API comparison output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: queued-copy-api-${{ matrix.build }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: api-check-evidence
+          if-no-files-found: error
+          retention-days: 14
