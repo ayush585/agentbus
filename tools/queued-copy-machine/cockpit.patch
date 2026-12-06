@@ -1,0 +1,438 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 5acb074..68666f3 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -399,7 +399,7 @@ export const App: React.FC<AppProps> = ({ dataSource: propDataSource, sourceLabe
+     }
+   }, [dataSource, shownId, queuedIds, queueView]);
+   const queuedRows: QueuedRow[] | undefined = queueView
+-    ? queuedAsked.map((t) => ({ id: t.id, key: t.idempotency_key, agent: t.agent_id ?? t.agent, ahead: t.ahead, prompt: queuedTexts[t.id], byOthers: !!t.origin }))
++    ? queuedAsked.map((t) => ({ id: t.id, key: t.idempotency_key, agent: t.agent_id ?? t.agent, ahead: t.ahead, waiting_for: t.waiting_for, prompt: queuedTexts[t.id], byOthers: !!t.origin }))
+     : undefined;
+   const loading = allSessions === null;
+   // A session's title, from the sessions the cockpit holds (GET /sessions).
+diff --git a/src/__tests__/queuedCopyMachine.test.tsx b/src/__tests__/queuedCopyMachine.test.tsx
+new file mode 100644
+index 0000000..a0b2e38
+--- /dev/null
++++ b/src/__tests__/queuedCopyMachine.test.tsx
+@@ -0,0 +1,148 @@
++// @vitest-environment jsdom
++// The API names the offline machine holding a queued turn's copy. Every
++// waiting view uses that fact, and forgets it when the API no longer says it.
++import { act } from 'react';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import { App } from '../App';
++import { ConvoColumn, Pending, QUEUED_POLL_MS, QueuedRow } from '../components/ConvoColumn';
++import { askedDoing, askedLine, askedWork } from '../data/askedWork';
++import { ApiTurn, QueueSource, waitingForText } from '../data/jobs';
++import { LiveDataSource } from '../data/LiveDataSource';
++import { createEmptyUsage } from '../data/turns';
++import { SavedAgent, SessionDetail, TurnWaitingFor } from '../types';
++import { ev, liveReplay, MachinesView, render, shownSession, unmountAll } from './helpers';
++
++const blocker: TurnWaitingFor = { reason: 'copy_machine_offline', machine: 'con_a', runner: 'r_a', name: 'Machine A' };
++const message = 'Waiting for Machine A — this machine holds the workspace copy. Bring it online to continue.';
++const agents: SavedAgent[] = [{ id: 'claude', name: 'Claude Code', harness: 'claude', access: 'subscription' }];
++const session = { id: 'p', title: 'p', agent: 'claude', turns: 0, turnsList: [], usage: createEmptyUsage(), resumable: true } as unknown as SessionDetail;
++const turn = (extra: Partial<ApiTurn> = {}): ApiTurn => ({ id: 'Tq', session: 'p', agent: 'claude', agent_id: 'claude', folder: '/w', state: 'queued', ...extra });
++const column = (queued: QueuedRow[], pending: Pending[] = []) => (
++  <ConvoColumn session={session} selectedTurn={null} onSelectTurn={() => {}} agents={agents} queuedTurns={queued} pending={pending} onPending={() => {}} />
++);
++const status = (c: HTMLElement) => c.querySelector('.tb.pending.queued .tb-state')?.textContent;
++
++afterEach(() => {
++  unmountAll();
++  vi.useRealTimers();
++  vi.unstubAllGlobals();
++});
++
++async function waitFor(check: () => boolean) {
++  for (let i = 0; i < 100; i++) {
++    if (check()) return;
++    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
++  }
++  throw new Error('queued copy-machine view did not update');
++}
++
++describe('the machine holding a queued copy', () => {
++  it('does not invent a reason on an older service or for an unknown blocker', async () => {
++    expect(waitingForText()).toBeUndefined();
++    expect(waitingForText({ ...blocker, reason: 'future_reason' })).toBeUndefined();
++    expect(waitingForText({ ...blocker, name: '' })).toContain('Waiting for con_a');
++    const r = await render(column([{ id: 'Tq', prompt: 'continue', waiting_for: { ...blocker, reason: 'future_reason' } }]));
++    expect(status(r.container)).toBe('queued · waiting for a runner');
++  });
++
++  it('shows persisted work after a reload, then clears the same turn when the list says running', async () => {
++    const lr = liveReplay([
++      ev({ session: 'p', kind: 'session.registered', agent: 'claude', folder: '/w' }),
++      ev({ session: 'p', kind: 'turn.started', turn: 'T1', text: 'first', agent: 'claude', agent_id: 'claude', folder: '/w' }),
++      ev({ session: 'p', kind: 'run.ended', turn: 'T1' }),
++    ], { listAgents: async () => agents, getTurnText: async () => ({ prompt: 'continue the copy' }) });
++    let rows = [turn({ waiting_for: blocker })];
++    const queue: QueueSource = { address: 'http://cockpit.test', pollMs: 10, listTurns: async () => rows, stop: async () => {} };
++    const r = await render(<App dataSource={lr.source} queue={queue} />);
++    await waitFor(() => shownSession(r.container) === 'p' && status(r.container) === message);
++    expect(r.container.querySelector('.tb.pending.queued .bubble')?.textContent).toBe('continue the copy');
++    // It can clear while still queued, for example while a returned runner
++    // is busy. The browser must not retain the earlier offline diagnosis.
++    rows = [turn()];
++    await waitFor(() => status(r.container) === 'queued · waiting for a runner');
++    rows = [turn({ waiting_for: blocker })];
++    await waitFor(() => status(r.container) === message);
++    rows = [turn({ state: 'running', started_seq: 12 })];
++    await act(async () => { lr.push(ev({ session: 'p', kind: 'turn.started', turn: 'Tq', text: 'continue the copy', agent: 'claude', agent_id: 'claude' })); });
++    await waitFor(() => r.container.querySelector('.tb.pending.queued') === null);
++    expect(r.container.textContent).not.toContain(message);
++  });
++
++  it('reconciles a local message and a lost POST response with the latest queue reason', async () => {
++    const mine: Pending = { key: 'key', prompt: 'continue', turnsAtSend: 0, state: 'queued', turn: 'Tq', waiting_for: blocker };
++    const r = await render(column([{ id: 'Tq', prompt: 'continue', waiting_for: blocker }], [mine]));
++    expect(r.container.querySelectorAll('.tb.pending')).toHaveLength(1);
++    expect(status(r.container)).toBe(message);
++    await act(async () => { r.root.render(column([{ id: 'Tq', prompt: 'continue' }], [mine])); });
++    expect(status(r.container)).toBe('queued · waiting for a runner');
++    const lost: Pending = { key: 'key', prompt: 'continue', turnsAtSend: 0, state: 'failed', error: 'response lost' };
++    await act(async () => { r.root.render(column([{ id: 'Tq', key: 'key', waiting_for: blocker }], [lost])); });
++    expect(r.container.querySelectorAll('.tb.pending')).toHaveLength(1);
++    expect(status(r.container)).toBe(message);
++    expect(r.container.textContent).not.toContain('response lost');
++  });
++
++  it('keeps POST and detail diagnostics and drops the detail blocker when the same turn starts', async () => {
++    let state = 'queued';
++    vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => new Response(JSON.stringify(
++      init?.method === 'POST'
++        ? { session: 'p', turn: 'Tq', state, waiting_for: blocker }
++        : { turn: turn({ state: state as ApiTurn['state'], waiting_for: blocker }) }
++    ), { status: 200, headers: { 'Content-Type': 'application/json' } }));
++    const source = new LiveDataSource({ baseUrl: 'http://cockpit.test' });
++    expect((await source.sendMessage('p', { prompt: 'continue', agent: 'claude' })).waiting_for).toEqual(blocker);
++    expect((await source.queuedTurn('p', 'Tq')).waiting_for).toEqual(blocker);
++    state = 'running';
++    expect((await source.queuedTurn('p', 'Tq')).waiting_for).toBeUndefined();
++    state = 'finished';
++    expect((await source.queuedTurn('p', 'Tq')).waiting_for).toBeUndefined();
++  });
++
++  it('shows a POST diagnostic immediately and clears it from detail polling without a queue list', async () => {
++    vi.useFakeTimers();
++    let waiting: TurnWaitingFor | undefined = blocker;
++    const r = await render(
++      <ConvoColumn session={session} selectedTurn={null} onSelectTurn={() => {}} agents={agents} resumable
++        onSend={async () => ({ session: 'p', turn: 'Tq', state: 'queued', waiting_for: blocker })}
++        queuedTurn={async () => ({ ended: false, failed: false, waiting_for: waiting })} />
++    );
++    const box = r.container.querySelector('#c-reply textarea')!;
++    await act(async () => {
++      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, 'continue');
++      box.dispatchEvent(new Event('input', { bubbles: true }));
++    });
++    await act(async () => { r.container.querySelector('#c-reply form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
++    expect(status(r.container)).toBe(message);
++    waiting = undefined;
++    await act(async () => { await vi.advanceTimersByTimeAsync(QUEUED_POLL_MS); });
++    expect(r.container.textContent).not.toContain(message);
++  });
++
++  it('shows the reason in Waiting on, including expanded queued turns, and clears it on running', async () => {
++    let rows = [turn({ session: 'child', waiting_for: blocker }), turn({ id: 'Tq2', session: 'child', ahead: 1, waiting_for: blocker })];
++    const ons = [{ id: 'on', event: 'turn.completed', session: 'p', filter: { session: 'child' } }];
++    const work = () => askedWork([], 'p', (s) => rows.filter((t) => t.session === s), ons, (id) => rows.find((t) => t.id === id));
++    expect(askedLine(work()[0], 'Claude', false, false, 0)).toBe(message);
++    expect(askedDoing(work()[0], false, false, 0)).toBe(message);
++    const view = () => <ConvoColumn session={session} selectedTurn={null} onSelectTurn={() => {}} asked={work()} />;
++    const r = await render(view());
++    expect(r.container.querySelector('.asked-line')?.textContent).toBe(message);
++    await act(async () => { (r.container.querySelector('.m-asked') as HTMLElement).click(); });
++    expect(r.container.querySelector('.wait-group')?.textContent?.split(message).length).toBeGreaterThan(2);
++    // Even a stale extra field must not label a running turn as offline.
++    rows = [turn({ session: 'child', state: 'running', waiting_for: blocker })];
++    await act(async () => { r.root.render(view()); });
++    expect(r.container.textContent).not.toContain(message);
++    expect(r.container.querySelector('.asked-line')?.textContent).toBe('working');
++  });
++
++  it('shows the copy holder in the Machines queue and removes it when that same turn runs', async () => {
++    const view = (t: ApiTurn) => <MachinesView runners={[]} error={null} queue={{ turns: [t], error: null }} />;
++    const r = await render(view(turn({ waiting_for: blocker, prompt: 'PRIVATE PROMPT' })));
++    expect(r.container.querySelector('[aria-label="Waiting"] [data-turn="Tq"]')?.textContent).toContain(message);
++    expect(r.container.textContent).not.toContain('PRIVATE PROMPT');
++    await act(async () => { r.root.render(view(turn({ state: 'running', waiting_for: blocker }))); });
++    expect(r.container.querySelector('[aria-label="Running"] [data-turn="Tq"]')).not.toBeNull();
++    expect(r.container.textContent).not.toContain(message);
++  });
++});
+diff --git a/src/components/ConvoColumn.tsx b/src/components/ConvoColumn.tsx
+index 5d331b1..224eacf 100644
+--- a/src/components/ConvoColumn.tsx
++++ b/src/components/ConvoColumn.tsx
+@@ -3,7 +3,7 @@ import { ArrowDown } from 'lucide-react';
+ import { formatElapsed, liveStatus, LiveTurn, RUNNER_WAIT_MS, steadyNow } from '../data/liveStatus';
+ import { harnessName, neverStarted, turnNotes } from '../data/turns';
+ import { programOf } from '../data/program';
+-import { Level, modeOf, QueuedTurn, SavedAgent, SessionDetail, SessionEventsOptions, ShellRun, Started, Turn, TurnDetail, Answer } from '../types';
++import { Level, modeOf, QueuedTurn, SavedAgent, SessionDetail, SessionEventsOptions, ShellRun, Started, Turn, TurnDetail, Answer, TurnWaitingFor } from '../types';
+ import { useNow } from '../utils/useNow';
+ import { Markdown } from './Markdown';
+ import { formatCost, formatTokens, stateLabel, turnStateClass } from '../utils/format';
+@@ -15,7 +15,7 @@ import { bangLine, commandEnded, turnCommand } from '../data/commands';
+ import { PencilIcon, TitleEdit } from './TitleEdit';
+ import { ChevIcon, DownIcon, SessionStatus } from './Icons';
+ import { CommandLine } from './CommandLine';
+-import { ApiCommand } from '../data/jobs';
++import { ApiCommand, waitingForText } from '../data/jobs';
+ import { ShellEntry } from './ShellEntry';
+ import { Button, Select } from './Controls';
+ import { Notice } from './Notice';
+@@ -288,6 +288,7 @@ export interface Pending {
+   turnsAtSend: number;
+   state: 'sending' | 'queued' | 'accepted' | 'failed';
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   // When the service answered queued, on the steady local clock (steadyNow).
+   queuedAt?: number;
+   // The turn's id, once the service answered.
+@@ -364,6 +365,7 @@ export interface QueuedRow {
+   key?: string;
+   agent?: string;
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   prompt?: string;
+   // Asked by AgentBus (a delivered result) or another agent, not the person:
+   // it shows in the queue, and the person may not edit or cancel it.
+@@ -657,6 +659,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+       turnsAtSend: session.turnsList.length,
+       state: 'queued',
+       ahead: q.ahead,
++      waiting_for: q.waiting_for,
+       turn: q.id,
+       agent: q.agent,
+       fromRecord: true,
+@@ -666,6 +669,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+     });
+   }
+   const aheadOf = new Map((queuedTurns ?? []).map((q) => [q.id, q.ahead]));
++  const waitingOf = new Map((queuedTurns ?? []).map((q) => [q.id, q.waiting_for]));
+   // A message the browser marked failed (the service took it but its answer
+   // did not come back) that the record lists as queued by its key is that
+   // queued turn: it shows as queued, with the turn's id and place in line,
+@@ -677,8 +681,8 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+   // does not list yet (just sent, or failed) goes at the end.
+   const asOwn = (p: Pending): Pending => {
+     const q = p.state === 'failed' && !p.turn ? queuedByKey.get(p.key) : undefined;
+-    if (q && !session.turnsList.some((t) => t.id === q.id)) return { ...p, state: 'queued', turn: q.id, ahead: q.ahead, error: undefined, queuedAt: undefined };
+-    return p.state === 'queued' && p.turn && aheadOf.has(p.turn) ? { ...p, ahead: aheadOf.get(p.turn) } : p;
++    if (q && !session.turnsList.some((t) => t.id === q.id)) return { ...p, state: 'queued', turn: q.id, ahead: q.ahead, waiting_for: q.waiting_for, error: undefined, queuedAt: undefined };
++    return p.state === 'queued' && p.turn && aheadOf.has(p.turn) ? { ...p, ahead: aheadOf.get(p.turn), waiting_for: waitingOf.get(p.turn) } : p;
+   };
+   const ownByTurn = new Map<string, Pending>();
+   for (const p of pending) {
+@@ -877,7 +881,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+     const set = (patch: Partial<Pending>) => setPending((list) => list.map((x) => (x.key === p.key ? { ...x, ...patch } : x)));
+     try {
+       const started = await onSend!(line ?? p.prompt, p.agent, p.key);
+-      if (started && started.state === 'queued') set({ state: 'queued', ahead: started.ahead, turn: started.turn, queuedAt: steadyNow() });
++      if (started && started.state === 'queued') set({ state: 'queued', ahead: started.ahead, waiting_for: started.waiting_for, turn: started.turn, queuedAt: steadyNow() });
+       else set({ state: 'accepted', turn: started ? started.turn : undefined });
+     } catch (err) {
+       set({ state: 'failed', error: refusalText((err as Error).message, p.agent, nextName) });
+@@ -939,6 +943,8 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+           if (!active) return;
+           if (st.ended && st.failed)
+             setPending((list) => list.map((x) => (x.turn === turn && x.state === 'queued' ? { ...x, state: 'failed', error: st.why } : x)));
++          else
++            setPending((list) => list.map((x) => (x.turn === turn && x.state === 'queued' ? { ...x, waiting_for: st.waiting_for } : x)));
+         } catch {
+           // A read that fails is tried again on the next tick.
+         }
+@@ -1018,11 +1024,11 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+             {p.state === 'sending'
+               ? STATE.sending
+               : p.state === 'queued'
+-                ? p.ahead
++                ? waitingForText(p.waiting_for) ?? (p.ahead
+                   ? `${STATE.queued} · runs after ${p.ahead === 1 ? 'the running turn' : `${p.ahead} turns`}`
+                   : p.queuedAt !== undefined && steadyNow() - p.queuedAt < RUNNER_WAIT_MS
+                     ? `${STATE.waiting} for ${p.agent === SHELL_HARNESS ? 'the command' : 'the agent'}`
+-                    : `${STATE.queued} · waiting for a runner`
++                    : `${STATE.queued} · waiting for a runner`)
+                 : `${STATE.waiting} for ${p.agent === SHELL_HARNESS ? 'the command' : 'the agent'}`}
+           </span>
+           {p.state === 'queued' && p.turn && onCancelQueued && !p.byOthers && (
+@@ -1463,7 +1469,7 @@ export const ConvoColumn: React.FC<ConvoColumnProps> = ({
+               const turnLine = (t: AskedWork) =>
+                 t.state === 'running'
+                   ? `running${t.sinceMs !== undefined ? ` · ${formatElapsed(now - t.sinceMs)}` : ''}`
+-                  : `queued · ${t.ahead ? `runs after ${t.ahead === 1 ? 'the running turn' : `${t.ahead} turns`}` : 'waiting to start'}`;
++                  : waitingForText(t.waiting_for) ?? `queued · ${t.ahead ? `runs after ${t.ahead === 1 ? 'the running turn' : `${t.ahead} turns`}` : 'waiting to start'}`;
+               return (
+                 <div key={g.id} className="wait-group" data-session={g.id}>
+                   <div className="wait-row" data-type="agent" data-state={w.state}>
+diff --git a/src/components/MachinesTab.tsx b/src/components/MachinesTab.tsx
+index 834529b..8cfea57 100644
+--- a/src/components/MachinesTab.tsx
++++ b/src/components/MachinesTab.tsx
+@@ -1,6 +1,6 @@
+ import { CommandsTable } from './CommandLine';
+ import { commandEnded } from '../data/commands';
+-import { ApiCommand, ApiTurn } from '../data/jobs';
++import { ApiCommand, ApiTurn, waitingForText } from '../data/jobs';
+ import type { WorkspaceOutcome } from '../data/outcome';
+ import React, { useEffect, useState } from 'react';
+ import { CloseState, PendingMachine, RunnerHarness, RunnerInfo, WorkspaceRow } from '../types';
+@@ -637,7 +637,7 @@ const Queue: React.FC<{ queue?: { turns: ApiTurn[]; error: string | null; titleO
+               <tr key={t.id} data-turn={t.id}>
+                 <td>{what(t)}</td>
+                 <td className="dim">
+-                  {t.ahead ? `${plural(t.ahead, 'earlier turn')} of its session` : 'for a free runner'}
++                  {waitingForText(t.waiting_for) ?? (t.ahead ? `${plural(t.ahead, 'earlier turn')} of its session` : 'for a free runner')}
+                 </td>
+                 <td className="t">{formatAgo(t.asked) || '—'}</td>
+               </tr>
+diff --git a/src/data/LiveDataSource.ts b/src/data/LiveDataSource.ts
+index 55fbe1a..21d74a1 100644
+--- a/src/data/LiveDataSource.ts
++++ b/src/data/LiveDataSource.ts
+@@ -373,7 +373,7 @@ export class LiveDataSource implements DataSource {
+     const started = !!t.started_seq;
+     const failed = ended && !started && t.state !== 'finished';
+     const why = t.error || (t.state === 'stopped' ? 'stopped before it started' : `the turn ${t.state}`);
+-    return { ended, failed, why: failed ? why : undefined };
++    return { ended, failed, why: failed ? why : undefined, waiting_for: t.state === 'queued' ? t.waiting_for : undefined };
+   }
+ 
+   // GET /api/v0/turns/<id>?session=<id>: the whole prompt and reply of one
+diff --git a/src/data/askedWork.ts b/src/data/askedWork.ts
+index 7c428b7..19a121a 100644
+--- a/src/data/askedWork.ts
++++ b/src/data/askedWork.ts
+@@ -4,8 +4,8 @@
+ // the turn list (GET /api/v0/turns, read every few seconds), which carries a
+ // queued turn before any event of it is recorded. Nothing new is asked of the
+ // service.
+-import { CockpitEvent, SessionSummary } from '../types';
+-import { ApiOn, ApiTurn } from './jobs';
++import { CockpitEvent, SessionSummary, TurnWaitingFor } from '../types';
++import { ApiOn, ApiTurn, waitingForText } from './jobs';
+ import { pairToolCalls } from './turns';
+ import { formatElapsed, RUNNER_WAIT_MS, steadyNow } from './liveStatus';
+ 
+@@ -33,6 +33,7 @@ export interface AskedWork {
+   // the asked session's turns are before it, and behind the one directly
+   // before it (its number and state) when the turn list has it.
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   behind?: { turn: string; number?: number; state: string };
+   // The turn's place in its session's queue (the turn list's own order), its
+   // number, and whether AgentBus delivered it (a result) rather than a person
+@@ -54,10 +55,10 @@ export function blockerOf(t: ApiTurn, turns: ApiTurn[]): AskedWork['behind'] {
+ }
+ 
+ // Why a queued turn waits, from its fields and its session's turns.
+-function waitOf(t: ApiTurn | undefined, turns: ApiTurn[]): Pick<AskedWork, 'ahead' | 'behind'> {
++function waitOf(t: ApiTurn | undefined, turns: ApiTurn[]): Pick<AskedWork, 'ahead' | 'behind' | 'waiting_for'> {
+   if (!t || t.state !== 'queued') return {};
+   const ahead = typeof t.ahead === 'number' && t.ahead > 0 ? t.ahead : undefined;
+-  return ahead ? { ahead, behind: blockerOf(t, turns) } : {};
++  return { waiting_for: t.waiting_for, ...(ahead ? { ahead, behind: blockerOf(t, turns) } : {}) };
+ }
+ 
+ // The work `session` waits on that is queued or running, oldest first.
+@@ -192,6 +193,8 @@ export function queuedWaitMs(id: string, at = steadyNow()): number {
+ // waiting for a runner". With no waitedMs it names the runner at once.
+ export function askedLine(w: AskedWork, name: string, review: boolean, askerRunning: boolean, now: number, waitedMs?: number): string {
+   if (w.state === 'queued') {
++    const waiting = waitingForText(w.waiting_for);
++    if (waiting) return waiting;
+     if (askerRunning) return `${name}${review ? ' review' : ''} queued · starts when this turn ends`;
+     // Behind its own session's earlier turns: says which, from the turn list.
+     if (w.ahead) {
+@@ -243,6 +246,8 @@ export function askedDoing(w: AskedWork, review: boolean, askerRunning: boolean,
+     return w.sinceMs !== undefined ? `${what} ${formatElapsed(now - w.sinceMs)}` : what;
+   }
+   const q = review ? 'review queued' : 'queued';
++  const waiting = waitingForText(w.waiting_for);
++  if (waiting) return waiting;
+   if (askerRunning) return `${q} · starts when this turn ends`;
+   if (w.ahead) {
+     const b = w.behind;
+diff --git a/src/data/jobs.ts b/src/data/jobs.ts
+index 09f5237..f434cee 100644
+--- a/src/data/jobs.ts
++++ b/src/data/jobs.ts
+@@ -5,7 +5,7 @@ import { STATE } from '../words';
+ // stopped. agentbus's OpenAPI description (/api/v0/openapi.json) is the
+ // contract.
+ 
+-import { Usage } from '../types';
++import { TurnWaitingFor, Usage } from '../types';
+ import type { ApiOrigin } from './turns';
+ 
+ export type QueueState = 'queued' | 'running' | 'finished' | 'failed' | 'stopped';
+@@ -42,6 +42,7 @@ export interface ApiTurn {
+   state: QueueState;
+   // For a queued turn: how many of its session's turns are before it.
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   stopped?: boolean;
+   // True when a Discard dropped this turn's file changes, from the record.
+   discarded?: boolean;
+@@ -64,6 +65,7 @@ export interface QueueStarted {
+   turn: string;
+   state: 'running' | 'queued';
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   existing?: boolean;
+   base_url?: string;
+ }
+@@ -132,6 +134,12 @@ export interface ApiCommand {
+ 
+ export const ENDED: ReadonlySet<QueueState> = new Set(['finished', 'failed', 'stopped']);
+ 
++// Only explain blockers the API names; do not infer one from the runner list.
++export function waitingForText(waiting?: TurnWaitingFor): string | undefined {
++  if (waiting?.reason !== 'copy_machine_offline') return undefined;
++  return `Waiting for ${waiting.name || waiting.machine} — this machine holds the workspace copy. Bring it online to continue.`;
++}
++
+ export function ended(t: { state: string }): boolean {
+   return ENDED.has(t.state as QueueState);
+ }
+diff --git a/src/types.ts b/src/types.ts
+index 72d6e0a..062561d 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -624,6 +624,14 @@ export interface TurnChangesPage {
+   next_before: number | null;
+ }
+ 
++// A queued turn's current blocker, supplied by the API. Older services omit it.
++export interface TurnWaitingFor {
++  reason: string;
++  machine: string;
++  runner: string;
++  name: string;
++}
++
+ // The reply to POST /api/v0/turns: the session, and the turn it started.
+ // Every event of that turn carries the turn id.
+ export interface Started {
+@@ -634,6 +642,7 @@ export interface Started {
+   // says how many), or for a runner.
+   state: 'running' | 'queued';
+   ahead?: number;
++  waiting_for?: TurnWaitingFor;
+   // The idempotency key had made this turn already.
+   existing?: boolean;
+   base_url?: string;
+@@ -645,6 +654,7 @@ export interface QueuedTurn {
+   ended: boolean;
+   failed: boolean;
+   why?: string;
++  waiting_for?: TurnWaitingFor;
+ }
+ 
+ // GET /api/v0/turns/<turn>/calls/<exchange>: what one model call sent, split into

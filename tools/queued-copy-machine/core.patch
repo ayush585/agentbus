@@ -1,0 +1,971 @@
+diff --git a/api/routes.go b/api/routes.go
+index 2be1f98..013537a 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -194,6 +194,7 @@ var routes = slices.Concat([]route{
+ 			"the machine is picked, and the folder typed or named, when the workspace is made.\n\n" +
+ 			"The reply comes at once, once the turn is recorded; it never waits for a runner. It answers 202 with state queued, even when a runner takes the turn at once: " +
+ 			"the turn runs once no turn runs in its workspace (one copy runs one turn at a time) and its session's earlier turns have ended, and GET /api/v0/turns/{id} follows it. A retry of a turn already running answers running; one of a turn that has ended answers how it ended.\n\n" +
++			"waiting_for names the machine holding the workspace's open copy when that machine is offline. It is read again for an idempotent retry and on GET /api/v0/turns and /api/v0/turns/{id}; it disappears when the machine is online or the turn starts or ends. It describes an observed obstacle, not every reason a turn may wait.\n\n" +
+ 			"A turn the main token sends is the person's: it is not counted against any limit, and it goes ahead of delegated turns of its workspace that have not started, since those hold no copy yet. No job passes a discard, update or close of the workspace. A turn a turn token sends is delegated work: " +
+ 			"one machine runs at most its turns at once of those at once (capacity in GET /api/v0/runners, which says how many are busy and waiting; by default what its runner reports), and the rest wait, oldest first.\n\n" +
+ 			"A session whose turn runs, or has turns waiting, is never refused: the new turn queues behind them and runs next, in order, " +
+@@ -228,6 +229,7 @@ var routes = slices.Concat([]route{
+ 		tag:     "Turns",
+ 		summary: "List turns",
+ 		doc: "The turns, newest first, and the seq they were computed at.\n\n" +
++			"A queued turn's waiting_for names the machine holding its open copy when that machine is offline. Another idle machine cannot take that copy's turn. The field is read from current control records, disappears once the machine is online or the turn starts or ends, and is not a complete list of scheduling obstacles.\n\n" +
+ 			"The first page starts with the turns still queued, then the turns that started, newest first. " +
+ 			"A turn that ended before it started, such as one stopped while queued, is listed among them where it was asked for, on one page only. " +
+ 			"Page older turns with before set to the next_before of the page before. Stream from the list's store and seq to follow new events.",
+@@ -245,6 +247,7 @@ var routes = slices.Concat([]route{
+ 		tag:     "Turns",
+ 		summary: "Get a turn",
+ 		doc: "One turn, from the moment it is asked for: its state (queued, running, finished, failed or stopped), its agent, prompt and reply, and its cost. A review is a normal turn (the review_turn app): what it found is its reply.\n\n" +
++			"While queued, waiting_for names an offline machine holding its open copy, as on POST /api/v0/turns and the turn list. Bring that machine's runner online to let the same turn continue; no new turn is needed. A stale CLI report alone does not mean the machine is offline.\n\n" +
+ 			"A turn can answer more than once (Claude Code resumes after its own background command ends): replies holds every answer, oldest first, with its text and time, and reply is the text of the last. " +
+ 			"Poll it to wait for a turn to end, or stream from its store and seq.",
+ 		query:     []param{{name: "session", doc: turnSessionDoc}},
+diff --git a/api/runs.go b/api/runs.go
+index df28b5d..c0837c0 100644
+--- a/api/runs.go
++++ b/api/runs.go
+@@ -66,8 +66,9 @@ type Started struct {
+ 	BaseURL string `json:"base_url,omitempty" doc:"The address the agent uses, <service>/s/<session>/t/<turn>. Present only when this service runs the turn itself. Absent while queued, and since 0.6.7 on agentbus up too: every turn runs on a runner, and that runner serves its gateway (up's built-in runner is a process of its own)."`
+ 	// Existing marks the answer to a retry: the idempotency key had already
+ 	// made this turn.
+-	Existing bool `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
+-	Ahead    int  `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
++	Existing   bool      `json:"existing,omitempty" doc:"True when idempotency_key had already made this turn, so nothing new was made."`
++	Ahead      int       `json:"ahead,omitempty" doc:"With state queued: how many turns of the session, running or waiting, are before this one. Absent when the turn waits only for a runner."`
++	WaitingFor *TurnWait `json:"waiting_for,omitempty" doc:"An observed reason this queued turn cannot start, as on GET /api/v0/turns/{id}. A retry reads the current reason; absent when no copy machine is known to be offline or the turn has started or ended."`
+ }
+ 
+ // idempotencyKey is the shape of any idempotency_key a request sends. It
+@@ -243,20 +244,24 @@ func (a *API) run(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ // answerCreated answers the call that made the turn's job: queued, as it was
+-// recorded, as a new Apply, Discard and Close answer. The job is never read
++// recorded, as a new Apply, Discard and Close answer. Its state is never read
+ // back for it: the queue wakes the runners when it records the job, so by the
+ // time it is read back one may have started it, or even ended it, and the
+ // answer would say running for a turn the call had only queued. A turn queued
+ // behind its session's earlier turns says how many are ahead.
+ func (a *API) answerCreated(w http.ResponseWriter, j queue.Job) {
+ 	st := Started{Session: j.Session, Turn: j.Turn, State: queue.TurnQueued}
++	var err error
+ 	if j.Session != "" {
+-		var err error
+ 		if st.Ahead, err = a.turnsAhead(j.ID); err != nil {
+ 			a.internal(w)
+ 			return
+ 		}
+ 	}
++	if st.WaitingFor, err = a.waitingFor(j); err != nil {
++		a.internal(w)
++		return
++	}
+ 	writeJSON(w, http.StatusAccepted, st)
+ }
+ 
+@@ -354,6 +359,10 @@ func (a *API) answerStarted(w http.ResponseWriter, id string, existing bool) {
+ 			return
+ 		}
+ 	}
++	if st.WaitingFor, err = a.waitingFor(j); err != nil {
++		a.internal(w)
++		return
++	}
+ 	writeJSON(w, http.StatusAccepted, st)
+ }
+ 
+diff --git a/api/turnview.go b/api/turnview.go
+index 26bfaaf..6ae489f 100644
+--- a/api/turnview.go
++++ b/api/turnview.go
+@@ -28,10 +28,11 @@ type Turn struct {
+ 	Output string `json:"output,omitempty" doc:"Only on GET /api/v0/turns/{id}, for a turn with no model (agent shell) once it ended: the end of what its command line wrote to stdout and stderr together, at most 16 KiB, from its run.ended. output_bytes says how much it wrote in all. Absent on the turn list, and for any other turn."`
+ 	Reply  string `json:"reply,omitempty" doc:"Only on GET /api/v0/turns/{id}: the whole text of the reply to the turn's last model call, read from the record. Absent on the turn list, and absent here while that reply has not come, when it carried no text, or when the turn has no calls."`
+ 	// Replies are every answer the turn gave, oldest first (store.TurnAnswers).
+-	Replies []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
+-	Kind    string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
+-	Asked   *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
+-	Ahead   int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
++	Replies    []store.Answer `json:"replies,omitempty" doc:"Only on GET /api/v0/turns/{id}: every answer the turn gave, oldest first, each with its whole text and the time of its turn.completed. A turn can answer more than once, as when Claude Code resumes after its own background command ends; reply is the last answer's text once the turn has ended. Absent on the turn list, and absent here until the turn has answered."`
++	Kind       string         `json:"kind" doc:"turn. (B15: review is a normal turn — a review_turn app — not a kind of its own.)"`
++	Asked      *time.Time     `json:"asked,omitempty" doc:"When the turn was asked for. Absent for a turn this service did not run."`
++	Ahead      int            `json:"ahead,omitempty" doc:"For a queued turn: how many of its session's turns are before it."`
++	WaitingFor *TurnWait      `json:"waiting_for,omitempty" doc:"An observed reason this queued turn cannot start: currently, its copy's machine is offline. Read anew on each request; absent once the turn starts or ends, when the machine is online, or when no such obstacle is established."`
+ }
+ 
+ // TurnList is a page of turns.
+@@ -177,7 +178,12 @@ func (a *API) turns(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		for _, j := range waiting {
+ 			if !started(j) && (tq.Session == "" || turnSession(j) == tq.Session) {
+-				out.Turns = append(out.Turns, a.waiting(j))
++				v, err := a.waitingView(j)
++				if err != nil {
++					a.internal(w)
++					return
++				}
++				out.Turns = append(out.Turns, v)
+ 			}
+ 		}
+ 	}
+@@ -271,7 +277,11 @@ func (a *API) oneTurn(w http.ResponseWriter, r *http.Request, id string) (Turn,
+ 		return Turn{}, false, nil
+ 	}
+ 	if rec == nil {
+-		v := a.waiting(*j)
++		v, err := a.waitingView(*j)
++		if err != nil {
++			a.internal(w)
++			return Turn{}, false, err
++		}
+ 		// A queued turn has no record yet: its whole prompt is the one it was
+ 		// asked with, from the job's spec.
+ 		v.Prompt = j.Spec.Prompt
+diff --git a/api/turnwait.go b/api/turnwait.go
+new file mode 100644
+index 0000000..255f11a
+--- /dev/null
++++ b/api/turnwait.go
+@@ -0,0 +1,63 @@
++package api
++
++import (
++	"errors"
++
++	"github.com/staysup/agentbus/queue"
++)
++
++// TurnWait is an observed reason a queued turn cannot start. It is a read of
++// the existing copy and machine records, not another scheduling decision.
++type TurnWait struct {
++	Reason  string `json:"reason" doc:"copy_machine_offline: the machine holding this workspace's open copy has not been seen by control in the last minute. This is one observed obstacle, not every possible reason a turn waits."`
++	Machine string `json:"machine" doc:"The machine holding the copy, as GET /api/v0/runners names it. Another idle machine cannot take this turn."`
++	Runner  string `json:"runner" doc:"The runner recorded as holding the copy. A fresh runner reporting the same machine clears this offline reason."`
++	Name    string `json:"name" doc:"The recorded runner's name, or the machine id when it has no name."`
++}
++
++// waitingFor uses the same machine-presence rule as folder operations. A stale
++// CLI report alone does not mean the machine is offline, and a new sign-in on
++// the same machine must not leave the old runner's offline warning behind.
++func (a *API) waitingFor(j queue.Job) (*TurnWait, error) {
++	if a.cfg.Queue == nil || j.Kind != queue.KindTurn || j.State != queue.Queued || j.Ended != nil || j.CancelRequested || started(j) {
++		return nil, nil
++	}
++	// List rows omit the copy and attempts. Read the full job so the copy's
++	// latest close/put-away and a turn that started meanwhile both count.
++	current, err := a.cfg.Queue.Get(j.Team, j.ID)
++	if err != nil {
++		return nil, err
++	}
++	cp := current.Workspace
++	if current.State != queue.Queued || current.Ended != nil || current.CancelRequested || started(current) ||
++		cp == nil || cp.Runner == "" || cp.CopyClosed || cp.Closed != nil || cp.Removed != nil ||
++		(cp.Kind != queue.WorkspaceCopy && cp.Kind != queue.WorkspaceWorktree) {
++		return nil, nil
++	}
++	owner, err := a.cfg.Queue.GetRunner(j.Team, cp.Runner)
++	if errors.Is(err, queue.ErrNotFound) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	if owner.Caps == nil || owner.Caps.Role != "" || owner.Caps.MachineID() == "" {
++		return nil, nil
++	}
++	// A legacy copy can live on a different machine from its source folder.
++	// Its recorded owner, not spec.machine (the folder), holds the copy.
++	machine := owner.Caps.MachineID()
++	online, err := a.cfg.Queue.MachineSeen(j.Team, machine)
++	if err != nil || online {
++		return nil, err
++	}
++	return &TurnWait{Reason: "copy_machine_offline", Machine: machine, Runner: cp.Runner,
++		Name: firstNonEmpty(owner.Name, machine)}, nil
++}
++
++func (a *API) waitingView(j queue.Job) (Turn, error) {
++	v := a.waiting(j)
++	var err error
++	v.WaitingFor, err = a.waitingFor(j)
++	return v, err
++}
+diff --git a/api/turnwait_test.go b/api/turnwait_test.go
+new file mode 100644
+index 0000000..3404c94
+--- /dev/null
++++ b/api/turnwait_test.go
+@@ -0,0 +1,243 @@
++package api
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/harness"
++	"github.com/staysup/agentbus/ids"
++	"github.com/staysup/agentbus/queue"
++)
++
++const waitingMachine = "con_0123456789abcdef"
++
++// A completed first turn leaves a real copy row. The queue's injected clock
++// controls presence; no runner process or wall-clock wait is needed here.
++func copyWaitEnv(t *testing.T, kind string) (*env, queue.Runner, queue.Job, func(time.Duration)) {
++	t.Helper()
++	var clock atomic.Int64
++	clock.Store(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixNano())
++	e := newJobsEnvAt(t, func() time.Time { return time.Unix(0, clock.Load()) })
++	caps := &queue.Capabilities{Connector: waitingMachine,
++		CLIs: []harness.Report{{Name: "claude", Installed: true, Login: harness.LoginYes}},
++		Wall: &queue.WallReport{Engine: "srt", Levels: []string{queue.WallCopy, queue.WallSandbox}}}
++	rn, err := e.q.RegisterRunner(queue.DefaultTeam, "Machine A", nil, queue.HashToken(queue.NewID("tok_")), caps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	beat, err := e.q.RunnerBeat(rn.ID, queue.Beat{Generation: 1, Report: caps, Probed: true, ProbeEvery: time.Minute})
++	if err != nil {
++		t.Fatal(err)
++	}
++	rn = beat.Runner
++	first, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{
++		Harness: "claude", Prompt: "first", FolderRef: "fld_0123456789abcdef", Machine: waitingMachine, Isolate: true,
++	}, queue.Links{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	j, at, ok, _, err := e.q.Take(rn.ID, time.Minute, queue.LaneInteractive)
++	if err != nil || !ok || j.ID != first.ID {
++		t.Fatalf("take first: %+v %v %v", j, ok, err)
++	}
++	if _, _, err := e.q.Start(rn.ID, at.ID, 1, time.Minute); err != nil {
++		t.Fatal(err)
++	}
++	cp := &queue.Workspace{Kind: kind, Space: first.ID}
++	if kind == queue.WorkspaceFolder {
++		cp.Space, cp.FolderRef = "", "fld_0123456789abcdef"
++	}
++	if _, err := e.q.End(rn.ID, at.ID, 1, queue.Finish{Status: queue.Finished, Session: j.Session,
++		Result: []byte(`{"changeset":"` + strings.Repeat("1", 64) + `"}`), Workspace: cp}); err != nil {
++		t.Fatal(err)
++	}
++	seedWorkspaceOn(t, e.store, j.Session, "", "fld_0123456789abcdef", waitingMachine, true)
++	return e, rn, first, func(d time.Duration) { clock.Add(int64(d)) }
++}
++
++func postWaitingTurn(t *testing.T, e *env, session string) (Started, string) {
++	t.Helper()
++	body := `{"session":"` + session + `","agent":"claude","prompt":"next","idempotency_key":"wait-copy"}`
++	resp, raw := do(t, e.req(t, "POST", "/api/v0/turns", strings.NewReader(body)))
++	var st Started
++	if resp.StatusCode != http.StatusAccepted || json.Unmarshal([]byte(raw), &st) != nil {
++		t.Fatalf("POST turn: %d %s", resp.StatusCode, raw)
++	}
++	return st, raw
++}
++
++func TestQueuedTurnNamesOfflineCopyMachine(t *testing.T) {
++	e, rn, first, advance := copyWaitEnv(t, queue.WorkspaceCopy)
++	advance(queue.RunnerFresh + time.Nanosecond)
++	// A healthy idle machine must not disguise the copy owner's absence.
++	other, err := e.q.RegisterRunner(queue.DefaultTeam, "Machine B", nil, queue.HashToken(queue.NewID("tok_")),
++		&queue.Capabilities{Connector: "con_fedcba9876543210", CLIs: rn.Caps.CLIs, Wall: rn.Caps.Wall})
++	if err != nil {
++		t.Fatal(err)
++	}
++	st, raw := postWaitingTurn(t, e, first.Session)
++	want := TurnWait{Reason: "copy_machine_offline", Machine: waitingMachine, Runner: rn.ID, Name: "Machine A"}
++	if st.State != "queued" || st.WaitingFor == nil || *st.WaitingFor != want {
++		t.Fatalf("new queued turn: %s", raw)
++	}
++	retry, raw := postWaitingTurn(t, e, first.Session)
++	if !retry.Existing || retry.Turn != st.Turn || retry.WaitingFor == nil || *retry.WaitingFor != want {
++		t.Fatalf("idempotent queued turn: %s", raw)
++	}
++	var one OneTurn
++	if code := getJSON(t, e, "/api/v0/turns/"+st.Turn, &one); code != 200 ||
++		one.Turn.WaitingFor == nil || *one.Turn.WaitingFor != want {
++		t.Fatalf("single queued turn: %d %+v", code, one)
++	}
++	var list TurnList
++	if code := getJSON(t, e, "/api/v0/turns?session="+first.Session, &list); code != 200 ||
++		len(list.Turns) == 0 || list.Turns[0].ID != st.Turn || list.Turns[0].WaitingFor == nil || *list.Turns[0].WaitingFor != want {
++		t.Fatalf("queued list: %d %+v", code, list)
++	}
++	if j, _, ok, _, err := e.q.Take(other.ID, time.Minute, queue.LaneInteractive); err != nil || ok {
++		t.Fatalf("another machine took the copy's turn: %+v %v %v", j, ok, err)
++	}
++	// Take itself records that A is back. It takes the same turn, and no
++	// warning survives even before the runner has reported turn.created.
++	j, at, ok, _, err := e.q.Take(rn.ID, time.Minute, queue.LaneInteractive)
++	if err != nil || !ok || j.Turn != st.Turn {
++		t.Fatalf("returning owner: %+v %v %v", j, ok, err)
++	}
++	retry, raw = postWaitingTurn(t, e, first.Session)
++	if retry.Turn != st.Turn || strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("owner returned: %s", raw)
++	}
++	if _, _, err := e.q.Start(rn.ID, at.ID, at.Number, time.Minute); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := e.q.AddEvents(rn.ID, at.ID, at.Number, 1,
++		[]queue.AttemptEvent{{Seq: 1, Time: j.Created, Kind: "turn.created",
++			Data: json.RawMessage(`{"session":"` + j.Session + `","turn":"` + j.Turn + `"}`)}}); err != nil {
++		t.Fatal(err)
++	}
++	retry, raw = postWaitingTurn(t, e, first.Session)
++	if retry.State != "running" || retry.Turn != st.Turn || strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("same turn running: %s", raw)
++	}
++	resp, raw := do(t, e.req(t, "GET", "/api/v0/turns/"+st.Turn, nil))
++	if resp.StatusCode != 200 || strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("running turn detail: %d %s", resp.StatusCode, raw)
++	}
++	if _, err := e.q.End(rn.ID, at.ID, at.Number, queue.Finish{Status: queue.Finished, LastSeq: 1}); err != nil {
++		t.Fatal(err)
++	}
++	retry, raw = postWaitingTurn(t, e, first.Session)
++	if retry.State != "finished" || strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("same turn finished: %s", raw)
++	}
++}
++
++func TestQueuedTurnMachinePresenceBoundaries(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		kind string
++		act  func(*testing.T, *env, queue.Runner, Started, func(time.Duration))
++	}{
++		{"exact freshness boundary", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			advance(-time.Nanosecond) // seen at exactly the inclusive one-minute cut
++		}},
++		{"same machine new runner", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			if _, err := e.q.RegisterRunner(queue.DefaultTeam, "A signed in again", nil, queue.HashToken(queue.NewID("tok_")),
++				&queue.Capabilities{Machine: waitingMachine}); err != nil {
++				t.Fatal(err)
++			}
++		}},
++		{"online but stale CLI report", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			advance(10 * time.Minute)
++			beat, err := e.q.RunnerBeat(rn.ID, queue.Beat{Generation: 1, ProbeEvery: time.Minute})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if reading := beat.Runner.ReadCLI("claude", beat.Runner.Seen); reading.Reason != queue.ReasonStale {
++				t.Fatalf("CLI report must really be stale: %+v", reading)
++			}
++		}},
++		{"owner no longer reports machine", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			if _, err := e.q.RunnerBeat(rn.ID, queue.Beat{Generation: 2, Report: &queue.Capabilities{}}); err != nil {
++				t.Fatal(err)
++			}
++			advance(2 * queue.RunnerFresh)
++		}},
++		{"stopped queued turn", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			resp, raw := do(t, e.req(t, "POST", "/api/v0/turns/"+st.Turn+"/stop", nil))
++			if resp.StatusCode != 202 {
++				t.Fatalf("stop: %d %s", resp.StatusCode, raw)
++			}
++		}},
++		{"removed runner", queue.WorkspaceCopy, func(t *testing.T, e *env, rn queue.Runner, st Started, advance func(time.Duration)) {
++			if err := e.q.RemoveRunner(queue.DefaultTeam, rn.ID); err != nil {
++				t.Fatal(err)
++			}
++		}},
++		{"direct folder", queue.WorkspaceFolder, func(*testing.T, *env, queue.Runner, Started, func(time.Duration)) {}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e, rn, first, advance := copyWaitEnv(t, tc.kind)
++			advance(queue.RunnerFresh + time.Nanosecond)
++			st, _ := postWaitingTurn(t, e, first.Session)
++			tc.act(t, e, rn, st, advance)
++			resp, raw := do(t, e.req(t, "GET", "/api/v0/turns/"+st.Turn, nil))
++			if resp.StatusCode != 200 || strings.Contains(raw, `"waiting_for"`) {
++				t.Fatalf("unexpected offline copy reason: %d %s", resp.StatusCode, raw)
++			}
++			resp, raw = do(t, e.req(t, "GET", "/api/v0/turns?session="+first.Session, nil))
++			if resp.StatusCode != 200 || strings.Contains(raw, `"waiting_for"`) {
++				t.Fatalf("unexpected list reason: %d %s", resp.StatusCode, raw)
++			}
++		})
++	}
++}
++
++func TestQueuedTurnAfterCopyClosedHasNoCopyWarning(t *testing.T) {
++	e, rn, first, advance := copyWaitEnv(t, queue.WorkspaceCopy)
++	// Finish the close before another turn is queued. The queue's current
++	// copy head says it was closed even though its original copy row remains.
++	closeJob, _, err := e.q.Create(queue.DefaultTeam, queue.KindClose, "",
++		queue.Spec{Workspace: ids.WorkspaceID(first.Session), Machine: waitingMachine}, queue.Links{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	j, at, ok, _, err := e.q.Take(rn.ID, time.Minute, queue.LaneInteractive)
++	if err != nil || !ok || j.ID != closeJob.ID {
++		t.Fatalf("take close: %+v %v %v", j, ok, err)
++	}
++	if _, _, err := e.q.Start(rn.ID, at.ID, at.Number, time.Minute); err != nil {
++		t.Fatal(err)
++	}
++	closed, err := e.q.End(rn.ID, at.ID, at.Number, queue.Finish{Status: queue.Finished, Result: []byte(`{}`)})
++	if err != nil || closed.Workspace == nil || !closed.Workspace.CopyClosed {
++		t.Fatalf("copy was not closed: %+v %v", closed.Workspace, err)
++	}
++	advance(queue.RunnerFresh + time.Nanosecond)
++	st, raw := postWaitingTurn(t, e, first.Session)
++	if strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("closed copy on POST: %s", raw)
++	}
++	resp, raw := do(t, e.req(t, "GET", "/api/v0/turns/"+st.Turn, nil))
++	if resp.StatusCode != 200 || strings.Contains(raw, `"waiting_for"`) {
++		t.Fatalf("closed copy detail: %d %s", resp.StatusCode, raw)
++	}
++}
++
++func TestQueuedTurnWithoutCopyHasNoCopyWarning(t *testing.T) {
++	e := newJobsEnv(t)
++	for _, machine := range []string{"", waitingMachine} {
++		j, _, err := e.q.Create(queue.DefaultTeam, queue.KindTurn, "", queue.Spec{Harness: "claude", Prompt: "first", Machine: machine}, queue.Links{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp, raw := do(t, e.req(t, "GET", "/api/v0/turns/"+j.Turn, nil))
++		if resp.StatusCode != 200 || strings.Contains(raw, `"waiting_for"`) {
++			t.Fatalf("no recorded copy: %d %s", resp.StatusCode, raw)
++		}
++	}
++}
+diff --git a/cmd/agentbus/queued_copy_machine_integration_test.go b/cmd/agentbus/queued_copy_machine_integration_test.go
+new file mode 100644
+index 0000000..7bf13c1
+--- /dev/null
++++ b/cmd/agentbus/queued_copy_machine_integration_test.go
+@@ -0,0 +1,518 @@
++//go:build integration
++
++package main
++
++import (
++	"database/sql"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/testwait"
++)
++
++// TestQueuedCopyMachineDiagnostic exercises the public turn reads with real
++// control and two separate runners. A already owns an unapplied Copy; B can
++// finish its own work but cannot take A's queued turn. A returning starts that
++// same turn, and the diagnostic disappears without changing its routing.
++//
++// The optional demo uses the very same fixture with a supplied binary:
++// AGENTBUS_QUEUED_DEMO_BIN and EXPECT=published|candidate. PRIVATE and OUT
++// together enable browser pauses: PRIVATE/connection.json is secret and must
++// never be uploaded; waiting-captured and running-captured release the two
++// pauses. OUT contains only API evidence and the assertion receipt.
++func TestQueuedCopyMachineDiagnostic(t *testing.T) {
++	bin := os.Getenv("AGENTBUS_QUEUED_DEMO_BIN")
++	if bin == "" {
++		bin = built(t)
++	}
++	expect := os.Getenv("AGENTBUS_QUEUED_DEMO_EXPECT")
++	if expect == "" {
++		expect = "candidate"
++	}
++	if expect != "published" && expect != "candidate" {
++		t.Fatal("AGENTBUS_QUEUED_DEMO_EXPECT must be published or candidate")
++	}
++	private, out := os.Getenv("AGENTBUS_QUEUED_DEMO_PRIVATE"), os.Getenv("AGENTBUS_QUEUED_DEMO_OUT")
++	if (private == "") != (out == "") {
++		t.Fatal("demo PRIVATE and OUT must be set together")
++	}
++	for _, dir := range []string{private, out} {
++		if dir != "" {
++			if err := os.MkdirAll(dir, 0o700); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if private != "" {
++		for _, name := range []string{"connection.json", "waiting.json", "waiting-captured", "running.json", "running-captured", "finished.json", "done"} {
++			if _, err := os.Lstat(filepath.Join(private, name)); !os.IsNotExist(err) {
++				t.Fatalf("demo private path must be fresh: %s", name)
++			}
++		}
++	}
++	writeJSON := func(dir, name string, value any) {
++		t.Helper()
++		if dir == "" {
++			return
++		}
++		b, err := json.MarshalIndent(value, "", "  ")
++		if err != nil {
++			t.Fatal(err)
++		}
++		path := filepath.Join(dir, name)
++		if err := os.WriteFile(path+".tmp", append(b, '\n'), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Rename(path+".tmp", path); err != nil {
++			t.Fatal(err)
++		}
++	}
++	pause := func(stage string) {
++		t.Helper()
++		if private != "" {
++			writeJSON(private, stage+".json", map[string]string{"stage": stage})
++			testwait.Until(t, "browser captured "+stage, func() bool {
++				_, err := os.Stat(filepath.Join(private, stage+"-captured"))
++				return err == nil
++			})
++		}
++	}
++
++	// The fake harness makes a real HTTP request through its runner's
++	// gateway. Holding this response keeps the returned turn running; no
++	// host-path file wait has to cross the agent's mount namespace.
++	release, entered := make(chan struct{}), make(chan struct{}, 1)
++	var releaseOnce, enteredOnce sync.Once
++	letFinish := func() { releaseOnce.Do(func() { close(release) }) }
++	defer letFinish()
++	var mu sync.Mutex
++	calls := map[string]int{}
++	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body struct {
++			Messages []struct {
++				Content string `json:"content"`
++			} `json:"messages"`
++		}
++		if r.Method != "POST" || r.URL.Path != "/v1/messages" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) != 1 {
++			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
++			return
++		}
++		prompt := body.Messages[0].Content
++		mu.Lock()
++		calls[prompt]++
++		mu.Unlock()
++		switch prompt {
++		case "A:prepare A", "B:prove B is available":
++		case "A:continue A":
++			enteredOnce.Do(func() { entered <- struct{}{} })
++			select {
++			case <-release:
++			case <-r.Context().Done():
++				return
++			}
++		default:
++			http.Error(w, "unexpected fixture prompt", http.StatusBadRequest)
++			return
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		reply := streamedReply
++		if prompt == "A:continue A" {
++			reply = strings.ReplaceAll(reply, "Noted: kiwi.", "QUEUED COPY RESUMED ON A")
++		}
++		_, _ = io.WriteString(w, reply)
++	}))
++	t.Cleanup(vendor.Close)
++	t.Setenv("AGENTBUS_TEST_UPSTREAM", vendor.URL)
++	t.Setenv("AGENTBUS_FAKE_AGENT", "1")
++	t.Setenv("AGENTBUS_FAKE_FAIL_5XX", "1")
++	t.Setenv("AGENTBUS_FAKE_WRITE", "draft.txt=unapplied work\n")
++	t.Setenv("AGENTBUS_FAKE_STDOUT", `{"type":"result","subtype":"success","result":"done","session_id":"queued-copy-machine"}`)
++	t.Setenv("CODEX_HOME", t.TempDir())
++	bins := fakeAgentDir(t)
++	serverHome, addr := t.TempDir(), freeAddr(t)
++	server := startProc(t, bin, serverHome, bins, "server", "-listen", addr, "-replay=false")
++	c := waitService(t, server, addr, serverHome)
++	versionBytes, err := exec.Command(bin, "version").Output()
++	if err != nil {
++		t.Fatal("supplied binary did not answer version")
++	}
++	read := func(path string, value any) json.RawMessage {
++		t.Helper()
++		code, raw := c.call("GET", path, nil, nil)
++		if code != http.StatusOK || !json.Valid([]byte(raw)) {
++			t.Fatalf("GET %s: HTTP %d or invalid JSON", path, code)
++		}
++		if value != nil {
++			if err := json.Unmarshal([]byte(raw), value); err != nil {
++				t.Fatalf("GET %s did not match its API shape", path)
++			}
++		}
++		return json.RawMessage(raw)
++	}
++	version := read("/api/v0/version", nil)
++	if expect == "published" {
++		var v struct {
++			Version  string `json:"version"`
++			Modified bool   `json:"modified"`
++		}
++		if json.Unmarshal(version, &v) != nil || v.Version != "0.6.11" || v.Modified {
++			t.Fatal("published comparison requires unmodified v0.6.11")
++		}
++	}
++	// Force the full Copy backend on both builds so on-disk assertions do
++	// not depend on which process owns an overlay's mount namespace.
++	req, err := http.NewRequest("PATCH", c.base+"/api/v0/settings/permissions", strings.NewReader(`{"isolation":"copy"}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+c.token)
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("If-Match", "*")
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal("setting full Copy failed")
++	}
++	_, _ = io.Copy(io.Discard, resp.Body)
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		t.Fatalf("setting full Copy: HTTP %d", resp.StatusCode)
++	}
++	var permissions struct {
++		Isolation string `json:"isolation"`
++	}
++	permissionsRaw := read("/api/v0/settings/permissions", &permissions)
++	if permissions.Isolation != "copy" {
++		t.Fatal("control did not retain the full Copy setting")
++	}
++	writeJSON(out, "permissions-api.json", permissionsRaw)
++
++	folderA, folderB := personFolder(t), personFolder(t)
++	homeA, homeB := t.TempDir(), t.TempDir()
++	signInRunner(t, c.base, c.token, homeA, "Machine A")
++	signInRunner(t, c.base, c.token, homeB, "Machine B")
++	startRunner := func(home, folder, name, tag string) *proc {
++		t.Helper()
++		t.Setenv("AGENTBUS_FAKE_BODY", `{"model":"claude-x","max_tokens":32,"messages":[{"role":"user","content":"`+tag+`:@PROMPT@"}],"stream":true}`)
++		return startProc(t, bin, home, bins, "runner", "-server", c.base, "-name", name, "-folder", folder, "-replay=false")
++	}
++	b := startRunner(homeB, folderB, "Machine B", "B")
++	a := startRunner(homeA, folderA, "Machine A", "A")
++	processLogs := map[string]*proc{"control.log": server, "runner-b.log": b, "runner-a-initial.log": a}
++	stop := func(p *proc) {
++		t.Helper()
++		select {
++		case <-p.done:
++			t.Fatal("a fixture process exited before it was stopped")
++		default:
++		}
++		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
++			t.Fatal("could not stop fixture process")
++		}
++		testwait.Recv(t, "fixture process to stop", p.done)
++	}
++	runners := func() (queuedMachineRunner, queuedMachineRunner, json.RawMessage) {
++		t.Helper()
++		var list struct {
++			Runners []queuedMachineRunner `json:"runners"`
++		}
++		raw := read("/api/v0/runners", &list)
++		var ra, rb queuedMachineRunner
++		for _, r := range list.Runners {
++			switch r.Name {
++			case "Machine A":
++				ra = r
++			case "Machine B":
++				rb = r
++			}
++		}
++		return ra, rb, raw
++	}
++	var ra, rb queuedMachineRunner
++	testwait.Until(t, "both runner machines online", func() bool {
++		ra, rb, _ = runners()
++		return ra.Online && rb.Online && ra.Machine != "" && rb.Machine != ""
++	})
++	if ra.ID == rb.ID || ra.Machine == rb.Machine {
++		t.Fatal("the two runners must have distinct identities and machines")
++	}
++	machineA, runnerA, machineB, runnerB := ra.Machine, ra.ID, rb.Machine, rb.ID
++	sessionA := c.newWorkspaceSession(map[string]any{"folder": folderA, "machine": machineA, "isolate": true})
++	sessionB := c.newWorkspaceSession(map[string]any{"folder": folderB, "machine": machineB, "isolate": true})
++	if code, _ := c.call("PATCH", "/api/v0/sessions/"+sessionA, map[string]string{"title": "Queued Copy on A"}, nil); code != http.StatusOK {
++		t.Fatalf("name target session: HTTP %d", code)
++	}
++	wsA, wsB := c.ws[sessionA], c.ws[sessionB]
++	if wsA == wsB || sessionA == sessionB {
++		t.Fatal("the control workspace must be independent")
++	}
++	prepared := c.turn(map[string]any{"session": sessionA, "agent": "claude", "prompt": "prepare A"})
++	copyA := filepath.Join(newCopies(homeA), wsA)
++	copyOnB := filepath.Join(newCopies(homeB), wsA)
++	assertCopy := func() {
++		t.Helper()
++		if got := fileText(t, filepath.Join(copyA, "draft.txt")); got != "unapplied work\n" {
++			t.Fatalf("A's existing Copy lost its unapplied draft: %q", got)
++		}
++		if _, err := os.Lstat(copyOnB); !os.IsNotExist(err) {
++			t.Fatal("B acquired A's Copy or its absence could not be verified")
++		}
++		for _, folder := range []string{folderA, folderB} {
++			if got := fileText(t, filepath.Join(folder, "a.txt")); got != "one\n" {
++				t.Fatal("the person's base folder changed without Apply")
++			}
++			if _, err := os.Lstat(filepath.Join(folder, "draft.txt")); !os.IsNotExist(err) {
++				t.Fatal("unapplied work reached the person's folder")
++			}
++		}
++	}
++	assertCopy()
++	var ws struct {
++		Machine     string     `json:"machine"`
++		Closed      *time.Time `json:"closed"`
++		HeadTurn    string     `json:"head_turn"`
++		AppliedTurn string     `json:"applied_turn"`
++	}
++	read("/api/v0/workspaces/"+wsA, &ws)
++	if ws.Machine != machineA || ws.Closed != nil || ws.HeadTurn != prepared.Turn || ws.AppliedTurn != "" {
++		t.Fatal("A must own an open workspace with recorded unapplied work")
++	}
++	stop(a)
++	// Observe control's freshness fact, rather than choosing a sleep. This
++	// also works against the published binary with no test-clock hook.
++	testwait.Until(t, "A offline while B remains online", func() bool {
++		ra, rb, _ = runners()
++		return !ra.Online && rb.Online
++	})
++	var pending started
++	if code, _ := c.call("POST", "/api/v0/turns", map[string]any{"session": sessionA, "agent": "claude", "prompt": "continue A"}, &pending); code != http.StatusAccepted || pending.Turn == "" || pending.Session != sessionA {
++		t.Fatalf("queue A turn: HTTP %d", code)
++	}
++	// A completed job on B proves that B is not merely an enrolled row.
++	control := c.turn(map[string]any{"session": sessionB, "agent": "claude", "prompt": "prove B is available"})
++	if got := fileText(t, filepath.Join(newCopies(homeB), wsB, "draft.txt")); got != "unapplied work\n" {
++		t.Fatal("B's positive control did not make its own Copy")
++	}
++	waiting := queuedMachineWait{Reason: "copy_machine_offline", Machine: machineA, Runner: runnerA, Name: "Machine A"}
++	snapshot := func(stage, state string) queuedMachineTurn {
++		t.Helper()
++		var one struct {
++			Store string            `json:"store"`
++			Turn  queuedMachineTurn `json:"turn"`
++		}
++		raw := read("/api/v0/turns/"+pending.Turn, &one)
++		if one.Store == "" || one.Turn.ID != pending.Turn || one.Turn.Session != sessionA || one.Turn.State != state {
++			t.Fatalf("%s did not retain the same turn/session/state", stage)
++		}
++		if state == "queued" && (!one.Turn.Started.IsZero() || one.Turn.Ended != nil) {
++			t.Fatal("offline turn already started or ended")
++		}
++		want := (*queuedMachineWait)(nil)
++		if state == "queued" && expect == "candidate" {
++			want = &waiting
++		}
++		if !reflect.DeepEqual(one.Turn.WaitingFor, want) {
++			t.Fatalf("%s waiting_for = %+v, want %+v", stage, one.Turn.WaitingFor, want)
++		}
++		var list struct {
++			Turns []queuedMachineTurn `json:"turns"`
++		}
++		listRaw := read("/api/v0/turns?session="+sessionA, &list)
++		n := 0
++		for _, turn := range list.Turns {
++			if turn.ID == pending.Turn {
++				n++
++				if turn.State != state || !reflect.DeepEqual(turn.WaitingFor, want) {
++					t.Fatalf("%s list and detail disagree", stage)
++				}
++			}
++		}
++		if n != 1 {
++			t.Fatal("turn list did not contain the pending turn exactly once")
++		}
++		ra, rb, runnerRaw := runners()
++		if ra.ID != runnerA || rb.ID != runnerB || ra.Machine != machineA || rb.Machine != machineB || !rb.Online || ra.Online != (state != "queued") {
++			t.Fatalf("%s changed machine identity or online state", stage)
++		}
++		workspaceRaw := read("/api/v0/workspaces/"+wsA, &ws)
++		if ws.Machine != machineA || ws.Closed != nil {
++			t.Fatal("the same open workspace must remain on A")
++		}
++		assertCopy()
++		writeJSON(out, stage+"-api.json", raw)
++		writeJSON(out, stage+"-list.json", listRaw)
++		writeJSON(out, stage+"-runners.json", runnerRaw)
++		writeJSON(out, stage+"-workspace.json", workspaceRaw)
++		t.Logf("QUEUED_COPY_MACHINE %s", queuedMachineJSON(t, map[string]any{
++			"stage": stage, "expect": expect, "turn": one.Turn,
++			"machine_a": ra, "machine_b": rb, "workspace": wsA, "control_turn": control.Turn,
++		}))
++		return one.Turn
++	}
++	writeJSON(out, "version-api.json", version)
++	writeJSON(out, "provenance.json", map[string]any{"binary_version": strings.TrimSpace(string(versionBytes)), "expect": expect})
++	snapshot("waiting", "queued")
++	writeJSON(private, "connection.json", map[string]string{
++		"address": c.base, "token": c.token, "session": sessionA, "turn": pending.Turn,
++		"workspace": wsA, "runner_a": runnerA, "runner_b": runnerB,
++	})
++	pause("waiting")
++	a = startRunner(homeA, folderA, "Machine A", "A")
++	processLogs["runner-a-returned.log"] = a
++	testwait.Recv(t, "A's same queued turn to reach the vendor", entered)
++	testwait.Until(t, "the returned turn to read running", func() bool {
++		var one struct {
++			Turn queuedMachineTurn `json:"turn"`
++		}
++		read("/api/v0/turns/"+pending.Turn, &one)
++		if one.Turn.State == "failed" || one.Turn.State == "stopped" || one.Turn.State == "finished" {
++			t.Fatalf("returned turn ended before its running capture: %s", one.Turn.State)
++		}
++		return one.Turn.State == "running"
++	})
++	running := snapshot("running", "running")
++	if running.Started.IsZero() || running.Ended != nil {
++		t.Fatal("running capture must have a start and no end")
++	}
++	pause("running")
++	letFinish()
++	testwait.Until(t, "the same turn to finish", func() bool {
++		var one struct {
++			Turn queuedMachineTurn `json:"turn"`
++		}
++		read("/api/v0/turns/"+pending.Turn, &one)
++		if one.Turn.State == "failed" || one.Turn.State == "stopped" {
++			t.Fatalf("returned turn ended %s", one.Turn.State)
++		}
++		return one.Turn.State == "finished"
++	})
++	var diffRaw json.RawMessage
++	testwait.Until(t, "the returned turn's checkpoint to be recorded", func() bool {
++		var diff struct {
++			Files *struct{} `json:"files"`
++		}
++		diffRaw = read("/api/v0/turns/"+pending.Turn+"/diff", &diff)
++		return diff.Files != nil
++	})
++	writeJSON(out, "finished-diff.json", diffRaw)
++	finished := snapshot("finished", "finished")
++	if finished.Started != running.Started || finished.Ended == nil || finished.Ended.Before(running.Started) {
++		t.Fatal("same turn did not retain its lifecycle times")
++	}
++	var finalReply struct {
++		Turn struct {
++			Reply string `json:"reply"`
++		} `json:"turn"`
++	}
++	read("/api/v0/turns/"+pending.Turn, &finalReply)
++	if finalReply.Turn.Reply != "QUEUED COPY RESUMED ON A" {
++		t.Fatalf("returned turn reply = %q", finalReply.Turn.Reply)
++	}
++	mu.Lock()
++	gotCalls := make(map[string]int, len(calls))
++	for k, v := range calls {
++		gotCalls[k] = v
++	}
++	mu.Unlock()
++	if !reflect.DeepEqual(gotCalls, map[string]int{"A:prepare A": 1, "B:prove B is available": 1, "A:continue A": 1}) {
++		t.Fatalf("unexpected harness requests: %v", gotCalls)
++	}
++	writeJSON(private, "finished.json", map[string]string{"stage": "finished", "turn": pending.Turn})
++	if private != "" {
++		testwait.Until(t, "browser completed final capture", func() bool {
++			_, err := os.Stat(filepath.Join(private, "done"))
++			return err == nil
++		})
++	}
++	stop(a)
++	stop(b)
++	stop(server)
++	if out != "" {
++		for name, p := range processLogs {
++			log, err := os.ReadFile(p.log) // done closes only after the writer closes.
++			if err != nil {
++				t.Fatal("could not retain stopped process log")
++			}
++			if strings.Contains(string(log), c.token) || strings.Contains(string(log), fakeSubscription) {
++				t.Fatal("process log contains a fixture credential; refusing to export it")
++			}
++			if err := os.WriteFile(filepath.Join(out, name), log, 0o600); err != nil {
++				t.Fatal("could not export stopped process log")
++			}
++		}
++	}
++	// The public reads above prove the user behavior. This final read-only
++	// assertion of the stopped control's durable queue rules out a transient
++	// take by B as well as a surviving second copy.
++	db, err := sql.Open("sqlite", "file:"+filepath.Join(serverHome, "jobs.db")+"?mode=ro")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	for turn, owner := range map[string]string{prepared.Turn: runnerA, pending.Turn: runnerA, control.Turn: runnerB} {
++		var total, onOwner int
++		if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(a.runner = ?), 0)
++			FROM attempts a JOIN jobs j ON j.id = a.job WHERE j.turn = ?`, owner, turn).Scan(&total, &onOwner); err != nil {
++			t.Fatal(err)
++		}
++		if total != 1 || onOwner != 1 {
++			t.Fatalf("turn %s: %d attempts, %d on its owning runner", turn, total, onOwner)
++		}
++	}
++	var copyOwner string
++	var closed sql.NullInt64
++	if err := db.QueryRow(`SELECT runner, closed FROM copies WHERE id = ?`, wsA).Scan(&copyOwner, &closed); err != nil {
++		t.Fatal(err)
++	}
++	if copyOwner != runnerA || closed.Valid {
++		t.Fatal("A's durable Copy ownership changed")
++	}
++	writeJSON(out, "assertions.json", map[string]any{
++		"passed": true, "same_turn": pending.Turn, "copy_owner": runnerA,
++		"b_positive_control": control.Turn, "vendor_calls": gotCalls,
++		"one_attempt_per_turn_on_owner": true, "base_folders_unchanged": true,
++	})
++	t.Log("QUEUED_COPY_MACHINE_ASSERTIONS_PASSED")
++}
++
++type queuedMachineWait struct {
++	Reason  string `json:"reason"`
++	Machine string `json:"machine"`
++	Runner  string `json:"runner"`
++	Name    string `json:"name"`
++}
++
++type queuedMachineTurn struct {
++	ID         string             `json:"id"`
++	Session    string             `json:"session"`
++	State      string             `json:"state"`
++	Started    time.Time          `json:"started"`
++	Ended      *time.Time         `json:"ended"`
++	WaitingFor *queuedMachineWait `json:"waiting_for,omitempty"`
++}
++
++type queuedMachineRunner struct {
++	ID      string `json:"id"`
++	Name    string `json:"name"`
++	Machine string `json:"machine"`
++	Online  bool   `json:"online"`
++}
++
++func queuedMachineJSON(t *testing.T, value any) string {
++	t.Helper()
++	b, err := json.Marshal(value)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(b)
++}
