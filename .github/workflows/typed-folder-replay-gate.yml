@@ -1,0 +1,58 @@
+name: Verify the recorded folder-request replay fix
+on:
+  push:
+    branches: [codex/idempotent-folder-replay-gate-ci]
+permissions:
+  contents: read
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Reconstruct the exact reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p gate-evidence
+          printf 'd76335be38ef4846c983b595737d7a02442ce72748d5f9967d28ea2dc4c3c2ea  tools/typed-folder-replay/candidate.patch\n' | sha256sum -c
+          git -c core.autocrlf=false worktree add --detach "$RUNNER_TEMP/replay-core" f443e93c8f989b1d37082d973667706f7cccc8c2
+          git -C "$RUNNER_TEMP/replay-core" apply --index "$PWD/tools/typed-folder-replay/candidate.patch"
+          git -C "$RUNNER_TEMP/replay-core" write-tree | tee gate-evidence/core-before.tree
+          test "$(cat gate-evidence/core-before.tree)" = d08b61af490df33397f787ca6d6f1841896ebeeb
+          git -C "$RUNNER_TEMP/replay-core" diff --exit-code
+          git -C "$RUNNER_TEMP/replay-core" diff --cached --check
+          git -C "$RUNNER_TEMP/replay-core" diff --exit-code f443e93c8f989b1d37082d973667706f7cccc8c2 -- Makefile
+          go env GOVERSION GOOS GOARCH CGO_ENABLED > gate-evidence/go-env.txt
+          uname -a > gate-evidence/platform.txt
+      - name: Run unchanged make gate and retain its exit status
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOTOOLCHAIN=local
+          set +e
+          (cd "$RUNNER_TEMP/replay-core"; timeout --signal=TERM --kill-after=30s 60m make gate) 2>&1 | tee gate-evidence/make-gate.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > gate-evidence/gate-exit.txt
+          test "${statuses[1]}" = 0
+          git -C "$RUNNER_TEMP/replay-core" diff --exit-code
+          git -C "$RUNNER_TEMP/replay-core" write-tree > gate-evidence/core-after.tree
+          cmp gate-evidence/core-before.tree gate-evidence/core-after.tree
+          exit "${statuses[0]}"
+      - name: Preserve the gate output including any failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: typed-folder-replay-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gate-evidence
+          if-no-files-found: error
+          retention-days: 14
