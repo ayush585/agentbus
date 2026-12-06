@@ -1,0 +1,83 @@
+name: Check the review-ready core branches on macOS
+on:
+  push:
+    branches: [codex/core-review-macos-ci]
+permissions:
+  contents: read
+jobs:
+  gate:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: macos-latest
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: main
+            commit: f443e93c8f989b1d37082d973667706f7cccc8c2
+            tree: 73389c5c27c242897e820ea20d66cc67c9b721b7
+          - name: queued-copy
+            commit: 8b6f3379b3e1d15bd82f8c3b6e18d58848ea7707
+            tree: a15cded1e44de406294be4088117b6da58dd66c6
+          - name: saved-request
+            commit: 4cbab170213c7ac537a421f2eca0090f6c8a953c
+            tree: d08b61af490df33397f787ca6d6f1841896ebeeb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify the exact source
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ matrix.commit }}
+          SOURCE_TREE: ${{ matrix.tree }}
+        run: |
+          set -euo pipefail
+          mkdir -p gate-evidence
+          printf 'carrier=%s\nsource=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$SOURCE_COMMIT" "$SOURCE_TREE" > gate-evidence/provenance.txt
+          git worktree add --detach "$RUNNER_TEMP/core-review" "$SOURCE_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/core-review" rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git -C "$RUNNER_TEMP/core-review" write-tree | tee gate-evidence/core-before.tree
+          test "$(cat gate-evidence/core-before.tree)" = "$SOURCE_TREE"
+          git -C "$RUNNER_TEMP/core-review" diff --exit-code
+          git -C "$RUNNER_TEMP/core-review" diff --exit-code f443e93c8f989b1d37082d973667706f7cccc8c2 -- Makefile
+          sw_vers > gate-evidence/platform.txt
+          uname -a >> gate-evidence/platform.txt
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run unchanged make gate
+        timeout-minutes: 65
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go env GOVERSION GOOS GOARCH CGO_ENABLED | tee gate-evidence/go-env.txt
+          set +e
+          (cd "$RUNNER_TEMP/core-review"; make gate) 2>&1 | tee gate-evidence/make-gate.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > gate-evidence/gate-exit.txt
+          printf '%s\n' "${statuses[1]}" > gate-evidence/tee-exit.txt
+          test "${statuses[1]}" = 0
+          test "${statuses[0]}" = 0
+          "$RUNNER_TEMP/core-review/agentbus" version | tee gate-evidence/built-version.txt
+      - name: Verify the source stayed unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C "$RUNNER_TEMP/core-review" diff --exit-code
+          git -C "$RUNNER_TEMP/core-review" write-tree > gate-evidence/core-after.tree
+          cmp gate-evidence/core-before.tree gate-evidence/core-after.tree
+      - name: Preserve the gate output including any failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: core-review-macos-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: gate-evidence
+          if-no-files-found: error
+          retention-days: 14
