@@ -76,11 +76,11 @@ func forkCopyCleanup(t *testing.T, edit, fail bool) {
 	if edit {
 		steps = append(steps, map[string]any{"write": "b.txt=t2 work\n"})
 	}
-	steps = append(steps, map[string]any{"call": json.RawMessage(claudeMain(barrier, "s1"))})
+	steps = append(steps, map[string]any{"call": json.RawMessage(claudeMain("fork", barrier))})
 	if fail {
 		steps = append(steps, map[string]any{"sh": "chmod 0 data", "out": s.shellOut})
 	}
-	steps = append(steps, map[string]any{"call": json.RawMessage(claudeMain("fork", "s1"))})
+	steps = append(steps, map[string]any{"call": json.RawMessage(claudeMain("fork", barrier, "s1"))})
 	raw, err := json.Marshal(map[string]any{"fork": steps})
 	if err != nil {
 		t.Fatal(err)
