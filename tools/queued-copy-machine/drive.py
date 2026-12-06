@@ -110,8 +110,11 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
             (private / "waiting-captured").write_text("captured")
             wait_file(private / "running.json", process)
             pw("run-code", """async page => {
-                const turn = """ + json.dumps(connection["turn"]) + """;
-                await page.locator('#convo [data-turn="' + turn + '"]').waitFor({timeout:30000});
+                // Normal model turns have no data-turn attribute. The API
+                // fixture checks the exact ID; this unique prompt checks the UI.
+                const row = page.locator('#convo .tb.pick').filter({hasText:'continue A'});
+                await row.waitFor({timeout:30000});
+                await page.getByRole('button', {name:'Stop', exact:true}).waitFor({timeout:30000});
                 await page.waitForFunction(() => {
                     const c = document.querySelector('#convo');
                     return c && !c.textContent?.includes('holds the workspace copy')
@@ -135,8 +138,20 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
             }""", save="finished-check.txt")
             capture("finished")
             console = pw("console", "error", save="console-errors.txt")
-            if not re.search(r"Errors: 0\b", console):
-                raise RuntimeError("browser console contains errors")
+            # Preview cannot read the copy while its machine is offline.
+            # Retain and classify only that exact endpoint's expected 503;
+            # every other console error remains a failing capture.
+            expected_error = ("[ERROR] Failed to load resource: the server responded with a status of 503 "
+                "(Service Unavailable) @ " + connection["address"].rstrip("/") +
+                "/api/v0/workspaces/" + connection["workspace"] + "/changes?limit=1000:1")
+            errors = [line for line in console.splitlines() if line.startswith("[ERROR]")]
+            count = re.search(r"Errors: (\d+)\b", console)
+            if not count or int(count[1]) != len(errors) or any(line != expected_error for line in errors):
+                raise RuntimeError("browser console contains unexpected errors")
+            (out / "console-classification.json").write_text(json.dumps({
+                "expected_offline_preview_503": len(errors), "unexpected_errors": 0,
+                "expected_endpoint": expected_error,
+            }, indent=2) + "\n")
             (private / "done").write_text("captured")
             if process.wait(timeout=45) != 0:
                 raise RuntimeError("real-process assertions failed")
@@ -144,6 +159,9 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
             if not re.search(r"^PASS$", text, re.M) or re.search(
                 r"DATA RACE|panic:|fatal error:|test timed out|--- SKIP|--- FAIL", text):
                 raise RuntimeError("process output failed validation")
+            assertions = json.loads((out / "assertions.json").read_text())
+            if assertions.get("passed") is not True or assertions.get("same_turn") != connection["turn"]:
+                raise RuntimeError("durable routing assertions are missing or disagree")
             (out / "capture-result.json").write_text(json.dumps({
                 "variant": variant, "result": "pass", "session": connection["session"],
                 "turn": connection["turn"], "api_interception": False,
