@@ -53,16 +53,18 @@ def classify(folder, variant):
         test_rows = [r for r in rows if r.get("Test") == TEST]
         require(sum(r.get("Action") == "run" for r in test_rows) == 3,
                 "did not start all three repetitions")
-        for row in test_rows:
-            for line in row.get("Output", "").splitlines():
-                if line.startswith(("=== RUN   " + TEST, "--- FAIL: " + TEST,
-                                    "--- PASS: " + TEST)):
-                    continue
-                match = re.fullmatch(
-                    r"\s+retry_restart_review_test\.go:\d+: (.*)", line)
-                require(match is not None, "unexpected test diagnostic")
-                require(match[1].startswith((OBSERVATION, MISSING, PASSED)),
-                        "unexpected fixture or helper failure")
+        # test2json may split one long log line across several Output events.
+        # Reconstruct the test stream before checking complete diagnostic lines.
+        test_output = "".join(r.get("Output", "") for r in test_rows)
+        for line in test_output.splitlines():
+            if line.startswith(("=== RUN   " + TEST, "--- FAIL: " + TEST,
+                                "--- PASS: " + TEST)):
+                continue
+            match = re.fullmatch(
+                r"\s+retry_restart_review_test\.go:\d+: (.*)", line)
+            require(match is not None, "unexpected test diagnostic")
+            require(match[1].startswith((OBSERVATION, MISSING, PASSED)),
+                    "unexpected fixture or helper failure")
         observations = []
         for line in output.splitlines():
             if OBSERVATION in line:

@@ -24,6 +24,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check collector chunking and diagnostic rejection
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/review-281-collector-evidence"
+          sha256sum --check tools/review-281-restart/SHA256SUMS > "$RUNNER_TEMP/review-281-collector-evidence/hashes.log"
+          python3 -I -B -m unittest discover -s tools/review-281-restart -p test_classify.py -v 2>&1 | tee "$RUNNER_TEMP/review-281-collector-evidence/tests.log"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
@@ -36,7 +42,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: review-281-restart-${{ matrix.variant }}
-          path: ${{ runner.temp }}/review-281-evidence
+          name: review-281-restart-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/review-281-evidence
+            ${{ runner.temp }}/review-281-collector-evidence
           if-no-files-found: error
           retention-days: 14
