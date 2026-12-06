@@ -457,23 +457,38 @@ func TestUnrecordedCopyCleanPutAway(t *testing.T) {
 	s.evidence("clean_control", map[string]any{"closed": true, "copy_absent": true, "a.txt": "ours\n"})
 }
 
+func TestUnrecordedCopyDiscardWithoutRestart(t *testing.T) {
+	unrecordedDiscard(t, false, false)
+}
+
 func TestUnrecordedCopyDiscardSurvivesRestart(t *testing.T) {
-	unrecordedDiscard(t, false)
+	unrecordedDiscard(t, true, false)
 }
 
 func TestUnrecordedCopyFailedDiscardRetainsWork(t *testing.T) {
-	unrecordedDiscard(t, true)
+	unrecordedDiscard(t, true, true)
 }
 
-func unrecordedDiscard(t *testing.T, obstruct bool) {
+func unrecordedDiscard(t *testing.T, restartBefore, obstruct bool) {
 	s := newUnrecordedCopy(t, false)
 	first := s.turn("t1", "finished")
 	s.apply(first)
 	second := s.turn("t2", "failed")
-	s.restart(0)
-	if s.file(s.copyDir(), "b.txt") != "t2 work\n" {
-		t.Fatal("restart lost the failed turn's work")
+	controlPID, runnerPID := s.server.cmd.Process.Pid, s.runner.cmd.Process.Pid
+	if restartBefore {
+		s.restart(0)
 	}
+	if s.file(s.copyDir(), "b.txt") != "t2 work\n" {
+		t.Fatal("failed turn's work was lost before Discard")
+	}
+	// The immediate variant keeps Ahmed's original path: Discard is the
+	// next action after the failed checkpoint, on the same live processes,
+	// without making the folder readable or creating another checkpoint.
+	s.evidence("before_discard", map[string]any{
+		"restart_before_discard": restartBefore, "b.txt": "t2 work\n",
+		"failed_checkpoint_control_pid": controlPID, "failed_checkpoint_runner_pid": runnerPID,
+		"control_pid": s.server.cmd.Process.Pid, "runner_pid": s.runner.cmd.Process.Pid,
+	})
 	if obstruct {
 		// Fixture instrumentation: a real nested repository occupies a path the
 		// reset must restore to a file. The existing repository guard refuses
@@ -524,6 +539,7 @@ func unrecordedDiscard(t *testing.T, obstruct bool) {
 			t.Fatalf("successful Discard left b.txt: %q", got)
 		}
 	}
+	s.evidence("copy_after_discard", map[string]string{"b.txt": s.file(s.copyDir(), "b.txt")})
 	s.restart(0)
 	s.makeReadable()
 	third := s.turn("t3", "finished")
