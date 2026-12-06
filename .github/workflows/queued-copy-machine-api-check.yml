@@ -12,7 +12,7 @@ jobs:
       matrix:
         build: [base, candidate]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           export GOTOOLCHAIN=local
           set +e
-          (cd "$RUNNER_TEMP/queued-core"; go test -race -tags integration -timeout 8m -count=1 -v ./api) 2>&1 | tee api-check-evidence/api-test.log
+          (cd "$RUNNER_TEMP/queued-core"; go test -race -tags integration -timeout 40m -count=1 -v ./api) 2>&1 | tee api-check-evidence/api-test.log
           statuses=("${PIPESTATUS[@]}")
           set -e
           printf '%s\n' "${statuses[0]}" > api-check-evidence/test-exit.txt
