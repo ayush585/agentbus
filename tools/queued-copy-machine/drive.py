@@ -70,7 +70,8 @@ with tempfile.TemporaryDirectory(prefix="queued-copy-private-") as temporary:
             url: page.url()
         })""", save=f"{stage}-visible.txt")
 
-    env = dict(os.environ, AGENTBUS_QUEUED_DEMO_BIN=binary,
+    env = dict(os.environ, AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK="1",
+        AGENTBUS_QUEUED_DEMO_BIN=binary,
         AGENTBUS_QUEUED_DEMO_EXPECT=variant,
         AGENTBUS_QUEUED_DEMO_PRIVATE=str(private),
         AGENTBUS_QUEUED_DEMO_OUT=str(out))

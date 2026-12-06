@@ -447,10 +447,10 @@ index 0000000..3404c94
 +}
 diff --git a/cmd/agentbus/queued_copy_machine_integration_test.go b/cmd/agentbus/queued_copy_machine_integration_test.go
 new file mode 100644
-index 0000000..7bf13c1
+index 0000000..139508b
 --- /dev/null
 +++ b/cmd/agentbus/queued_copy_machine_integration_test.go
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,595 @@
 +//go:build integration
 +
 +package main
@@ -471,6 +471,7 @@ index 0000000..7bf13c1
 +	"testing"
 +	"time"
 +
++	"github.com/staysup/agentbus/queue"
 +	"github.com/staysup/agentbus/testwait"
 +)
 +
@@ -479,16 +480,18 @@ index 0000000..7bf13c1
 +// finish its own work but cannot take A's queued turn. A returning starts that
 +// same turn, and the diagnostic disappears without changing its routing.
 +//
-+// The optional demo uses the very same fixture with a supplied binary:
-+// AGENTBUS_QUEUED_DEMO_BIN and EXPECT=published|candidate. PRIVATE and OUT
-+// together enable browser pauses: PRIVATE/connection.json is secret and must
-+// never be uploaded; waiting-captured and running-captured release the two
-+// pauses. OUT contains only API evidence and the assertion receipt.
++// The gate advances control's queue clock after A stops, by restarting
++// control with AGENTBUS_TEST_CLOCK_SKEW_MS. The API inventory uses its own
++// clock, so machine selection, not inventory Online, proves A is offline.
++//
++// The optional browser demo explicitly sets
++// AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK=1, with absolute BIN, PRIVATE and OUT
++// paths and EXPECT=published|candidate. It retains the natural inventory
++// presence observation and browser pauses. PRIVATE/connection.json is
++// secret and must never be uploaded; waiting-captured and running-captured
++// release the pauses. OUT holds API evidence and the assertion receipt.
 +func TestQueuedCopyMachineDiagnostic(t *testing.T) {
 +	bin := os.Getenv("AGENTBUS_QUEUED_DEMO_BIN")
-+	if bin == "" {
-+		bin = built(t)
-+	}
 +	expect := os.Getenv("AGENTBUS_QUEUED_DEMO_EXPECT")
 +	if expect == "" {
 +		expect = "candidate"
@@ -499,6 +502,32 @@ index 0000000..7bf13c1
 +	private, out := os.Getenv("AGENTBUS_QUEUED_DEMO_PRIVATE"), os.Getenv("AGENTBUS_QUEUED_DEMO_OUT")
 +	if (private == "") != (out == "") {
 +		t.Fatal("demo PRIVATE and OUT must be set together")
++	}
++	natural := os.Getenv("AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK")
++	if natural != "" && natural != "1" {
++		t.Fatal("AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK must be 1 or unset")
++	}
++	if natural == "1" {
++		if bin == "" || private == "" || out == "" || !filepath.IsAbs(bin) || !filepath.IsAbs(private) || !filepath.IsAbs(out) {
++			t.Fatal("natural browser demo requires absolute BIN, PRIVATE and OUT paths")
++		}
++		info, err := os.Stat(bin)
++		if err != nil || !info.Mode().IsRegular() {
++			t.Fatal("natural browser demo BIN must be an existing regular file")
++		}
++		if filepath.Clean(private) == filepath.Clean(out) {
++			t.Fatal("demo PRIVATE and OUT must be separate directories")
++		}
++	} else if private != "" {
++		t.Fatal("browser pauses require explicit AGENTBUS_QUEUED_DEMO_NATURAL_CLOCK=1")
++	}
++	clockMode, clockSkew := "injected", 120000
++	if natural == "1" {
++		clockMode, clockSkew = "natural", 0
++	}
++	t.Setenv("AGENTBUS_TEST_CLOCK_SKEW_MS", "")
++	if bin == "" {
++		bin = built(t)
 +	}
 +	for _, dir := range []string{private, out} {
 +		if dir != "" {
@@ -741,12 +770,47 @@ index 0000000..7bf13c1
 +		t.Fatal("A must own an open workspace with recorded unapplied work")
 +	}
 +	stop(a)
-+	// Observe control's freshness fact, rather than choosing a sleep. This
-+	// also works against the published binary with no test-clock hook.
-+	testwait.Until(t, "A offline while B remains online", func() bool {
-+		ra, rb, _ = runners()
-+		return !ra.Online && rb.Online
-+	})
++	if natural == "1" {
++		// Explicit browser-only mode observes inventory presence on its
++		// natural clock, as the original published/candidate demo did.
++		testwait.Until(t, "A offline while B remains online", func() bool {
++			ra, rb, _ = runners()
++			return !ra.Online && rb.Online
++		})
++	} else {
++		// The gate moves time through the supported clock instead of
++		// waiting out RunnerFresh. Stop idle B too, then reconnect its
++		// same identity after control's restart.
++		stop(b)
++		stop(server)
++		processLogs["control-initial.log"] = server
++		processLogs["runner-b-initial.log"] = b
++		t.Setenv("AGENTBUS_TEST_CLOCK_SKEW_MS", "120000")
++		server = startProc(t, bin, serverHome, bins, "server", "-listen", addr, "-replay=false")
++		oldWS := c.ws
++		c = waitService(t, server, addr, serverHome)
++		c.ws = oldWS
++		b = startRunner(homeB, folderB, "Machine B", "B")
++		processLogs["control.log"], processLogs["runner-b.log"] = server, b
++		testwait.Until(t, "B to report after control's queue clock advances", func() bool {
++			ra, rb, _ = runners()
++			return ra.ID == runnerA && rb.ID == runnerB && ra.Machine == machineA && rb.Machine == machineB &&
++				!ra.LastSeen.IsZero() && rb.LastSeen.Sub(ra.LastSeen) > queue.RunnerFresh
++		})
++		var offline struct {
++			Error string `json:"error"`
++		}
++		code, raw := c.call("POST", "/api/v0/folders", map[string]string{
++			"folder": "~/queued-copy-clock-probe", "machine": machineA, "idempotency_key": "queued-copy-clock-probe",
++		}, &offline)
++		if code != http.StatusServiceUnavailable || !strings.Contains(offline.Error, machineA) || !strings.Contains(offline.Error, "offline") {
++			t.Fatalf("advanced queue clock did not mark A offline for machine selection: HTTP %d", code)
++		}
++		writeJSON(out, "clock-api.json", map[string]any{
++			"queue_clock_skew_ms": clockSkew, "machine_a": ra, "machine_b": rb,
++			"machine_selection_status": code, "machine_selection_reply": json.RawMessage(raw),
++		})
++	}
 +	var pending started
 +	if code, _ := c.call("POST", "/api/v0/turns", map[string]any{"session": sessionA, "agent": "claude", "prompt": "continue A"}, &pending); code != http.StatusAccepted || pending.Turn == "" || pending.Session != sessionA {
 +		t.Fatalf("queue A turn: HTTP %d", code)
@@ -794,8 +858,11 @@ index 0000000..7bf13c1
 +			t.Fatal("turn list did not contain the pending turn exactly once")
 +		}
 +		ra, rb, runnerRaw := runners()
-+		if ra.ID != runnerA || rb.ID != runnerB || ra.Machine != machineA || rb.Machine != machineB || !rb.Online || ra.Online != (state != "queued") {
-+			t.Fatalf("%s changed machine identity or online state", stage)
++		if ra.ID != runnerA || rb.ID != runnerB || ra.Machine != machineA || rb.Machine != machineB || !rb.Online {
++			t.Fatalf("%s changed machine identity or B's online state", stage)
++		}
++		if natural == "1" && ra.Online != (state != "queued") {
++			t.Fatalf("%s did not retain the natural inventory presence observation", stage)
 +		}
 +		workspaceRaw := read("/api/v0/workspaces/"+wsA, &ws)
 +		if ws.Machine != machineA || ws.Closed != nil {
@@ -807,13 +874,16 @@ index 0000000..7bf13c1
 +		writeJSON(out, stage+"-runners.json", runnerRaw)
 +		writeJSON(out, stage+"-workspace.json", workspaceRaw)
 +		t.Logf("QUEUED_COPY_MACHINE %s", queuedMachineJSON(t, map[string]any{
-+			"stage": stage, "expect": expect, "turn": one.Turn,
++			"stage": stage, "expect": expect, "clock_mode": clockMode, "queue_clock_skew_ms": clockSkew, "turn": one.Turn,
 +			"machine_a": ra, "machine_b": rb, "workspace": wsA, "control_turn": control.Turn,
 +		}))
 +		return one.Turn
 +	}
 +	writeJSON(out, "version-api.json", version)
-+	writeJSON(out, "provenance.json", map[string]any{"binary_version": strings.TrimSpace(string(versionBytes)), "expect": expect})
++	writeJSON(out, "provenance.json", map[string]any{
++		"binary_version": strings.TrimSpace(string(versionBytes)), "expect": expect,
++		"clock_mode": clockMode, "queue_clock_skew_ms": clockSkew,
++	})
 +	snapshot("waiting", "queued")
 +	writeJSON(private, "connection.json", map[string]string{
 +		"address": c.base, "token": c.token, "session": sessionA, "turn": pending.Turn,
@@ -912,6 +982,11 @@ index 0000000..7bf13c1
 +		t.Fatal(err)
 +	}
 +	defer db.Close()
++	var clockProbeJobs int
++	if err := db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE idem_key = ?`,
++		queue.FolderKeyPrefix+"queued-copy-clock-probe").Scan(&clockProbeJobs); err != nil || clockProbeJobs != 0 {
++		t.Fatalf("offline machine-selection probe created %d jobs: %v", clockProbeJobs, err)
++	}
 +	for turn, owner := range map[string]string{prepared.Turn: runnerA, pending.Turn: runnerA, control.Turn: runnerB} {
 +		var total, onOwner int
 +		if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(a.runner = ?), 0)
@@ -934,6 +1009,7 @@ index 0000000..7bf13c1
 +		"passed": true, "same_turn": pending.Turn, "copy_owner": runnerA,
 +		"b_positive_control": control.Turn, "vendor_calls": gotCalls,
 +		"one_attempt_per_turn_on_owner": true, "base_folders_unchanged": true,
++		"clock_mode": clockMode, "queue_clock_skew_ms": clockSkew, "clock_probe_jobs": clockProbeJobs,
 +	})
 +	t.Log("QUEUED_COPY_MACHINE_ASSERTIONS_PASSED")
 +}
@@ -955,10 +1031,11 @@ index 0000000..7bf13c1
 +}
 +
 +type queuedMachineRunner struct {
-+	ID      string `json:"id"`
-+	Name    string `json:"name"`
-+	Machine string `json:"machine"`
-+	Online  bool   `json:"online"`
++	ID       string    `json:"id"`
++	Name     string    `json:"name"`
++	Machine  string    `json:"machine"`
++	Online   bool      `json:"online"`
++	LastSeen time.Time `json:"last_seen"`
 +}
 +
 +func queuedMachineJSON(t *testing.T, value any) string {
