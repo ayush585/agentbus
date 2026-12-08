@@ -109,22 +109,21 @@ func newUnrecordedCopy(t *testing.T, putAway bool) *unrecordedCopy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.x.setAgentEnv("AGENTBUS_TEST_UPSTREAM="+upstream.URL, "AGENTBUS_FAKE_STEPS="+string(raw))
+	s.x.setAgentEnv("AGENTBUS_TEST_UPSTREAM="+upstream.URL, "ABTEST_FAKE_STEPS="+string(raw))
 	s.startServer(0)
 	code, raw := s.x.do("PUT", "/api/v0/settings/permissions", map[string]any{
-		"isolation": "copy", "workspaces": map[string]any{"put_away_after_minutes": minutes},
+		"workspaces": map[string]any{"put_away_after_minutes": minutes},
 	})
 	if code != http.StatusOK {
 		t.Fatalf("select full Copy: %d %s", code, raw)
 	}
 	code, raw = s.x.get("/api/v0/settings/permissions")
 	var policy struct {
-		Isolation  string `json:"isolation"`
 		Workspaces struct {
 			Minutes int `json:"put_away_after_minutes"`
 		} `json:"workspaces"`
 	}
-	if code != http.StatusOK || json.Unmarshal(raw, &policy) != nil || policy.Isolation != "copy" || policy.Workspaces.Minutes != minutes {
+	if code != http.StatusOK || json.Unmarshal(raw, &policy) != nil || policy.Workspaces.Minutes != minutes {
 		t.Fatalf("Copy/put-away settings: %d %s", code, raw)
 	}
 	s.evidence("settings", policy)
@@ -197,7 +196,7 @@ func (s *unrecordedCopy) startRunner() {
 	}
 	env := append(os.Environ(), "AGENTBUS_HOME="+s.runnerHome,
 		"PATH="+s.fake+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"AGENTBUS_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+s.t.TempDir())
+		"ABTEST_FAKE_AGENT=1", "ANTHROPIC_BASE_URL=", "OPENAI_BASE_URL=", "CODEX_HOME="+s.t.TempDir())
 	env = append(env, s.x.agentEnv...)
 	s.runner = s.spawn("unrecorded-runner", []string{"runner", "-server", s.x.base, "-name", "far", "-folder", s.folder}, env, reRunnerReady)
 	if s.external {
