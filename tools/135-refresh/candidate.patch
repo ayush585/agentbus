@@ -1,0 +1,313 @@
+diff --git a/changes/scoped-continuation.changed.md b/changes/scoped-continuation.changed.md
+new file mode 100644
+index 0000000..2ac42da
+--- /dev/null
++++ b/changes/scoped-continuation.changed.md
+@@ -0,0 +1 @@
++- Starting a turn no longer scans run history from other sessions.
+diff --git a/store/holds_bench_test.go b/store/holds_bench_test.go
+new file mode 100644
+index 0000000..2e844fb
+--- /dev/null
++++ b/store/holds_bench_test.go
+@@ -0,0 +1,151 @@
++package store
++
++import (
++	"encoding/json"
++	"fmt"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/event"
++)
++
++// Benchmarks of finding open holds (#128): a session's next turn
++// (Continuation), the sweep's OpenHolds, and the write every index costs.
++//
++//	go test ./store -run '^$' -bench 'Continuation|OpenHolds|Append' -benchmem -count 6
++//
++// The store has turns completed turns across sessions of ten turns each, and
++// a target session of 50 completed turns and one open, among them. inner is
++// how many model calls the target's turns hold between them: events of the
++// session that are not run events.
++
++const (
++	benchTarget = "ses_target"
++	targetTurns = 50
++)
++
++var holdsWorkloads = []struct{ turns, inner int }{
++	{10_000, 0}, {50_000, 0}, // history across sessions grows
++	{10_000, 10_000}, {10_000, 50_000}, // the target session's own calls grow
++}
++
++// seedHolds makes the store of the workload, in one transaction (Append would
++// write the same rows, one transaction each), and opens it again so that its
++// last seq is read as on a service's start.
++func seedHolds(b testing.TB, turns, inner int) *Store {
++	b.Helper()
++	path := filepath.Join(b.TempDir(), "events.db")
++	s, err := Open(path)
++	if err != nil {
++		b.Fatal(err)
++	}
++	tx, err := s.w.Begin()
++	if err != nil {
++		b.Fatal(err)
++	}
++	ins, err := tx.Prepare(`INSERT INTO events(seq, session, turn, kind, time, client, data) VALUES(?, ?, ?, ?, ?, ?, ?)`)
++	if err != nil {
++		b.Fatal(err)
++	}
++	var seq int64
++	put := func(e event.Event) {
++		seq++
++		e.Seq, e.ID, e.Time = seq, fmt.Sprintf("evt_%016x", seq), t0.Add(time.Duration(seq)*time.Millisecond)
++		data, err := json.Marshal(e)
++		if err != nil {
++			b.Fatal(err)
++		}
++		if _, err := ins.Exec(e.Seq, e.Session, e.Turn, string(e.Kind), e.Time.UnixNano(), e.Client, string(data)); err != nil {
++			b.Fatal(err)
++		}
++	}
++	turn := func(session, id string, calls int, ended bool) {
++		put(event.Event{Kind: event.TurnStarted, Session: session, Turn: id, Harness: "claude", Folder: "/w"})
++		put(event.Event{Kind: event.RunStarted, Session: session, Turn: id, Hold: "h_" + id, Harness: "claude", Folder: "/w"})
++		for range calls {
++			put(event.Event{Kind: event.ModelRequested, Session: session, Turn: id, Client: "claude-cli/2.1.318"})
++		}
++		if ended {
++			put(event.Event{Kind: event.RunEnded, Session: session, Turn: id, Hold: "h_" + id, ResumeID: "r_" + id})
++		}
++	}
++	others := turns - targetTurns
++	every := max(others/targetTurns, 1)
++	calls := inner / (targetTurns + 1)
++	done := 0
++	for j := range others {
++		if j%every == 0 && done < targetTurns {
++			turn(benchTarget, fmt.Sprintf("trn_t%04d", done), calls, true)
++			done++
++		}
++		turn(fmt.Sprintf("ses_%06d", j/10), fmt.Sprintf("trn_%08d", j), 1, true)
++	}
++	for ; done < targetTurns; done++ {
++		turn(benchTarget, fmt.Sprintf("trn_t%04d", done), calls, true)
++	}
++	turn(benchTarget, "trn_open", inner-calls*targetTurns, false)
++	if err := tx.Commit(); err != nil {
++		b.Fatal(err)
++	}
++	if err := s.Close(); err != nil {
++		b.Fatal(err)
++	}
++	if s, err = Open(path); err != nil {
++		b.Fatal(err)
++	}
++	b.Cleanup(func() { _ = s.Close() })
++	// The one hold open in the store is the target's.
++	holds, err := s.OpenHolds(s.Last())
++	if want := []OpenHold{{Session: benchTarget, Hold: "h_trn_open", Turn: "trn_open"}}; err != nil || !reflect.DeepEqual(holds, want) {
++		b.Fatalf("open holds %+v err %v, want %+v", holds, err, want)
++	}
++	return s
++}
++
++// BenchmarkContinuation is what a session's next turn reads, up to three
++// times per turn (POST /api/v0/turns, then run's next before and after it
++// takes the session's slot).
++func BenchmarkContinuation(b *testing.B) {
++	for _, w := range holdsWorkloads {
++		b.Run(fmt.Sprintf("turns=%d/inner=%d", w.turns, w.inner), func(b *testing.B) {
++			s := seedHolds(b, w.turns, w.inner)
++			b.ReportAllocs()
++			for b.Loop() {
++				c, err := s.Continuation(benchTarget)
++				if err != nil || !c.Open || c.Harness != "claude" {
++					b.Fatalf("continuation %+v err %v, want open on claude", c, err)
++				}
++			}
++		})
++	}
++}
++
++// BenchmarkOpenHolds is the read of every session's holds: the sweep's (once
++// a second), a snapshot's and a start's.
++func BenchmarkOpenHolds(b *testing.B) {
++	for _, w := range holdsWorkloads[:2] {
++		b.Run(fmt.Sprintf("turns=%d/inner=%d", w.turns, w.inner), func(b *testing.B) {
++			s := seedHolds(b, w.turns, w.inner)
++			b.ReportAllocs()
++			for b.Loop() {
++				if holds, err := s.OpenHolds(s.Last()); err != nil || len(holds) != 1 {
++					b.Fatalf("open holds %+v err %v, want one", holds, err)
++				}
++			}
++		})
++	}
++}
++
++// BenchmarkAppend is one model call stored into the target session: what each
++// index of events adds to every write.
++func BenchmarkAppend(b *testing.B) {
++	s := seedHolds(b, 10_000, 0)
++	b.ReportAllocs()
++	for b.Loop() {
++		if _, _, err := s.Append(event.Event{ID: "evt_b", Kind: event.ModelRequested, Session: benchTarget, Turn: "trn_open", Time: t0}); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
+diff --git a/store/store.go b/store/store.go
+index 4021b4c..d7bf2d7 100644
+--- a/store/store.go
++++ b/store/store.go
+@@ -856,15 +856,11 @@ func (s *Store) Continuation(id string) (Continuation, error) {
+ 	}
+ 	c.Harness, c.Folder, c.FolderRef, c.ResumeID = agent.String, folder.String, folderRef.String, resume.String
+ 	c.AgentID, c.Access, c.KeyEnv, c.Model = ids.AgentID(agentID.String), access.String, keyEnv.String, model.String
+-	holds, err := s.OpenHolds(s.Last())
++	holds, err := s.openHoldsOfSession(id, s.Last())
+ 	if err != nil {
+ 		return c, err
+ 	}
+-	for _, h := range holds {
+-		if h.Session == id {
+-			c.Open = true
+-		}
+-	}
++	c.Open = len(holds) > 0
+ 	return c, nil
+ }
+ 
+@@ -1016,11 +1012,28 @@ type OpenHold struct {
+ 
+ // OpenHolds lists the holds opened and not closed, up to seq hi.
+ func (s *Store) OpenHolds(hi int64) ([]OpenHold, error) {
+-	rows, err := s.r.Query(`SELECT session, json_extract(data, '$.hold') AS hold, MAX(turn) FROM events
+-		WHERE seq <= ? AND kind IN ('run.started', 'run.ended')
++	return s.openHolds(openHoldsWhere(`seq <= ?`), hi)
++}
++
++// openHoldsOfSession is OpenHolds of one session: it reads that session's
++// run events only, so a next turn's cost does not grow with other sessions.
++func (s *Store) openHoldsOfSession(session string, hi int64) ([]OpenHold, error) {
++	return s.openHolds(openHoldsWhere(`session = ? AND seq <= ?`), session, hi)
++}
++
++// openHoldsWhere is the query of OpenHolds over the run events that match
++// where. A hold is open while it has a run.started and no run.ended, counted
++// by session and hold, so one hold id in two sessions is two holds.
++func openHoldsWhere(where string) string {
++	return `SELECT session, json_extract(data, '$.hold') AS hold, MAX(turn) FROM events
++		WHERE ` + where + ` AND kind IN ('run.started', 'run.ended')
+ 		GROUP BY session, hold
+ 		HAVING SUM(kind = 'run.started') > 0 AND SUM(kind = 'run.ended') = 0
+-		ORDER BY MIN(seq)`, hi)
++		ORDER BY MIN(seq)`
++}
++
++func (s *Store) openHolds(query string, args ...any) ([]OpenHold, error) {
++	rows, err := s.r.Query(query, args...)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("store: read holds: %w", err)
+ 	}
+diff --git a/store/store_test.go b/store/store_test.go
+index c244897..5324ef4 100644
+--- a/store/store_test.go
++++ b/store/store_test.go
+@@ -380,6 +380,90 @@ func TestOpenCountsHoldsByID(t *testing.T) {
+ 	}
+ }
+ 
++// A next turn reads its own session's holds (#128), and they are what
++// OpenHolds says of that session: one hold id in two sessions is two holds,
++// each closed by its own session's run.ended, at every seq cutoff.
++func TestSessionHoldsAreOpenHoldsOfTheSession(t *testing.T) {
++	s := newStore(t)
++	inTurn := func(kind event.Kind, session, id, turn string) event.Event {
++		e := hold(kind, session, id)
++		e.Turn = turn
++		return e
++	}
++	mustAppend(t, s, inTurn(event.RunStarted, "a", "h", "a1"))
++	mustAppend(t, s, inTurn(event.RunStarted, "b", "h", "b1"))
++	mustAppend(t, s, inTurn(event.RunEnded, "b", "h", "b1"))
++	mustAppend(t, s, ev(event.ModelRequested, "b"))
++	mustAppend(t, s, inTurn(event.RunStarted, "c", "h2", "c1"))
++	mustAppend(t, s, inTurn(event.RunStarted, "a", "h3", "a2"))
++	mustAppend(t, s, inTurn(event.RunEnded, "a", "h3", "a2"))
++	mustAppend(t, s, ev(event.RunStarted, "old")) // an older store's run without a hold
++	for _, id := range []string{"a", "b", "c", "old", "none"} {
++		for hi := int64(0); hi <= s.Last(); hi++ {
++			all, err := s.OpenHolds(hi)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var want []OpenHold
++			for _, h := range all {
++				if h.Session == id {
++					want = append(want, h)
++				}
++			}
++			got, err := s.openHoldsOfSession(id, hi)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if !reflect.DeepEqual(got, want) {
++				t.Fatalf("session %s up to %d: holds %+v, OpenHolds says %+v", id, hi, got, want)
++			}
++		}
++	}
++	open := func(id string) bool {
++		t.Helper()
++		c, err := s.Continuation(id)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return c.Open
++	}
++	if !open("a") || open("b") || !open("c") || !open("old") || open("none") {
++		t.Fatalf("open a %v b %v c %v old %v none %v, want true false true true false",
++			open("a"), open("b"), open("c"), open("old"), open("none"))
++	}
++	mustAppend(t, s, inTurn(event.RunEnded, "a", "h", "a1"))
++	if open("a") || !open("c") {
++		t.Fatalf("after a's h closed: open a %v c %v, want false true", open("a"), open("c"))
++	}
++}
++
++// The session's holds are read through events_session_kind: its run events
++// only, however many model calls the session holds (#128). The store runs no
++// ANALYZE, so the plan does not depend on what the store holds.
++func TestSessionHoldsReadOnlyRunEvents(t *testing.T) {
++	s := newStore(t)
++	rows, err := s.r.Query(`EXPLAIN QUERY PLAN `+openHoldsWhere(`session = ? AND seq <= ?`), "s", 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer rows.Close()
++	var plan []string
++	for rows.Next() {
++		var id, parent, unused int
++		var detail string
++		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
++			t.Fatal(err)
++		}
++		plan = append(plan, detail)
++	}
++	if err := rows.Err(); err != nil {
++		t.Fatal(err)
++	}
++	if got := strings.Join(plan, "; "); !strings.Contains(got, "USING INDEX events_session_kind (session=? AND kind=?") {
++		t.Fatalf("plan %q, want a search of events_session_kind by session and kind", got)
++	}
++}
++
+ // Only a run's child makes a session open. The guess that a model call in the
+ // last 30 minutes meant open is gone.
+ func TestOpenOnlyWhileARunsChildRuns(t *testing.T) {

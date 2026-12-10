@@ -1,0 +1,50 @@
+name: Verify PR 135 against AgentBus 0.6.15 main
+on:
+  push:
+    branches: [codex/135-refresh-41d705b-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Reconstruct and check the exact source tree
+        run: |
+          carrier="$PWD"
+          candidate="$RUNNER_TEMP/agentbus-135-candidate"
+          base=41d705b2cfbebf259072ba3bcb771b4e57efdc89
+          tree=2ab091de2f7730122495b8befb6af7764dbea37f
+          git worktree add --detach "$candidate" "$base"
+          cd "$candidate"
+          git apply --index "$carrier/tools/135-refresh/candidate.patch"
+          git diff --cached --check
+          test "$(git write-tree)" = "$tree"
+          git diff --exit-code
+          printf 'Base %s\nTested tree %s\n' "$base" "$tree"
+      - name: Run focused store and event-stream tests
+        run: |
+          cd "$RUNNER_TEMP/agentbus-135-candidate"
+          go test -v -race -tags integration -count=3 -run '^TestSessionHolds' ./store
+          go test -v -race -tags integration -count=3 -run '^TestCustomEventStoredAndStreamed$' ./api
+      - name: Run unchanged make gate on the same tree
+        run: |
+          cd "$RUNNER_TEMP/agentbus-135-candidate"
+          make gate
+          test "$(git write-tree)" = 2ab091de2f7730122495b8befb6af7764dbea37f
+          git diff --exit-code
+          ./agentbus version
