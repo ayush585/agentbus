@@ -285,7 +285,7 @@ index fc8be5a..8a1f468 100644
  	e := s.putAway(applied)
  	if e.Kind != event.WorkspaceClosed || !s.closed() {
 diff --git a/isolation/copy.go b/isolation/copy.go
-index e171c15..819a6b0 100644
+index e171c15..72478d5 100644
 --- a/isolation/copy.go
 +++ b/isolation/copy.go
 @@ -49,7 +49,7 @@ func (copyBackend) Open(r Request) (*Space, error) {
@@ -306,7 +306,7 @@ index e171c15..819a6b0 100644
  		return nil, err // a copy of its own, never moved aside for a new one
  	}
  	s := &Space{ID: r.ID, Backend: Copy, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir, stop: ctxOf(r)}
-@@ -272,8 +272,8 @@ func (copyBackend) Diff(s *Space, from, to string) (workspace.Changes, error) {
+@@ -272,11 +272,20 @@ func (copyBackend) Diff(s *Space, from, to string) (workspace.Changes, error) {
  // RestoreTo resets the copy's working files to checkpoint name through the
  // copy's private git repo (reset --hard, then clean, then the restrictive modes
  // git cannot store). Only the copy under s.Dir is touched, never the person's
@@ -317,7 +317,19 @@ index e171c15..819a6b0 100644
  // A copy without a shadow repo (a snapshot copy, or one made before this)
  // cannot be reset, and its Discard is refused.
  func (copyBackend) RestoreTo(s *Space, name string) error {
-@@ -423,7 +423,7 @@ func openSnapshot(r Request) (*Space, error) {
++	if s.hasShadow() {
++		return s.discardShadow(context.Background(), name)
++	}
++	return ErrNoRestore
++}
++
++// RollbackUpdate keeps the existing in-place rollback for a merge whose
++// changesets could not be published. Staged Discard is a separate operation.
++func (copyBackend) RollbackUpdate(s *Space, name string) error {
+ 	if s.hasShadow() {
+ 		return s.restoreShadow(context.Background(), name)
+ 	}
+@@ -423,7 +432,7 @@ func openSnapshot(r Request) (*Space, error) {
  	}
  	if s, err := Load(r.Workdir, filepath.Join(r.Workdir, r.ID)); err == nil {
  		return s, nil // a retry of the job that made it
@@ -328,10 +340,10 @@ index e171c15..819a6b0 100644
  	s := &Space{ID: r.ID, Backend: Copy, Ref: r.Ref, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir,
 diff --git a/isolation/discard.go b/isolation/discard.go
 new file mode 100644
-index 0000000..7f5c8c1
+index 0000000..a31c228
 --- /dev/null
 +++ b/isolation/discard.go
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,267 @@
 +package isolation
 +
 +// Discard prepares a whole replacement, including the private checkpoint
@@ -359,6 +371,22 @@ index 0000000..7f5c8c1
 +var ErrDiscardRecovery = errors.New("isolation: the interrupted discard could not be recovered; the original copy is still saved")
 +
 +var errDiscardStage = errors.New("isolation: a safe replacement for discard could not be prepared")
++
++func (s *Space) discardShadow(ctx context.Context, name string) error {
++	unlock := lock(s)
++	defer unlock()
++	if err := s.recoverDiscard(); err != nil {
++		return err
++	}
++	list, err := s.shadowCheckpoints(ctx)
++	if err != nil {
++		return err
++	}
++	if _, ok := findCheckpoint(list, name); !ok {
++		return ErrNoCheckpoint
++	}
++	return s.stageDiscard(ctx, name)
++}
 +
 +func (s *Space) discardDir() string { return filepath.Join(s.Workdir, ".discard", s.ID) }
 +
@@ -776,10 +804,10 @@ index c438bec..7deebf5 100644
  	}
  	ctx := ctxOf(r)
 diff --git a/isolation/gitshadow.go b/isolation/gitshadow.go
-index 1d89b08..bc0c7c1 100644
+index 1d89b08..f8baaf9 100644
 --- a/isolation/gitshadow.go
 +++ b/isolation/gitshadow.go
-@@ -985,14 +985,14 @@ func (s *Space) gitDiff(ctx context.Context, from, to string) (workspace.Changes
+@@ -985,11 +985,8 @@ func (s *Space) gitDiff(ctx context.Context, from, to string) (workspace.Changes
  	return c, nil
  }
  
@@ -788,26 +816,35 @@ index 1d89b08..bc0c7c1 100644
 -// hard reset, then a clean of files and nested repos a dropped turn added.
 -// The chmod first lets clean remove read-only directories. Failures after
 -// the hard reset starts may leave the copy partially reset.
-+// restoreShadow prepares Discard in a separate copy and checkpoint store.
-+// A failed reset or prune cannot remove the original working files.
++// restoreShadow rolls back an update in place. Discard instead prepares
++// replacement files and metadata before changing either (discardShadow).
  func (s *Space) restoreShadow(ctx context.Context, name string) error {
  	unlock := lock(s)
  	defer unlock()
-+	if err := s.recoverDiscard(); err != nil {
-+		return err
-+	}
- 	list, err := s.shadowCheckpoints(ctx)
- 	if err != nil {
- 		return err
-@@ -1002,7 +1002,7 @@ func (s *Space) restoreShadow(ctx context.Context, name string) error {
- 		// discarded one whose ref lingered must not resurrect its commit.
- 		return ErrNoCheckpoint
+diff --git a/isolation/gitupdate_test.go b/isolation/gitupdate_test.go
+index eb07e81..d4014b3 100644
+--- a/isolation/gitupdate_test.go
++++ b/isolation/gitupdate_test.go
+@@ -200,9 +200,18 @@ func TestUpdatePriorHeadUndoesTheMerge(t *testing.T) {
+ 		t.Fatal("the merge did not bring theirs.txt into the copy")
  	}
--	return s.resetTo(ctx, name)
-+	return s.stageDiscard(ctx, name)
- }
- 
- // resetTo resets the copy's work tree to the checkpoint name and prunes the
+ 	// Undo: restore to the pre-update head drops the merge, keeps the session's work.
+-	if err := b.RestoreTo(s, res.PriorHead); err != nil {
++	// Rollback is not staged Discard: a merge that control cannot record must
++	// still be undone when an unreadable new file cannot be backed up.
++	fixture(t, s.Dir, map[string]string{"unrecorded-merge.tmp": "temporary merge work"})
++	if err := os.Chmod(filepath.Join(s.Dir, "unrecorded-merge.tmp"), 0); err != nil {
+ 		t.Fatal(err)
+ 	}
++	if err := b.RollbackUpdate(s, res.PriorHead); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(filepath.Join(s.Dir, "unrecorded-merge.tmp")); !os.IsNotExist(err) {
++		t.Fatal("rollback did not clean the temporary merge work")
++	}
+ 	if _, err := os.Stat(filepath.Join(s.Dir, "theirs.txt")); !os.IsNotExist(err) {
+ 		t.Fatal("restoring the prior head did not undo the merge (theirs.txt remains)")
+ 	}
 diff --git a/isolation/inturn_test.go b/isolation/inturn_test.go
 index 2e5fc37..166a00a 100644
 --- a/isolation/inturn_test.go
@@ -837,10 +874,31 @@ index 2e5fc37..166a00a 100644
  		t.Fatalf("after the discard: %s", out)
  	}
 diff --git a/isolation/isolation.go b/isolation/isolation.go
-index 4a0e655..63f2421 100644
+index 4a0e655..7a086c9 100644
 --- a/isolation/isolation.go
 +++ b/isolation/isolation.go
-@@ -502,6 +502,13 @@ func Load(workdir, dir string) (*Space, error) {
+@@ -97,6 +97,10 @@ type Backend interface {
+ 	// the copy side of Discard. A backend that cannot do it yet returns
+ 	// ErrNoRestore, and the person's real folder is never touched.
+ 	RestoreTo(s *Space, name string) error
++	// RollbackUpdate undoes an update whose merged changesets could not be
++	// published. Unlike Discard it must restore the pre-update head, not
++	// preserve an unrecorded merge as a failed Discard preserves edits.
++	RollbackUpdate(s *Space, name string) error
+ 	// UpdateFrom brings the person's folders as they are now (folders finds
+ 	// each by its reference) into the copy by a three-way merge: base is the checkpoint the folder last
+ 	// matched (the last applied one, or Base), the copy's head is "ours", and a
+@@ -439,6 +443,9 @@ func (f fallback) Checkpoint(s *Space, name string) (Checkpoint, error) {
+ }
+ func (f fallback) Checkpoints(s *Space) ([]Checkpoint, error) { return f.own(s).Checkpoints(s) }
+ func (f fallback) RestoreTo(s *Space, name string) error      { return f.own(s).RestoreTo(s, name) }
++func (f fallback) RollbackUpdate(s *Space, name string) error {
++	return f.own(s).RollbackUpdate(s, name)
++}
+ func (f fallback) UpdateFrom(s *Space, base string, folders FolderPaths, merge bool) (UpdateResult, error) {
+ 	return f.own(s).UpdateFrom(s, base, folders, merge)
+ }
+@@ -502,6 +509,13 @@ func Load(workdir, dir string) (*Space, error) {
  	if err != nil {
  		return nil, err
  	}
@@ -855,7 +913,7 @@ index 4a0e655..63f2421 100644
  	if err != nil || !s.oldGit() {
  		return s, err
 diff --git a/isolation/overlay_linux.go b/isolation/overlay_linux.go
-index df0b606..6a72ca1 100644
+index df0b606..c1c1b40 100644
 --- a/isolation/overlay_linux.go
 +++ b/isolation/overlay_linux.go
 @@ -80,7 +80,7 @@ func (overlayBackend) Open(r Request) (*Space, error) {
@@ -867,6 +925,30 @@ index df0b606..6a72ca1 100644
  		return nil, err // a copy of its own, never moved aside for a new one
  	}
  	if why := overlayWhy(r.Workdir); why != "" {
+@@ -242,7 +242,8 @@ func (overlayBackend) Diff(s *Space, from, to string) (workspace.Changes, error)
+ 
+ // RestoreTo is not built for the overlay backend yet (W3.4 follow-up: reset the
+ // upper layer to the checkpoint's snapshot, then remount).
+-func (overlayBackend) RestoreTo(s *Space, name string) error { return ErrNoRestore }
++func (overlayBackend) RestoreTo(s *Space, name string) error      { return ErrNoRestore }
++func (overlayBackend) RollbackUpdate(s *Space, name string) error { return ErrNoRestore }
+ 
+ // UpdateFrom is not built for the overlay backend: it keeps no private shadow
+ // repo, so there is no three-way merge to run.
+diff --git a/isolation/overlay_other.go b/isolation/overlay_other.go
+index ca393e5..57b8f04 100644
+--- a/isolation/overlay_other.go
++++ b/isolation/overlay_other.go
+@@ -50,7 +50,8 @@ func (overlayBackend) Checkpoints(s *Space) ([]Checkpoint, error) { return check
+ func (overlayBackend) Diff(*Space, string, string) (workspace.Changes, error) {
+ 	return workspace.Changes{}, errOverlayLinux
+ }
+-func (overlayBackend) RestoreTo(*Space, string) error { return errOverlayLinux }
++func (overlayBackend) RestoreTo(*Space, string) error      { return errOverlayLinux }
++func (overlayBackend) RollbackUpdate(*Space, string) error { return errOverlayLinux }
+ func (overlayBackend) UpdateInTurn(*Space, string, FolderPaths) (UpdateResult, error) {
+ 	return UpdateResult{}, ErrNoUpdate
+ }
 diff --git a/isolation/remove.go b/isolation/remove.go
 index f0391c7..79a98f1 100644
 --- a/isolation/remove.go
@@ -896,7 +978,7 @@ index f0391c7..79a98f1 100644
  		return nil
  	}
 diff --git a/runner/runner.go b/runner/runner.go
-index 622fcbd..78cf339 100644
+index 622fcbd..0e6fb79 100644
 --- a/runner/runner.go
 +++ b/runner/runner.go
 @@ -2093,14 +2093,14 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
@@ -931,6 +1013,15 @@ index 622fcbd..78cf339 100644
  		}
  		return refuse("the copy could not be reset to the last applied state, so nothing was discarded", http.StatusInternalServerError)
  	}
+@@ -2234,7 +2234,7 @@ func (r *Runner) updateWork(ctx context.Context, at *attempt) queue.Finish {
+ 	// later apply could write the folder's imported content wrongly.
+ 	undo := func(msg string) queue.Finish {
+ 		if res.PriorHead != "" {
+-			if err := b.RestoreTo(s, res.PriorHead); err != nil {
++			if err := b.RollbackUpdate(s, res.PriorHead); err != nil {
+ 				// The copy could not be reset to its pre-update state, so it may hold
+ 				// the merge control is not recording. Say so rather than report a plain
+ 				// failure: a later turn must not reuse a copy in an unknown state.
 diff --git a/store/applied.go b/store/applied.go
 index 8b4978d..ce66040 100644
 --- a/store/applied.go

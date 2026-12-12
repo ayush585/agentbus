@@ -30,14 +30,14 @@ jobs:
           git fetch https://github.com/StaysUp/agentbus.git refs/pull/383/head
           git checkout --detach 6f47fc409fe666061c97496c5f63b8807c0cf86f
           git apply --index "$RUNNER_TEMP/candidate.patch"
-          test "$(git write-tree)" = ef209aafad8a28e6013aaab92847cf10332773d7
+          test "$(git write-tree)" = 49189624f12789d6e39206ce7bd0fa003907cbac
           git rev-parse HEAD
           git write-tree
           git diff --cached --stat
       - name: State and publication race regressions three times
         run: |
           set -euo pipefail
-          go test -race -tags integration ./isolation ./applied ./store -run 'Test(Discard|UpdateDiscardThatFailsKeepsItsCheckpoints|Unrecorded|InterruptedCopy|BareAndDirect)' -count=3 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/targeted-state.log"
+          go test -race -tags integration ./isolation ./applied ./store -run 'Test(Discard|UpdateDiscardThatFailsKeepsItsCheckpoints|UpdatePriorHeadUndoesTheMerge|Unrecorded|InterruptedCopy|BareAndDirect)' -count=3 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/targeted-state.log"
       - name: Separate process race regressions three times
         run: |
           set -euo pipefail
