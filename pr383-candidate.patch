@@ -46,7 +46,7 @@ index 99bcf68..c35fe72 100644
 +  those edits. A failed reset keeps the original files and checkpoints, and an
 +  interrupted replacement is recovered before the copy is used again.
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
-index fc8be5a..8a1f468 100644
+index fc8be5a..ce92253 100644
 --- a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 @@ -49,6 +49,13 @@ func (p *unrecordedProcess) stop() {
@@ -78,20 +78,7 @@ index fc8be5a..8a1f468 100644
  	}
  	for prompt, list := range steps {
  		steps[prompt] = append(append([]map[string]any{{"call": json.RawMessage(claudeMain("@PROMPT@"))}}, list...),
-@@ -276,7 +285,11 @@ func (s *unrecordedCopy) turn(prompt, want string) string {
- 	body := map[string]any{"agent": "claude", "prompt": prompt, "session": s.session}
- 	if s.session == "" {
- 		delete(body, "session")
--		body["folder_ref"], body["machine"], body["isolate"] = s.ref.Ref, s.ref.Machine, true
-+		if s.workspace != "" {
-+			body["workspace"] = s.workspace
-+		} else {
-+			body["folder_ref"], body["machine"], body["isolate"] = s.ref.Ref, s.ref.Machine, true
-+		}
- 	}
- 	code, st := s.x.startTurnX(body)
- 	if code/100 != 2 || st.Turn == "" {
-@@ -496,7 +509,7 @@ func TestUnrecordedCopySurvivesLegacySnapshot(t *testing.T) {
+@@ -496,7 +505,7 @@ func TestUnrecordedCopySurvivesLegacySnapshot(t *testing.T) {
  	}
  }
  
@@ -100,7 +87,7 @@ index fc8be5a..8a1f468 100644
  	s := newUnrecordedCopy(t, false)
  	s.apply(s.turn("t1", "completed"))
  	failed := s.turn("t2", "failed")
-@@ -523,29 +536,175 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
+@@ -523,29 +532,182 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
  	s.startRunner()
  
  	e := s.x.act(s.workspace, "discard", nil)
@@ -256,7 +243,14 @@ index fc8be5a..8a1f468 100644
 +			// A fresh conversation in the same workspace keeps the fake
 +			// harness's exact prompt; lost-runner own replay adds a transcript
 +			// to a resumed prompt. Require a real new edit before applying.
-+			s.session = ""
++			code, raw = s.x.post("/api/v0/sessions", map[string]any{"workspace": s.workspace})
++			var fresh struct {
++				Session string `json:"session"`
++			}
++			if code != http.StatusCreated || json.Unmarshal(raw, &fresh) != nil || fresh.Session == "" {
++				t.Fatalf("fresh conversation in the same workspace: %d %s", code, raw)
++			}
++			s.session = fresh.Session
 +			s.apply(s.turn("t3", "completed"))
 +			if got := s.file(s.folder, "b.txt"); got != "<absent>" {
 +				t.Fatalf("later Apply brought discarded bytes back: %q", got)
