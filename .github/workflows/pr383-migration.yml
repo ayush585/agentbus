@@ -1,0 +1,41 @@
+name: PR 383 migration regression
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [pr383-migration.patch, .github/workflows/pr383-migration.yml]
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Exact pushed head with regression only
+        run: |
+          set -euo pipefail
+          cp pr383-migration.patch "$RUNNER_TEMP/regression.patch"
+          git fetch https://github.com/ayush585/agentbus.git refs/heads/codex/262-current-main
+          git checkout --detach 53e02b37a3c1637233d09a9e851f1cdd609d10c8
+          git apply --index "$RUNNER_TEMP/regression.patch"
+          test "$(git write-tree)" = 384c87038f6c0bfef9326e274119571f03254072
+          git rev-parse HEAD
+          git write-tree
+      - name: Migration regression three times
+        run: |
+          set -o pipefail
+          go test -race ./jobs -run '^TestMigrateAppliedKeepsInterruptedCopy$' -count=3 -timeout=5m -v 2>&1 | tee "$RUNNER_TEMP/migration.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr383-migration-before
+          path: ${{ runner.temp }}/migration.log
+          retention-days: 14
