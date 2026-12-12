@@ -1,0 +1,917 @@
+diff --git a/api/routes.go b/api/routes.go
+index b52492b..cac3fb9 100644
+--- a/api/routes.go
++++ b/api/routes.go
+@@ -457,9 +457,9 @@ var routes = slices.Concat([]route{
+ 		tag:     "Workspaces",
+ 		summary: "Discard a workspace's unapplied changes",
+ 		idDoc:   "A workspace id (ws_ and 16 hex digits). Another shape gets 404.",
+-		doc: "Drop a sandbox workspace's unapplied changes, including work whose end checkpoint or upload failed: reset its copy to the last applied state, or to the folder as it was first copied when nothing was applied. The person's folder is never touched, and the conversation stays so the agent can try another way. No body is read.\n\n" +
++		doc: "Drop a sandbox workspace's unapplied changes, including work whose end checkpoint or upload failed, or whose runner stopped before recording it: reset its copy to the last applied state, or to the folder as it was first copied when nothing was applied. The person's folder is never touched, and the conversation stays so the agent can try another way. No body is read.\n\n" +
+ 			"One apply or discard runs per workspace, so a discard while an apply or discard of the workspace is still running or waiting is refused with 409. A running TURN does not refuse it: the discard waits behind the turn in the lane, and what it drops is worked out when it runs, so a turn that ran while it waited is dropped and marked too. Nothing unapplied answers 200 with already true.\n\n" +
+-			"Otherwise the reply comes at once: 202 with state queued and event, the id the record gives the discard's outcome. Nothing waits for it to run. When it has, the record holds that event: workspace.discarded, with the turns it dropped (dropped_turns), or workspace.failed, with why the reset could not finish, including whether the copy may already have changed. GET /api/v0/workspaces/{id}/outcome?event= reads it.",
++			"Otherwise the reply comes at once: 202 with state queued and event, the id the record gives the discard's outcome. Nothing waits for it to run. When it has, the record holds that event: workspace.discarded, with the turns it dropped (dropped_turns), or workspace.failed, with why the reset could not finish. A failed reset keeps the original files and checkpoints. An interrupted publication is recovered before the copy is used again; if recovery cannot finish, work is refused and the original copy stays saved on the runner. GET /api/v0/workspaces/{id}/outcome?event= reads it.",
+ 		replies: []reply{ok(200, DiscardState{}, "Nothing to do: already true, nothing was unapplied."),
+ 			ok(202, DiscardState{}, "Queued: event names the outcome the record will hold once the discard has run."),
+ 			badRequest,
+diff --git a/changes/unrecorded-copy.fixed.md b/changes/unrecorded-copy.fixed.md
+index 99bcf68..c35fe72 100644
+--- a/changes/unrecorded-copy.fixed.md
++++ b/changes/unrecorded-copy.fixed.md
+@@ -1,3 +1,4 @@
+-- Automatic cleanup keeps unrecorded workspace edits, including on upgrade
+-  from older workspace snapshots. Discard resets those edits and reports when
+-  a failed reset may already have changed the copy.
++- Automatic cleanup keeps unrecorded workspace edits, including after a runner
++  stops mid-turn and on upgrade from older workspace snapshots. Discard resets
++  those edits. A failed reset keeps the original files and checkpoints, and an
++  interrupted replacement is recovered before the copy is used again.
+diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
+index fc8be5a..7b699bd 100644
+--- a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
++++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
+@@ -49,6 +49,13 @@ func (p *unrecordedProcess) stop() {
+ 	})
+ }
+ 
++func (p *unrecordedProcess) kill() {
++	p.once.Do(func() {
++		_ = p.cmd.Process.Kill()
++		<-p.done
++	})
++}
++
+ type unrecordedCopy struct {
+ 	t                        *testing.T
+ 	x                        *xproc
+@@ -100,9 +107,11 @@ func newUnrecordedCopy(t *testing.T, putAway bool) *unrecordedCopy {
+ 	}
+ 	unrecordedWrite(t, s.x.serverHome, "permissions.toml", fmt.Sprintf("[workspaces]\nput_away_after_minutes = %d\n", minutes))
+ 	steps := map[string][]map[string]any{
+-		"t1": {{"write": "a.txt=ours\n"}},
+-		"t2": {{"write": "b.txt=t2 work\n"}, {"sh": "chmod 0 data", "out": s.shellOut}},
+-		"t3": {{"write": "c.txt=t3\n"}},
++		"t1":          {{"write": "a.txt=ours\n"}},
++		"t2":          {{"write": "b.txt=t2 work\n"}, {"sh": "chmod 0 data", "out": s.shellOut}},
++		"t3":          {{"write": "c.txt=t3\n"}},
++		"interrupted": {{"write": "b.txt=interrupted work\n"}, {"wait": filepath.Join(s.folder, "release")}},
++		"clean":       {},
+ 	}
+ 	for prompt, list := range steps {
+ 		steps[prompt] = append(append([]map[string]any{{"call": json.RawMessage(claudeMain("@PROMPT@"))}}, list...),
+@@ -496,7 +505,7 @@ func TestUnrecordedCopySurvivesLegacySnapshot(t *testing.T) {
+ 	}
+ }
+ 
+-func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
++func TestUnrecordedCopyFailedPrunePreservesBytes(t *testing.T) {
+ 	s := newUnrecordedCopy(t, false)
+ 	s.apply(s.turn("t1", "completed"))
+ 	failed := s.turn("t2", "failed")
+@@ -523,29 +532,168 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
+ 	s.startRunner()
+ 
+ 	e := s.x.act(s.workspace, "discard", nil)
+-	if got := s.file(s.copyDir(), "b.txt"); got != "<absent>" {
+-		t.Fatalf("fixture did not reach a destructive reset: b.txt = %q", got)
++	if got := s.file(s.copyDir(), "b.txt"); got != "t2 work\n" {
++		t.Errorf("FAILED_DISCARD_LOST_BYTES: b.txt = %q, want original bytes %q", got, "t2 work\n")
+ 	}
+ 	if e.Kind != event.WorkspaceFailed || e.Failed == nil || e.Failed.Action != "discard" ||
+-		!strings.Contains(e.Failed.Error, "Some changes may already have been discarded") {
+-		t.Errorf("failed reset did not report possible changes: %+v", e.Failed)
++		e.Failed.Error == "" {
++		t.Errorf("failed reset did not explain the failure: %+v", e.Failed)
+ 	}
+ 	if got := s.file(s.folder, "a.txt"); got != "ours\n" || s.file(s.folder, "b.txt") != "<absent>" {
+ 		t.Fatalf("reset touched the person's folder: a.txt = %q", got)
+ 	}
+-	// The failed outcome must leave the marker: a second discard can still
+-	// queue a reset even though the first attempt removed the copy's file.
++	// Retry after removing only the obstruction, without recreating b.txt.
+ 	git("", "update-ref", "-d", ref)
+ 	e = s.x.act(s.workspace, "discard", nil)
+ 	if e.Kind != event.WorkspaceDiscarded || e.Discarded == nil || !slices.Contains(e.Discarded.DroppedTurns, failed) {
+ 		t.Fatalf("retry did not settle the failed turn: %+v", e)
+ 	}
++	if got := s.file(s.copyDir(), "b.txt"); got != "<absent>" {
++		t.Fatalf("successful retry did not remove b.txt: %q", got)
++	}
++	s.evidence("failed_prune_then_retry", map[string]any{"retry": e, "b.txt": s.file(s.copyDir(), "b.txt")})
++}
++
++// Dmitrii's #383 review: a lost runner cannot publish turn.changed. The
++// earlier recorded turn is still appliable, but cannot settle the lost one's
++// edits. Waiting on bytes and expiring the queue clock makes the interruption
++// deterministic; no elapsed wall-clock time is the assertion.
++func TestInterruptedCopyKeepsWorkUntilDiscard(t *testing.T) {
++	for _, name := range []string{"put-away", "discard", "changeset"} {
++		t.Run(name, func(t *testing.T) {
++			cleanup := name != "discard"
++			s := newUnrecordedCopy(t, cleanup)
++			first := s.turn("t1", "completed")
++			t.Cleanup(func() { unrecordedWrite(t, s.folder, "release", "") })
++			code, st := s.x.startTurnX(map[string]any{"agent": "claude", "prompt": "interrupted", "session": s.session})
++			if code/100 != 2 || st.Turn == "" {
++				t.Fatalf("start interrupted turn: %d %+v", code, st)
++			}
++			waitFor(t, "interrupted turn writes b.txt", func() bool {
++				return s.file(s.copyDir(), "b.txt") == "interrupted work\n"
++			})
++			s.runner.kill()
++			s.server.stop()
++			// Control renews leases on startup, so merely restarting it with
++			// a skew would still wait a real lease. Sweep its actual queue
++			// with the existing injected clock while both processes are off.
++			rec, err := store.Open(filepath.Join(s.x.serverHome, "events.db"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			owner := ids.OwnerID(rec.Owner())
++			if err := rec.Close(); err != nil {
++				t.Fatal(err)
++			}
++			now := time.Now().Add(2 * time.Minute)
++			q, err := queue.Open(filepath.Join(s.x.serverHome, "jobs.db"), func() time.Time { return now }, owner)
++			if err != nil {
++				t.Fatal(err)
++			}
++			expired, sweepErr := q.Sweep()
++			closeErr := q.Close()
++			if sweepErr != nil || closeErr != nil || expired != 1 {
++				t.Fatalf("expire the lost runner: %d, sweep %v, close %v", expired, sweepErr, closeErr)
++			}
++			s.startServer(120000)
++			waitFor(t, "lost runner lease expires", func() bool {
++				return s.x.turnState(st.Turn) == "failed"
++			})
++			code, raw := s.x.get("/api/v0/sessions/" + s.session + "/events")
++			var page struct {
++				Events []event.Event `json:"events"`
++			}
++			if code != 200 || json.Unmarshal(raw, &page) != nil {
++				t.Fatalf("read interrupted turn events: %d %s", code, raw)
++			}
++			started := false
++			for _, e := range page.Events {
++				if e.Turn != st.Turn {
++					continue
++				}
++				started = started || e.Kind == event.TurnStarted
++				if e.Kind == event.TurnChanged {
++					t.Fatalf("fixture recorded changes before the interruption: %+v", e)
++				}
++			}
++			if !started {
++				t.Fatalf("interrupted turn never started: %s", raw)
++			}
++			// Queue expiry and closing its open run are separate control
++			// steps. Wait for the existing lost-runner event before another
++			// restart; otherwise the next turn can still see the old hold.
++			waitFor(t, "control closes the lost runner's hold", func() bool {
++				code, raw := s.x.get("/api/v0/sessions/" + s.session + "/events")
++				var page struct {
++					Events []event.Event `json:"events"`
++				}
++				if code != 200 || json.Unmarshal(raw, &page) != nil {
++					return false
++				}
++				for _, e := range page.Events {
++					if e.Turn == st.Turn && e.Kind == event.RunEnded && e.Unsettled {
++						return true
++					}
++				}
++				return false
++			})
++			s.startRunner()
++			applied := s.apply(first)
++			if got := s.file(s.copyDir(), "b.txt"); got != "interrupted work\n" {
++				t.Fatalf("Apply t1 lost t2's bytes: %q", got)
++			}
++			if cleanup {
++				s.restart(240000)
++				decision := s.putAway(applied)
++				if decision.Kind != event.WorkspaceKept || decision.PutAway.Kept != queue.KeptUnapplied ||
++					s.closed() || s.file(s.copyDir(), "b.txt") != "interrupted work\n" {
++					t.Fatalf("INTERRUPTED_COPY_LOSS: cleanup lost b.txt: %+v, bytes %q", decision, s.file(s.copyDir(), "b.txt"))
++				}
++			}
++			if name == "changeset" {
++				// A completed turn records the whole copy, including the
++				// interrupted turn's edit, even when it adds no files itself.
++				applied = s.apply(s.turn("clean", "completed"))
++				s.restart(360000)
++				decision := s.putAway(applied)
++				if decision.Kind != event.WorkspaceClosed || !s.closed() ||
++					s.file(s.folder, "b.txt") != "interrupted work\n" {
++					t.Fatalf("later changeset did not recover and settle the work: %+v", decision)
++				}
++				s.evidence("interrupted_copy_recovered", map[string]any{
++					"b.txt_in_folder": s.file(s.folder, "b.txt"), "closed": true,
++				})
++				return
++			}
++			code, raw = s.x.post("/api/v0/workspaces/"+s.workspace+"/discard", nil)
++			if code != http.StatusAccepted {
++				t.Fatalf("INTERRUPTED_DISCARD_NOOP: expected a real queued reset: %d %s", code, raw)
++			}
++			e := awaitAction(t, s.x.get, s.workspace, code, raw)
++			if e.Kind != event.WorkspaceDiscarded || e.Discarded == nil ||
++				!slices.Contains(e.Discarded.DroppedTurns, st.Turn) || s.file(s.copyDir(), "b.txt") != "<absent>" {
++				t.Fatalf("interrupted edit not discarded: %+v", e)
++			}
++			s.restart(0)
++			s.apply(s.turn("t3", "completed"))
++			if got := s.file(s.folder, "b.txt"); got != "<absent>" {
++				t.Fatalf("later Apply brought discarded bytes back: %q", got)
++			}
++			s.evidence("interrupted_copy", map[string]any{
++				"turn": st.Turn, "turn_changed": false, "cleanup": cleanup,
++				"discard": e, "b.txt_after_later_apply": s.file(s.folder, "b.txt"),
++			})
++		})
++	}
+ }
+ 
+ func TestUnrecordedCopyCleanPutAway(t *testing.T) {
+ 	s := newUnrecordedCopy(t, true)
+-	first := s.turn("t1", "completed")
+-	applied := s.apply(first)
++	s.turn("t1", "completed")
++	clean := s.turn("clean", "completed")
++	// A zero-file turn still names the whole copy's changeset. Apply through
++	// that latest turn, as the UI's Apply does, before checking cleanup.
++	applied := s.apply(clean)
+ 	s.restart(120000)
+ 	e := s.putAway(applied)
+ 	if e.Kind != event.WorkspaceClosed || !s.closed() {
+diff --git a/isolation/copy.go b/isolation/copy.go
+index e171c15..819a6b0 100644
+--- a/isolation/copy.go
++++ b/isolation/copy.go
+@@ -49,7 +49,7 @@ func (copyBackend) Open(r Request) (*Space, error) {
+ 	}
+ 	if s, err := Load(r.Workdir, filepath.Join(r.Workdir, r.ID)); err == nil {
+ 		return s, nil // a retry of the job that made it
+-	} else if errors.Is(err, ErrOldGit) {
++	} else if errors.Is(err, ErrOldGit) || errors.Is(err, ErrDiscardRecovery) {
+ 		return nil, err // a copy of its own, never moved aside for a new one
+ 	}
+ 	// The folder's real path: a folder named through a link is copied, never
+@@ -141,7 +141,7 @@ func openPlaces(r Request) (*Space, error) {
+ 	}
+ 	if s, err := Load(r.Workdir, filepath.Join(r.Workdir, r.ID)); err == nil {
+ 		return s, nil // a retry of the job that made it
+-	} else if errors.Is(err, ErrOldGit) {
++	} else if errors.Is(err, ErrOldGit) || errors.Is(err, ErrDiscardRecovery) {
+ 		return nil, err // a copy of its own, never moved aside for a new one
+ 	}
+ 	s := &Space{ID: r.ID, Backend: Copy, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir, stop: ctxOf(r)}
+@@ -272,8 +272,8 @@ func (copyBackend) Diff(s *Space, from, to string) (workspace.Changes, error) {
+ // RestoreTo resets the copy's working files to checkpoint name through the
+ // copy's private git repo (reset --hard, then clean, then the restrictive modes
+ // git cannot store). Only the copy under s.Dir is touched, never the person's
+-// real folder. A failure once the hard reset starts returns ErrPartialRestore
+-// with its cause. Control keeps the unrecorded state so the person can retry.
++// real folder. Both working files and checkpoint metadata are prepared beside
++// the original and published together with restart recovery (discard.go).
+ // A copy without a shadow repo (a snapshot copy, or one made before this)
+ // cannot be reset, and its Discard is refused.
+ func (copyBackend) RestoreTo(s *Space, name string) error {
+@@ -423,7 +423,7 @@ func openSnapshot(r Request) (*Space, error) {
+ 	}
+ 	if s, err := Load(r.Workdir, filepath.Join(r.Workdir, r.ID)); err == nil {
+ 		return s, nil // a retry of the job that made it
+-	} else if errors.Is(err, ErrOldGit) {
++	} else if errors.Is(err, ErrOldGit) || errors.Is(err, ErrDiscardRecovery) {
+ 		return nil, err // a copy of its own, never moved aside for a new one
+ 	}
+ 	s := &Space{ID: r.ID, Backend: Copy, Ref: r.Ref, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir,
+diff --git a/isolation/discard.go b/isolation/discard.go
+new file mode 100644
+index 0000000..7f5c8c1
+--- /dev/null
++++ b/isolation/discard.go
+@@ -0,0 +1,251 @@
++package isolation
++
++// Discard prepares a whole replacement, including the private checkpoint
++// state. resetTo may fail after removing files or refs, so it runs only in
++// this replacement. The originals do not move until every step succeeds.
++//
++// Publication keeps the originals beside the candidate, under .discard:
++// first the state moves aside, then the copy, then the new copy and state
++// take their places. Until the committed marker is written, Load rolls the
++// pair back. A missing record during these renames is never a missing copy.
++// Recovery needs no phase counter: each original still aside must go back;
++// an original no longer aside is already home. Committed backups use the
++// existing .removing cleanup, never the copy or its checkpoint lineage.
++
++import (
++	"context"
++	"errors"
++	"io/fs"
++	"os"
++	"path/filepath"
++)
++
++// ErrDiscardRecovery refuses use of a copy whose interrupted publication
++// cannot yet be rolled back. Its originals remain in the private backup.
++var ErrDiscardRecovery = errors.New("isolation: the interrupted discard could not be recovered; the original copy is still saved")
++
++var errDiscardStage = errors.New("isolation: a safe replacement for discard could not be prepared")
++
++func (s *Space) discardDir() string { return filepath.Join(s.Workdir, ".discard", s.ID) }
++
++// discardStep, set by tests, stops a process at a publication boundary.
++var discardStep func(string)
++
++func discardedStep(step string) {
++	if discardStep != nil {
++		discardStep(step)
++	}
++}
++
++// stageDiscard leaves s unchanged on reset or prune failure. Directories a
++// turn made inaccessible regain owner access, as in the old reset path, but
++// no working file or private checkpoint is changed.
++func (s *Space) stageDiscard(ctx context.Context, name string) error {
++	stage := s.discardDir()
++	if err := os.MkdirAll(filepath.Dir(stage), 0o700); err != nil {
++		return errDiscardStage
++	}
++	if err := os.Mkdir(stage, 0o700); err != nil {
++		return errDiscardStage
++	}
++	candidate := *s
++	candidate.Workdir = filepath.Join(stage, "new")
++	candidate.Root = filepath.Join(candidate.Workdir, s.ID)
++	rel, err := filepath.Rel(s.Root, s.Dir)
++	if err != nil || !filepath.IsLocal(rel) {
++		s.retireDiscard()
++		return errDiscardStage
++	}
++	candidate.Dir = filepath.Join(candidate.Root, rel)
++	if err := os.MkdirAll(filepath.Dir(candidate.state()), 0o700); err != nil {
++		s.retireDiscard()
++		return errDiscardStage
++	}
++	if err := makeTreeWritable(s.Root); err != nil {
++		s.retireDiscard()
++		return errDiscardStage
++	}
++	for _, pair := range [][2]string{{s.Root, candidate.Root}, {s.state(), candidate.state()}} {
++		if err := discardClone(ctx, pair[0], pair[1]); err != nil {
++			s.retireDiscard()
++			return errDiscardStage
++		}
++	}
++	if err := candidate.resetTo(ctx, name); err != nil {
++		s.retireDiscard()
++		// ErrPartialRestore describes only the disposable candidate.
++		if errors.Is(err, ErrRepoInTheWay) {
++			return ErrRepoInTheWay
++		}
++		return errDiscardStage
++	}
++	if err := s.canPublishDiscard(); err != nil {
++		s.retireDiscard()
++		return errDiscardStage
++	}
++	result := s.publishDiscard(&candidate)
++	if result == nil {
++		s.retireDiscard()
++	}
++	return result
++}
++
++// discardClone refuses entries copyTree cannot preserve. In particular a
++// socket/device is not silently omitted from the replacement. strictCopy
++// also refuses an unreadable file instead of accepting an incomplete copy.
++func discardClone(ctx context.Context, from, to string) error {
++	if err := filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
++		if err != nil {
++			return err
++		}
++		info, err := d.Info()
++		if err != nil {
++			return err
++		}
++		if !info.IsDir() && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0 {
++			return errDiscardStage
++		}
++		return ctx.Err()
++	}); err != nil {
++		return err
++	}
++	_, _, err := cloneTree(context.WithValue(ctx, strictCopy{}, true), from, to)
++	return err
++}
++
++// moveDiscard uses the same no-replace rename as in-turn updates, so an
++// unexpected destination refuses the move rather than overwriting it.
++func moveDiscard(from, to string) error {
++	fd, err := os.Open(filepath.Dir(from))
++	if err != nil {
++		return err
++	}
++	defer fd.Close()
++	td, err := os.Open(filepath.Dir(to))
++	if err != nil {
++		return err
++	}
++	defer td.Close()
++	return renamePlace(fd, filepath.Base(from), td, filepath.Base(to))
++}
++
++func (s *Space) canPublishDiscard() error {
++	stage := s.discardDir()
++	disk, err := diskID(stage)
++	if err != nil {
++		return err
++	}
++	for _, path := range []string{s.Root, s.state()} {
++		d, err := diskID(path)
++		if err != nil || d != disk {
++			return errDiscardStage
++		}
++	}
++	from, to := filepath.Join(stage, "probe"), filepath.Join(stage, "probe-moved")
++	if err := os.Mkdir(from, 0o700); err != nil {
++		return err
++	}
++	if err := moveDiscard(from, to); err != nil {
++		return err
++	}
++	return os.Remove(to)
++}
++
++func (s *Space) publishDiscard(candidate *Space) error {
++	stage := s.discardDir()
++	if err := writeFileAtomic(filepath.Join(stage, "pending"), []byte("discard\n")); err != nil {
++		s.retireDiscard()
++		return errDiscardStage
++	}
++	discardedStep("pending")
++	for _, step := range []struct{ from, to, name string }{
++		{s.state(), filepath.Join(stage, "old-state"), "saved-state"},
++		{s.Root, filepath.Join(stage, "old-copy"), "saved-copy"},
++		{candidate.Root, s.Root, "placed-copy"},
++		{candidate.state(), s.state(), "placed-state"},
++	} {
++		if err := moveDiscard(step.from, step.to); err != nil {
++			if err := s.recoverDiscard(); err != nil {
++				return err
++			}
++			return errDiscardStage
++		}
++		discardedStep(step.name)
++	}
++	if err := writeFileAtomic(filepath.Join(stage, "committed"), []byte("discarded\n")); err != nil {
++		if err := s.recoverDiscard(); err != nil {
++			return err
++		}
++		return errDiscardStage
++	}
++	discardedStep("committed")
++	return nil
++}
++
++// recoverDiscard runs under the space lock before its record is read. A
++// failure keeps the backups and refuses the load; it never guesses that a
++// missing live record means the workspace can be recreated.
++func (s *Space) recoverDiscard() error {
++	stage := s.discardDir()
++	if _, err := os.Lstat(stage); errors.Is(err, fs.ErrNotExist) {
++		return nil
++	} else if err != nil {
++		return ErrDiscardRecovery
++	}
++	pending, err := discardMarker(stage, "pending", "discard\n")
++	if err != nil {
++		return ErrDiscardRecovery
++	}
++	committed, err := discardMarker(stage, "committed", "discarded\n")
++	if err != nil || (committed && !pending) {
++		return ErrDiscardRecovery
++	}
++	if pending && !committed {
++		for _, pair := range [][2]string{
++			{filepath.Join(stage, "old-copy"), s.Root},
++			{filepath.Join(stage, "old-state"), s.state()},
++		} {
++			if _, err := os.Lstat(pair[0]); errors.Is(err, fs.ErrNotExist) {
++				continue
++			} else if err != nil {
++				return ErrDiscardRecovery
++			}
++			// Only a candidate can occupy this live name while its original
++			// is aside. Restore the working files before their record.
++			if err := removeAll(pair[1]); err != nil {
++				return ErrDiscardRecovery
++			}
++			if err := moveDiscard(pair[0], pair[1]); err != nil {
++				return ErrDiscardRecovery
++			}
++		}
++	}
++	s.retireDiscard()
++	return nil
++}
++
++func discardMarker(dir, name, want string) (bool, error) {
++	b, err := os.ReadFile(filepath.Join(dir, name))
++	if errors.Is(err, fs.ErrNotExist) {
++		return false, nil
++	}
++	if err != nil || string(b) != want {
++		return false, ErrDiscardRecovery
++	}
++	return true, nil
++}
++
++// retireDiscard never turns a completed reset into a failure because a
++// backup cannot be removed. A committed marker remains if it cannot yet be
++// moved aside; otherwise SweepRemoved owns anything removal leaves.
++func (s *Space) retireDiscard() {
++	if !exists(s.discardDir()) {
++		return
++	}
++	aside, err := newAside(s)
++	if err != nil {
++		return
++	}
++	_ = moveDiscard(s.discardDir(), filepath.Join(aside, "discard"))
++	doneAside(s.Workdir, aside)
++}
+diff --git a/isolation/discard_integration_test.go b/isolation/discard_integration_test.go
+new file mode 100644
+index 0000000..651399d
+--- /dev/null
++++ b/isolation/discard_integration_test.go
+@@ -0,0 +1,100 @@
++//go:build integration
++
++package isolation
++
++import (
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"reflect"
++	"testing"
++)
++
++// Exit without defers at each filesystem publication boundary, just as a
++// runner killed there would. Load must recover before exposing the copy.
++func TestDiscardPublicationRestart(t *testing.T) {
++	if step := os.Getenv("AGENTBUS_TEST_DISCARD_STEP"); step != "" {
++		s, err := LoadID(os.Getenv("AGENTBUS_TEST_DISCARD_WORKDIR"), "job_1")
++		if err != nil {
++			t.Fatal(err)
++		}
++		discardStep = func(at string) {
++			if at == step {
++				os.Exit(86)
++			}
++		}
++		if err := (copyBackend{}).RestoreTo(s, "t1"); err != nil {
++			t.Fatal(err)
++		}
++		t.Fatal("publication never reached the requested boundary")
++	}
++	for _, step := range []string{"pending", "saved-state", "saved-copy", "placed-copy", "placed-state", "committed"} {
++		t.Run(step, func(t *testing.T) {
++			src := t.TempDir()
++			fixture(t, src, map[string]string{"a.txt": "base\n", ".gitignore": "ignored/\n"})
++			b, s := open(t, Copy, src)
++			if s.ID != "job_1" {
++				t.Fatalf("fixture space id: %q", s.ID)
++			}
++			fixture(t, s.Dir, map[string]string{"a.txt": "applied\n"})
++			if _, err := b.Checkpoint(s, "t1"); err != nil {
++				t.Fatal(err)
++			}
++			fixture(t, s.Dir, map[string]string{"a.txt": "later\n"})
++			if _, err := b.Checkpoint(s, "t2"); err != nil {
++				t.Fatal(err)
++			}
++			fixture(t, s.Dir, map[string]string{"b.txt": "unrecorded\n\x00original bytes\n", "ignored/keep": "keep\n"})
++			beforeCopy, beforeState := stateUnder(t, s.Root), stateUnder(t, s.state())
++			cmd := exec.Command(os.Args[0], "-test.run=^TestDiscardPublicationRestart$")
++			cmd.Env = append(os.Environ(), "AGENTBUS_TEST_DISCARD_STEP="+step, "AGENTBUS_TEST_DISCARD_WORKDIR="+s.Workdir)
++			out, err := cmd.CombinedOutput()
++			var exit *exec.ExitError
++			if !errors.As(err, &exit) || exit.ExitCode() != 86 {
++				t.Fatalf("interruption at %s: %v\n%s", step, err, out)
++			}
++			again, err := LoadID(s.Workdir, s.ID)
++			if err != nil {
++				t.Fatal(err)
++			}
++			again.Lender = s.Lender
++			if step != "committed" {
++				sameTree(t, "recovered working files", again.Root, beforeCopy)
++				sameTree(t, "recovered checkpoint metadata", again.state(), beforeState)
++				if got := read(t, filepath.Join(again.Dir, "b.txt")); got != "unrecorded\n\x00original bytes\n" {
++					t.Fatalf("recovered b.txt = %q", got)
++				}
++				if err := b.RestoreTo(again, "t1"); err != nil {
++					t.Fatalf("retry Discard: %v", err)
++				}
++			}
++			if got := read(t, filepath.Join(again.Dir, "b.txt")); got != "<missing>" {
++				t.Fatalf("completed Discard b.txt = %q", got)
++			}
++			if got := read(t, filepath.Join(again.Dir, "a.txt")); got != "applied\n" {
++				t.Fatalf("completed Discard a.txt = %q", got)
++			}
++			if got := read(t, filepath.Join(again.Dir, "ignored/keep")); got != "keep\n" {
++				t.Fatalf("Discard removed ignored work: %q", got)
++			}
++			if got := names(t, b, again); !reflect.DeepEqual(got, []string{Base, "t1"}) {
++				t.Fatalf("Discard checkpoint metadata: %v", got)
++			}
++			// A later checkpoint must not find a pruned t2 ref and silently
++			// resurrect its old content.
++			fixture(t, again.Dir, map[string]string{"a.txt": "after retry\n"})
++			if _, err := b.Checkpoint(again, "t2"); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := applyIn(t, again, src, Base, "t2"); err != nil {
++				t.Fatal(err)
++			}
++			if read(t, filepath.Join(src, "b.txt")) != "<missing>" ||
++				read(t, filepath.Join(src, "a.txt")) != "after retry\n" {
++				t.Fatal("later Apply resurrected discarded content")
++			}
++			t.Logf("publication=%s restart=recovered retry=discarded later_apply=no_b.txt", step)
++		})
++	}
++}
+diff --git a/isolation/fork.go b/isolation/fork.go
+index c438bec..7deebf5 100644
+--- a/isolation/fork.go
++++ b/isolation/fork.go
+@@ -64,7 +64,7 @@ func openFork(r Request) (*Space, error) {
+ 	}
+ 	if s, err := Load(r.Workdir, filepath.Join(r.Workdir, r.ID)); err == nil {
+ 		return s, nil // a retry of the job that made it
+-	} else if errors.Is(err, ErrOldGit) {
++	} else if errors.Is(err, ErrOldGit) || errors.Is(err, ErrDiscardRecovery) {
+ 		return nil, err // a copy of its own, never moved aside for a new one
+ 	}
+ 	ctx := ctxOf(r)
+diff --git a/isolation/gitshadow.go b/isolation/gitshadow.go
+index 1d89b08..bc0c7c1 100644
+--- a/isolation/gitshadow.go
++++ b/isolation/gitshadow.go
+@@ -985,14 +985,14 @@ func (s *Space) gitDiff(ctx context.Context, from, to string) (workspace.Changes
+ 	return c, nil
+ }
+ 
+-// restoreShadow resets the copy's work tree to the checkpoint name: dirs made
+-// read-only by a turn (a module cache, say) are made writable first, then a
+-// hard reset, then a clean of files and nested repos a dropped turn added.
+-// The chmod first lets clean remove read-only directories. Failures after
+-// the hard reset starts may leave the copy partially reset.
++// restoreShadow prepares Discard in a separate copy and checkpoint store.
++// A failed reset or prune cannot remove the original working files.
+ func (s *Space) restoreShadow(ctx context.Context, name string) error {
+ 	unlock := lock(s)
+ 	defer unlock()
++	if err := s.recoverDiscard(); err != nil {
++		return err
++	}
+ 	list, err := s.shadowCheckpoints(ctx)
+ 	if err != nil {
+ 		return err
+@@ -1002,7 +1002,7 @@ func (s *Space) restoreShadow(ctx context.Context, name string) error {
+ 		// discarded one whose ref lingered must not resurrect its commit.
+ 		return ErrNoCheckpoint
+ 	}
+-	return s.resetTo(ctx, name)
++	return s.stageDiscard(ctx, name)
+ }
+ 
+ // resetTo resets the copy's work tree to the checkpoint name and prunes the
+diff --git a/isolation/inturn_test.go b/isolation/inturn_test.go
+index 2e5fc37..166a00a 100644
+--- a/isolation/inturn_test.go
++++ b/isolation/inturn_test.go
+@@ -1193,9 +1193,13 @@ func TestUpdateDiscardThatFailsKeepsItsCheckpoints(t *testing.T) {
+ 	if _, err := s.shadowGit(ctx, "update-ref", updateRefs+"0123456789abcdef", blob); err != nil {
+ 		t.Fatal(err)
+ 	}
++	fixture(t, s.Dir, map[string]string{"b.txt": "only in the copy\n\x00original bytes\n"})
++	beforeCopy, beforeState := stateUnder(t, s.Root), stateUnder(t, s.state())
+ 	if err := b.RestoreTo(s, "start"); err == nil {
+ 		t.Fatal("the discard answered no error")
+ 	}
++	sameTree(t, "failed Discard working files", s.Root, beforeCopy)
++	sameTree(t, "failed Discard checkpoint metadata", s.state(), beforeState)
+ 	if out, _ := s.shadowGit(ctx, "for-each-ref", "--format=%(refname)", "refs/checkpoints/later"); len(out) == 0 {
+ 		t.Fatal("the failed discard dropped the checkpoint of a later turn")
+ 	}
+@@ -1206,6 +1210,9 @@ func TestUpdateDiscardThatFailsKeepsItsCheckpoints(t *testing.T) {
+ 	if err := b.RestoreTo(s, "start"); err != nil {
+ 		t.Fatal(err)
+ 	}
++	if read(t, filepath.Join(s.Dir, "b.txt")) != "<missing>" {
++		t.Fatal("successful retry did not discard b.txt")
++	}
+ 	if out, _ := s.shadowGit(ctx, "for-each-ref", "--format=%(refname)", "refs/checkpoints/later"); len(out) != 0 {
+ 		t.Fatalf("after the discard: %s", out)
+ 	}
+diff --git a/isolation/isolation.go b/isolation/isolation.go
+index 4a0e655..63f2421 100644
+--- a/isolation/isolation.go
++++ b/isolation/isolation.go
+@@ -502,6 +502,13 @@ func Load(workdir, dir string) (*Space, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// A Discard may have moved the old record aside before the runner
++	// stopped. Recover it before interpreting a missing space.json.
++	unlock := lock(&Space{ID: id, Workdir: workdir})
++	defer unlock()
++	if err := (&Space{ID: id, Workdir: workdir, Root: filepath.Join(workdir, id)}).recoverDiscard(); err != nil {
++		return nil, err
++	}
+ 	s, err := loadRecord(workdir, id)
+ 	if err != nil || !s.oldGit() {
+ 		return s, err
+diff --git a/isolation/overlay_linux.go b/isolation/overlay_linux.go
+index df0b606..6a72ca1 100644
+--- a/isolation/overlay_linux.go
++++ b/isolation/overlay_linux.go
+@@ -80,7 +80,7 @@ func (overlayBackend) Open(r Request) (*Space, error) {
+ 			}
+ 		}
+ 		return s, nil
+-	} else if errors.Is(err, ErrOldGit) {
++	} else if errors.Is(err, ErrOldGit) || errors.Is(err, ErrDiscardRecovery) {
+ 		return nil, err // a copy of its own, never moved aside for a new one
+ 	}
+ 	if why := overlayWhy(r.Workdir); why != "" {
+diff --git a/isolation/remove.go b/isolation/remove.go
+index f0391c7..79a98f1 100644
+--- a/isolation/remove.go
++++ b/isolation/remove.go
+@@ -71,6 +71,11 @@ var removingMu sync.Mutex
+ // record. What is left once both are moved is removed as far as it can be,
+ // and the rest waits for SweepRemoved. With nothing on disk it makes nothing.
+ func retire(s *Space) error {
++	// Even an Open retry must not retire a half-published Discard as an
++	// abandoned copy. Recover the original pair first, or refuse.
++	if err := s.recoverDiscard(); err != nil {
++		return err
++	}
+ 	if !exists(s.state()) && !exists(s.Root) && !exists(CacheDir(s)) && !exists(TempDir(s)) {
+ 		return nil
+ 	}
+@@ -181,6 +186,11 @@ func RemoveLeft(workdir, id string) error {
+ 		return ErrOutside
+ 	}
+ 	s := &Space{ID: id, Workdir: workdir, Root: filepath.Join(workdir, id)}
++	unlock := lock(s)
++	defer unlock()
++	if err := s.recoverDiscard(); err != nil {
++		return err
++	}
+ 	if exists(filepath.Join(s.state(), "space.json")) {
+ 		return nil
+ 	}
+diff --git a/runner/runner.go b/runner/runner.go
+index 622fcbd..78cf339 100644
+--- a/runner/runner.go
++++ b/runner/runner.go
+@@ -2093,14 +2093,14 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
+ 	// was lost or stopped before control recorded one -- a copy it left on disk
+ 	// under the workspace id. A folder-kind record (direct mode) has no copy.
+ 	var s *isolation.Space
++	var loadErr error
+ 	if w := at.job.Workspace; w != nil && (w.Kind == queue.WorkspaceCopy || w.Kind == queue.WorkspaceWorktree) {
+-		if sp, err := r.loadSpace(*w); err == nil {
+-			s = sp
+-		}
++		s, loadErr = r.loadSpace(*w)
+ 	} else if ws := at.job.Spec.Workspace; ws != "" {
+-		if sp, err := r.loadSpace(queue.Workspace{Space: string(ws)}); err == nil {
+-			s = sp
+-		}
++		s, loadErr = r.loadSpace(queue.Workspace{Space: string(ws)})
++	}
++	if errors.Is(loadErr, isolation.ErrDiscardRecovery) {
++		return refuse("the interrupted discard could not be recovered. The original copy is still saved; fix the runner's storage and retry", http.StatusInternalServerError)
+ 	}
+ 	if s == nil {
+ 		// No copy anywhere to reset. Refuse, so a discard that reset nothing does
+@@ -2130,8 +2130,8 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
+ 		if errors.Is(err, isolation.ErrRepoInTheWay) {
+ 			return refuse(err.Error(), http.StatusConflict)
+ 		}
+-		if errors.Is(err, isolation.ErrPartialRestore) {
+-			return refuse("the copy could not be reset to the last applied state. Some changes may already have been discarded", http.StatusInternalServerError)
++		if errors.Is(err, isolation.ErrDiscardRecovery) {
++			return refuse("the interrupted discard could not be recovered. The original copy is still saved; fix the runner's storage and retry", http.StatusInternalServerError)
+ 		}
+ 		return refuse("the copy could not be reset to the last applied state, so nothing was discarded", http.StatusInternalServerError)
+ 	}
+diff --git a/store/applied.go b/store/applied.go
+index 8b4978d..ce66040 100644
+--- a/store/applied.go
++++ b/store/applied.go
+@@ -19,6 +19,9 @@ import (
+ // to 830 KiB each, 2026-11-28), and decoding it for every workspace on every
+ // list was most of GET /api/v0/workspaces.
+ const appliedSQL = `SELECT kind, time, data FROM (
++	SELECT -1 AS seq, e.kind, e.time, e.data FROM events e
++		WHERE e.kind = 'workspace.created' AND json_extract(e.data, '$.workspace') = ?1
++	UNION ALL
+ 	SELECT e.seq, e.kind, e.time, json_object('turn', e.turn) AS data FROM events e
+ 		WHERE e.kind = 'turn.started' AND COALESCE(NULLIF(json_extract(e.data, '$.workspace'), ''), e.session) = ?1
+ 	UNION ALL
+@@ -48,6 +51,7 @@ const appliedSQL = `SELECT kind, time, data FROM (
+ // does the queue, for apply, preview, discard and update.
+ func (s *Store) Applied(ws ids.WorkspaceID) (applied.State, error) {
+ 	var f applied.Fold
++	copy := false
+ 	rows, err := s.r.Query(appliedSQL, string(ws))
+ 	if err != nil {
+ 		return applied.State{}, fmt.Errorf("store: read applied: %w", err)
+@@ -64,8 +68,19 @@ func (s *Store) Applied(ws ids.WorkspaceID) (applied.State, error) {
+ 			return applied.State{}, fmt.Errorf("store: read applied: %w", err)
+ 		}
+ 		switch event.Kind(kind) {
++		case event.WorkspaceCreated:
++			// Read this before the turns, including turns older than a
++			// migrated workspace.created. Bare and Direct turns own no copy.
++			copy = e.Sandbox != nil && *e.Sandbox &&
++				(e.Folder != "" || e.FolderRef != "" || len(e.Folders) > 0 || e.MadeFrom != nil)
+ 		case event.TurnStarted:
+ 			f.Started(e.Turn)
++			if copy {
++				// The runner records the start before launching the agent.
++				// Until a whole changeset arrives its edits may exist only
++				// in the copy. Runner loss closes the run, not this obligation.
++				f.NotKept(e.Turn)
++			}
+ 		case event.WorkspaceClosed:
+ 			f.Closed(time.Unix(0, when).UTC())
+ 		case event.TurnChanged:
+diff --git a/store/notkept_test.go b/store/notkept_test.go
+index 0b94d35..bee084b 100644
+--- a/store/notkept_test.go
++++ b/store/notkept_test.go
+@@ -72,3 +72,49 @@ func TestBareAndDirectChangesDoNotPinACopy(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// A lost runner emits run.ended but no turn.changed. The started copy turn
++// must remain unresolved when an earlier saved turn is applied.
++func TestInterruptedCopySurvivesRecordRestart(t *testing.T) {
++	for _, resolve := range []string{"changeset", "discard"} {
++		t.Run(resolve, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "events.db")
++			s := open(t, path)
++			copy := true
++			for _, e := range []event.Event{
++				{ID: "s1", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t1"},
++				{ID: "c1", Kind: event.TurnChanged, Session: "s1", Turn: "t1", Changeset: "cs1", Checkpoint: "cp1"},
++				// A migrated workspace can be recorded after its first turns.
++				{ID: "ws", Kind: event.WorkspaceCreated, Workspace: "ws1", Sandbox: &copy, FolderRef: "fld_0123456789abcdef"},
++				{ID: "s2", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t2"},
++				{ID: "lost", Kind: event.RunEnded, Session: "s1", Turn: "t2", Unsettled: true, State: RunFailed},
++				{ID: "a1", Kind: event.WorkspaceApplied, Workspace: "ws1", Turn: "t1",
++					Applied: &event.Applied{Result: "applied", To: "cs1", Turns: []string{"t1"}}},
++			} {
++				e.Time = t0
++				mustAppend(t, s, e)
++			}
++			if err := s.Close(); err != nil {
++				t.Fatal(err)
++			}
++			s = open(t, path)
++			if st, err := s.Applied("ws1"); err != nil || st.Settled() ||
++				!reflect.DeepEqual(st.Unrecorded, []string{"t2"}) {
++				t.Fatalf("lost copy after restart: %+v, %v", st, err)
++			}
++			if resolve == "discard" {
++				mustAppend(t, s, event.Event{ID: "d", Kind: event.WorkspaceDiscarded, Workspace: "ws1",
++					Discarded: &event.Discarded{ResetTo: "cp1", DroppedTurns: []string{"t2"}}, Time: t0})
++			} else {
++				mustAppend(t, s, event.Event{ID: "s3", Kind: event.TurnStarted, Workspace: "ws1", Session: "s1", Turn: "t3", Time: t0})
++				mustAppend(t, s, event.Event{ID: "c3", Kind: event.TurnChanged, Session: "s1", Turn: "t3",
++					Changeset: "cs3", Checkpoint: "cp3", Time: t0})
++				mustAppend(t, s, event.Event{ID: "a3", Kind: event.WorkspaceApplied, Workspace: "ws1", Turn: "t3",
++					Applied: &event.Applied{Result: "applied", To: "cs3", Turns: []string{"t1", "t3"}}, Time: t0})
++			}
++			if st, err := s.Applied("ws1"); err != nil || !st.Settled() || len(st.Unrecorded) != 0 {
++				t.Fatalf("resolved copy: %+v, %v", st, err)
++			}
++		})
++	}
++}

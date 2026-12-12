@@ -1,0 +1,54 @@
+name: PR 383 staged Discard and interrupted turns
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [pr383-candidate.patch, .github/workflows/pr383-candidate.yml]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Exact candidate
+        run: |
+          set -euo pipefail
+          cp pr383-candidate.patch "$RUNNER_TEMP/candidate.patch"
+          git fetch https://github.com/StaysUp/agentbus.git refs/pull/383/head
+          git checkout --detach 6f47fc409fe666061c97496c5f63b8807c0cf86f
+          git apply --index "$RUNNER_TEMP/candidate.patch"
+          test "$(git write-tree)" = c3bb4a4957b4b91a4a34c8a764bc1693fbcff86f
+          git rev-parse HEAD
+          git write-tree
+          git diff --cached --stat
+      - name: Targeted race regressions three times
+        run: |
+          set -euo pipefail
+          go test -race -tags integration ./isolation ./applied ./store -run 'Test(DiscardPublicationRestart|UpdateDiscardThatFailsKeepsItsCheckpoints|Unrecorded|InterruptedCopy|BareAndDirect)' -count=3 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/targeted-state.log"
+          go test -race -tags integration ./cmd/agentbus -run '^Test(UnrecordedCopy|InterruptedCopy)' -count=3 -timeout=20m -v 2>&1 | tee "$RUNNER_TEMP/targeted-processes.log"
+      - name: Full make gate
+        run: |
+          set -o pipefail
+          make gate 2>&1 | tee "$RUNNER_TEMP/gate.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr383-candidate-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/targeted-state.log
+            ${{ runner.temp }}/targeted-processes.log
+            ${{ runner.temp }}/gate.log
+          retention-days: 14
