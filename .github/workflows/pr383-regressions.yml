@@ -1,0 +1,41 @@
+name: PR 383 reviewer regressions
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [pr383-regressions.patch, .github/workflows/pr383-regressions.yml]
+permissions:
+  contents: read
+jobs:
+  original:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Original PR head plus regression assertions only
+        run: |
+          set -euo pipefail
+          cp pr383-regressions.patch "$RUNNER_TEMP/regressions.patch"
+          git fetch https://github.com/StaysUp/agentbus.git refs/pull/383/head
+          git checkout --detach 6f47fc409fe666061c97496c5f63b8807c0cf86f
+          git apply --index "$RUNNER_TEMP/regressions.patch"
+          git rev-parse HEAD
+          git write-tree
+          git diff --cached --stat
+      - name: Preserve actual failure results
+        run: |
+          set -o pipefail
+          go test -race -tags integration ./cmd/agentbus -run '^Test(UnrecordedCopyFailedPrunePreservesBytes|InterruptedCopyKeepsWorkUntilDiscard|UnrecordedCopyCleanPutAway)$' -count=1 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/pr383-before.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr383-original-failures
+          path: ${{ runner.temp }}/pr383-before.log
+          retention-days: 14
