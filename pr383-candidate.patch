@@ -15,7 +15,7 @@ index b52492b..cac3fb9 100644
  			ok(202, DiscardState{}, "Queued: event names the outcome the record will hold once the discard has run."),
  			badRequest,
 diff --git a/applied/applied.go b/applied/applied.go
-index b5ddc37..d5bfcd0 100644
+index b5ddc37..74ba21e 100644
 --- a/applied/applied.go
 +++ b/applied/applied.go
 @@ -20,10 +20,10 @@ type State struct {
@@ -33,6 +33,17 @@ index b5ddc37..d5bfcd0 100644
  	Unrecorded []string
  	// Mark is the index in Turns of the furthest turn a successful apply went
  	// up to; -1 when none of them was applied.
+@@ -250,8 +250,8 @@ func (f *Fold) Started(turn string) {
+ }
+ 
+ // NotKept records work still in the copy but absent from any changeset. A
+-// bare or Direct turn is not evidence of such work; the caller must have the
+-// copy's failed outcome. Repeating the same outcome adds no second entry.
++// bare or Direct turn is not evidence of such work; the caller must establish
++// an unresolved Copy turn from the record. Repeating it adds no second entry.
+ func (f *Fold) NotKept(turn string) {
+ 	f.init()
+ 	if !f.s.changed[turn] && !slices.Contains(f.s.Unrecorded, turn) {
 diff --git a/changes/unrecorded-copy.fixed.md b/changes/unrecorded-copy.fixed.md
 index 99bcf68..c35fe72 100644
 --- a/changes/unrecorded-copy.fixed.md
@@ -334,10 +345,10 @@ index e171c15..72478d5 100644
  	s := &Space{ID: r.ID, Backend: Copy, Ref: r.Ref, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir,
 diff --git a/isolation/discard.go b/isolation/discard.go
 new file mode 100644
-index 0000000..1e30197
+index 0000000..6a450e4
 --- /dev/null
 +++ b/isolation/discard.go
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,276 @@
 +package isolation
 +
 +// Discard prepares a whole replacement, including the private checkpoint
@@ -363,6 +374,10 @@ index 0000000..1e30197
 +// ErrDiscardRecovery refuses use of a copy whose interrupted publication
 +// cannot yet be rolled back. Its originals remain in the private backup.
 +var ErrDiscardRecovery = errors.New("isolation: the interrupted discard could not be recovered; the original copy is still saved")
++
++// ErrDiscardEntry names a prerequisite a retry alone cannot fix. Discard
++// refuses entries it cannot preserve rather than silently omitting them.
++var ErrDiscardEntry = errors.New("the copy contains a socket, device, or other special file that Discard cannot preserve; remove that entry and retry")
 +
 +var errDiscardStage = errors.New("isolation: a safe replacement for discard could not be prepared")
 +
@@ -424,6 +439,9 @@ index 0000000..1e30197
 +	for _, pair := range [][2]string{{s.Root, candidate.Root}, {s.state(), candidate.state()}} {
 +		if err := discardClone(ctx, pair[0], pair[1]); err != nil {
 +			s.retireDiscard()
++			if errors.Is(err, ErrDiscardEntry) {
++				return err
++			}
 +			return errDiscardStage
 +		}
 +	}
@@ -459,7 +477,7 @@ index 0000000..1e30197
 +			return err
 +		}
 +		if !info.IsDir() && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0 {
-+			return errDiscardStage
++			return ErrDiscardEntry
 +		}
 +		return ctx.Err()
 +	}); err != nil {
@@ -793,6 +811,54 @@ index 0000000..be0f931
 +		t.Fatal("retry did not discard the edits")
 +	}
 +}
+diff --git a/isolation/discard_unix_test.go b/isolation/discard_unix_test.go
+new file mode 100644
+index 0000000..28fd7a9
+--- /dev/null
++++ b/isolation/discard_unix_test.go
+@@ -0,0 +1,42 @@
++//go:build linux || darwin
++
++package isolation
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestDiscardRefusesSpecialEntry(t *testing.T) {
++	src := t.TempDir()
++	fixture(t, src, map[string]string{"a.txt": "base\n"})
++	b, s := open(t, Copy, src)
++	fixture(t, s.Dir, map[string]string{"b.txt": "only copy\n\x00original bytes\n"})
++	path := filepath.Join(s.Dir, "tool.pipe")
++	if err := unix.Mkfifo(path, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	before := stateUnder(t, s.state())
++	if err := b.RestoreTo(s, Base); !errors.Is(err, ErrDiscardEntry) {
++		t.Fatalf("Discard did not explain the blocking entry: %v", err)
++	}
++	info, err := os.Lstat(path)
++	if err != nil || info.Mode()&os.ModeNamedPipe == 0 ||
++		read(t, filepath.Join(s.Dir, "b.txt")) != "only copy\n\x00original bytes\n" {
++		t.Fatalf("refused Discard changed the originals: %v", err)
++	}
++	sameTree(t, "refused preparation metadata", s.state(), before)
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	if err := b.RestoreTo(s, Base); err != nil {
++		t.Fatalf("retry after removing the special entry: %v", err)
++	}
++	if read(t, filepath.Join(s.Dir, "b.txt")) != "<missing>" {
++		t.Fatal("retry did not discard the edit")
++	}
++}
 diff --git a/isolation/fork.go b/isolation/fork.go
 index c438bec..7deebf5 100644
 --- a/isolation/fork.go
@@ -980,8 +1046,188 @@ index f0391c7..79a98f1 100644
  	if exists(filepath.Join(s.state(), "space.json")) {
  		return nil
  	}
+diff --git a/jobs/migrate.go b/jobs/migrate.go
+index cd2ad96..068c808 100644
+--- a/jobs/migrate.go
++++ b/jobs/migrate.go
+@@ -71,7 +71,11 @@ func MigrateApplied(rec Recorder, q *queue.Queue) (int, error) {
+ 		if !short {
+ 			continue
+ 		}
+-		state, err := replay(rec, byWS[ws])
++		before, err := rec.Applied(ws)
++		if err != nil {
++			return n, err
++		}
++		state, err := replay(rec, byWS[ws], before.Unrecorded)
+ 		if err != nil {
+ 			return n, err
+ 		}
+@@ -190,12 +194,24 @@ func recordShort(rec Recorder, jobs []queue.Job) (bool, error) {
+ // wrote its spec's apply_to; a finished
+ // discard dropped its links' turns; a finished clean update folded its links'
+ // turns, its head its links' turn.
+-func replay(rec Finder, jobs []queue.Job) (applied.State, error) {
++func replay(rec Finder, jobs []queue.Job, unrecorded []string) (applied.State, error) {
+ 	var f applied.Fold
++	// Control's record owns the unresolved work. A lost runner clears its
++	// job's Attempt; that is not evidence that the turn never wrote files.
++	// Fold each known obligation at its job, so a later whole changeset,
++	// Discard or Close still resolves it in the same outcome order.
++	unseen := make(map[string]bool, len(unrecorded))
++	for _, turn := range unrecorded {
++		unseen[turn] = true
++	}
+ 	for _, j := range jobs {
+ 		res, _ := queue.ReadResult(j.Result)
+ 		switch j.Kind {
+ 		case queue.KindTurn:
++			if unseen[j.Turn] {
++				f.NotKept(j.Turn)
++				delete(unseen, j.Turn)
++			}
+ 			if j.Attempt == "" {
+ 				continue
+ 			}
+@@ -233,6 +249,14 @@ func replay(rec Finder, jobs []queue.Job) (applied.State, error) {
+ 			}
+ 		}
+ 	}
++	// A started turn may not have ended yet, so OutcomeJobs cannot name it.
++	// No later job in its workspace lane can have resolved its work. Keep
++	// the record's obligation rather than publishing an invented empty list.
++	for _, turn := range unrecorded {
++		if unseen[turn] {
++			f.NotKept(turn)
++		}
++	}
+ 	return f.State(), nil
+ }
+ 
+diff --git a/jobs/migrate_test.go b/jobs/migrate_test.go
+index 7ff16a2..7714b19 100644
+--- a/jobs/migrate_test.go
++++ b/jobs/migrate_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"path/filepath"
++	"slices"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -33,9 +34,13 @@ type migEnv struct {
+ }
+ 
+ func newMigEnv(t *testing.T) *migEnv {
++	return newMigEnvClock(t, nil)
++}
++
++func newMigEnvClock(t *testing.T, now func() time.Time) *migEnv {
+ 	t.Helper()
+ 	dir := t.TempDir()
+-	q, err := queue.Open(filepath.Join(dir, "jobs.db"), nil, "own_0123456789abcdef")
++	q, err := queue.Open(filepath.Join(dir, "jobs.db"), now, "own_0123456789abcdef")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -289,7 +294,7 @@ func TestReplayKeepsWhatAnUpdateLeft(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	state, err := replay(nil, []queue.Job{{Kind: queue.KindUpdate, State: queue.Finished, Result: res}})
++	state, err := replay(nil, []queue.Job{{Kind: queue.KindUpdate, State: queue.Finished, Result: res}}, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -344,3 +349,85 @@ func TestMigrateAppliedKeepsUnrecordedWork(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// Migration imports missing outcomes; it cannot infer that recorded work is
++// absent from an empty Attempt or a job not yet ended. CodeRabbit's review
++// of #383 found that a fresh snapshot could erase the lost-turn protection.
++func TestMigrateAppliedKeepsInterruptedCopy(t *testing.T) {
++	for _, outcome := range []string{"lost", "running", "never-started", "changeset", "discard", "close"} {
++		t.Run(outcome, func(t *testing.T) {
++			now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
++			e := newMigEnvClock(t, func() time.Time { return now })
++			t1 := e.oldTurn("", cs('1'), "cp1", false)
++			ws := ids.WorkspaceID(t1.Session)
++			copy := true
++			e.append(event.Event{ID: "workspace", Kind: event.WorkspaceCreated,
++				Workspace: string(ws), Sandbox: &copy, FolderRef: migRef})
++			now = now.Add(time.Second)
++			j, _, err := e.q.CreateTurnLinked(queue.DefaultTeam, "",
++				queue.Spec{Session: ids.SessionID(t1.Session), Prompt: "next"},
++				queue.Links{}, queue.Limits{}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if outcome == "never-started" {
++				if _, err := e.q.Cancel(queue.DefaultTeam, j.ID); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				j, _ = e.take(false)
++				e.append(event.Event{ID: "s2", Kind: event.TurnStarted,
++					Session: j.Session, Turn: j.Turn, Workspace: string(ws)})
++				if st, err := e.st.Applied(ws); err != nil || !slices.Contains(st.Unrecorded, j.Turn) {
++					t.Fatalf("start evidence missing before migration: %+v %v", st, err)
++				}
++				if outcome != "running" {
++					now = now.Add(2 * time.Minute)
++					if n, err := e.q.Sweep(); err != nil || n != 1 {
++						t.Fatalf("expire lost runner: %d %v", n, err)
++					}
++					lost, err := e.q.Get(queue.DefaultTeam, j.ID)
++					if err != nil || lost.Attempt != "" || lost.Reason != queue.ReasonRunnerLost {
++						t.Fatalf("lost job: %+v %v", lost, err)
++					}
++				}
++			}
++			now = now.Add(time.Second)
++			switch outcome {
++			case "changeset":
++				e.oldTurn(ids.SessionID(t1.Session), cs('3'), "cp3", false)
++			case "discard", "close":
++				kind := queue.KindDiscard
++				if outcome == "close" {
++					kind = queue.KindClose
++				}
++				if _, _, err := e.q.Create(queue.DefaultTeam, kind, "",
++					queue.Spec{Workspace: ws, Machine: migCon},
++					queue.Links{AppliesTurns: []string{t1.Turn, j.Turn}}); err != nil {
++					t.Fatal(err)
++				}
++				e.oldEnd(false, queue.Finish{Status: queue.Finished})
++			}
++			if n, err := MigrateApplied(e.st, e.q); err != nil || n != 1 {
++				t.Fatalf("migrate: %d %v", n, err)
++			}
++			e.append(event.Event{ID: "apply_t1", Kind: event.WorkspaceApplied, Workspace: string(ws),
++				Turn: t1.Turn, Applied: &event.Applied{Result: "applied", To: cs('1')}})
++			st, err := e.st.Applied(ws)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if outcome == "lost" || outcome == "running" {
++				if !slices.Equal(st.Unrecorded, []string{j.Turn}) || st.Settled() {
++					t.Fatalf("snapshot erased interrupted work: %+v", st)
++				}
++				if _, queued, err := e.q.Discard(queue.DefaultTeam, ws, migCon, nil); err != nil || !queued {
++					t.Fatalf("Discard did not queue a reset: %v %v", queued, err)
++				}
++			} else if len(st.Unrecorded) != 0 {
++				t.Fatalf("%s retained resolved or never-started work: %+v", outcome, st)
++			}
++			t.Logf("migration=%s unrecorded=%v", outcome, st.Unrecorded)
++		})
++	}
++}
 diff --git a/runner/runner.go b/runner/runner.go
-index 622fcbd..0e6fb79 100644
+index 622fcbd..435a8cb 100644
 --- a/runner/runner.go
 +++ b/runner/runner.go
 @@ -2093,14 +2093,14 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
@@ -1005,8 +1251,12 @@ index 622fcbd..0e6fb79 100644
  	}
  	if s == nil {
  		// No copy anywhere to reset. Refuse, so a discard that reset nothing does
-@@ -2130,8 +2130,8 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
- 		if errors.Is(err, isolation.ErrRepoInTheWay) {
+@@ -2127,11 +2127,11 @@ func (r *Runner) discardWork(at *attempt) queue.Finish {
+ 		if errors.Is(err, isolation.ErrNoRestore) {
+ 			return refuse(err.Error(), http.StatusBadRequest)
+ 		}
+-		if errors.Is(err, isolation.ErrRepoInTheWay) {
++		if errors.Is(err, isolation.ErrRepoInTheWay) || errors.Is(err, isolation.ErrDiscardEntry) {
  			return refuse(err.Error(), http.StatusConflict)
  		}
 -		if errors.Is(err, isolation.ErrPartialRestore) {
