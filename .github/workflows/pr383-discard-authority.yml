@@ -1,0 +1,51 @@
+name: PR 383 delayed Discard baseline comparison
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [pr383-stale-discard.patch, .github/workflows/pr383-discard-authority.yml]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    if: github.repository == 'ayush585/agentbus'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: main-4c3f84e
+            sha: 4c3f84e57a6c196239113bad020e82295a8653d8
+          - label: pr383-2ab1941
+            sha: 2ab1941ba01e9e7be176392f4277cf13d183cdc3
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Exact production code plus regression only
+        env:
+          CANDIDATE_SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          cp pr383-stale-discard.patch "$RUNNER_TEMP/regression.patch"
+          git fetch https://github.com/StaysUp/agentbus.git main refs/pull/383/head
+          git checkout --detach "$CANDIDATE_SHA"
+          git apply --index "$RUNNER_TEMP/regression.patch"
+          git rev-parse HEAD
+          git write-tree
+          git diff --cached --stat
+      - name: Delayed Discard race regression three times
+        run: |
+          set -euo pipefail
+          go test -race -tags integration ./runner -run '^TestDelayedDiscardCannotEraseANewerTurn$' -count=3 -timeout=10m -v 2>&1 | tee "$RUNNER_TEMP/stale-discard.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: stale-discard-${{ matrix.label }}
+          path: ${{ runner.temp }}/stale-discard.log
+          retention-days: 14

@@ -1,0 +1,156 @@
+diff --git a/runner/discard_authority_integration_test.go b/runner/discard_authority_integration_test.go
+new file mode 100644
+index 0000000..dec2af6
+--- /dev/null
++++ b/runner/discard_authority_integration_test.go
+@@ -0,0 +1,126 @@
++//go:build integration
++
++package runner
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/staysup/agentbus/ids"
++	"github.com/staysup/agentbus/jobs"
++	"github.com/staysup/agentbus/queue"
++	"github.com/staysup/agentbus/testwait"
++)
++
++type delayedDiscardStart struct {
++	next      http.RoundTripper
++	enabled   atomic.Bool
++	started   chan string
++	resume    chan struct{}
++	beats     chan struct{}
++	attemptID atomic.Value
++}
++
++func (d *delayedDiscardStart) RoundTrip(req *http.Request) (*http.Response, error) {
++	if id, ok := d.attemptID.Load().(string); ok &&
++		strings.HasSuffix(req.URL.Path, "/attempts/"+id+"/heartbeat") {
++		<-d.beats
++	}
++	resp, err := d.next.RoundTrip(req)
++	if err != nil || !strings.HasSuffix(req.URL.Path, "/start") ||
++		!d.enabled.CompareAndSwap(true, false) {
++		return resp, err
++	}
++	b, err := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if err != nil {
++		return nil, err
++	}
++	resp.Body = io.NopCloser(bytes.NewReader(b))
++	var start jobs.AttemptStarted
++	if err := json.Unmarshal(b, &start); err != nil {
++		return nil, err
++	}
++	d.attemptID.Store(start.Attempt.ID)
++	d.started <- start.Attempt.ID
++	<-d.resume // control accepted start; its reply has not reached the runner
++	return resp, nil
++}
++
++// Evidence for the review on 2ab1941: delay an accepted Discard start reply,
++// expire its lease on control, finish a newer turn in the same copy, then
++// deliver the old reply. No heartbeat of the old attempt arrives before its
++// reset. Control and runner use the real HTTP protocol and a fake child agent.
++func TestDelayedDiscardCannotEraseANewerTurn(t *testing.T) {
++	d := &delayedDiscardStart{
++		next: http.DefaultTransport, started: make(chan string, 1),
++		resume: make(chan struct{}), beats: make(chan struct{}),
++	}
++	var resumeOnce, beatsOnce sync.Once
++	resume := func() { resumeOnce.Do(func() { close(d.resume) }) }
++	beats := func() { beatsOnce.Do(func() { close(d.beats) }) }
++	old := worldBeforeRun
++	worldBeforeRun = func(r *Runner) {
++		// The transport waits on test events, not the HTTP client's clock.
++		r.short = &http.Client{Transport: d}
++	}
++	defer func() { worldBeforeRun = old }()
++	w := newWorld(t, 2)
++	t.Cleanup(resume)
++	t.Cleanup(beats)
++	pinCopy(t)
++	first := w.create(t, queue.Spec{Harness: "claude", Folder: w.folder,
++		Isolate: true, Prompt: "write a.txt original"})
++	waitFor(t, "first turn finished", func() bool { return w.job(t, first.ID).Ended != nil })
++	waitFor(t, "runner idle after first turn", func() bool { return w.r.busy.Load() == 0 })
++	if got := w.job(t, first.ID); got.State != queue.Finished {
++		t.Fatalf("first turn: %s %s", got.State, got.Result)
++	}
++
++	d.enabled.Store(true)
++	discard, _, err := w.q.Create(queue.DefaultTeam, queue.KindDiscard, "",
++		queue.Spec{Session: ids.SessionID(first.Session), Workspace: ids.WorkspaceID(first.Session)}, queue.Links{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	attemptID := testwait.Recv(t, "accepted Discard start reply held in transport", d.started)
++	w.skew.Store(int64(2 * time.Minute))
++	if _, err := w.q.Sweep(); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.q.RunnerSeen(w.r.ID()); err != nil {
++		t.Fatal(err)
++	}
++	if got := w.job(t, discard.ID); got.State != queue.Failed || got.Reason != queue.ReasonRunnerLost {
++		t.Fatalf("expired Discard: %s %s", got.State, got.Reason)
++	}
++	next := w.create(t, queue.Spec{Session: ids.SessionID(first.Session), Harness: "claude",
++		Prompt: "write b.txt newer-work"})
++	waitFor(t, "newer turn finished", func() bool { return w.job(t, next.ID).Ended != nil })
++	if got := w.job(t, next.ID); got.State != queue.Finished {
++		t.Fatalf("newer turn: %s %s", got.State, got.Result)
++	}
++	waitFor(t, "only old Discard remains", func() bool { return w.r.busy.Load() == 1 })
++	path := filepath.Join(w.r.cfg.Workdir, first.Session, "b.txt")
++	if got, err := os.ReadFile(path); err != nil || string(got) != "newer-work" {
++		t.Fatalf("before delayed Discard: %q, %v", got, err)
++	}
++	t.Logf("before old attempt %s resumes: Discard=failed/runner_lost, newer turn=finished, b.txt=%q", attemptID, "newer-work")
++	resume()
++	waitFor(t, "old Discard returned", func() bool { return w.r.busy.Load() == 0 })
++	beats()
++	got, err := os.ReadFile(path)
++	t.Logf("after old attempt resumes: b.txt=%q, read error=%v", got, err)
++	if err != nil || string(got) != "newer-work" {
++		t.Fatalf("expired Discard removed the newer turn's bytes: %q, %v", got, err)
++	}
++}
+diff --git a/runner/runner_integration_test.go b/runner/runner_integration_test.go
+index 1ec28e5..4c8696c 100644
+--- a/runner/runner_integration_test.go
++++ b/runner/runner_integration_test.go
+@@ -140,8 +140,9 @@ var worldSink = func(s *blobs.Store) blobs.Sink { return s }
+ // each wall its engine is asked to build. A test may set them for its own
+ // world, and puts them back.
+ var (
+-	worldProbe  = func() wall.Result { return wall.Result{Version: wall.Version, Levels: wall.Levels} }
+-	worldWalled = func(run.Wall) {}
++	worldProbe     = func() wall.Result { return wall.Result{Version: wall.Version, Levels: wall.Levels} }
++	worldWalled    = func(run.Wall) {}
++	worldBeforeRun = func(*Runner) {}
+ )
+ 
+ func newWorld(t *testing.T, capacity int, record ...bool) *world {
+@@ -248,6 +249,7 @@ func newWorld(t *testing.T, capacity int, record ...bool) *world {
+ 		t.Fatal(err)
+ 	}
+ 	w.q, w.st, w.eng, w.plane, w.cancel, w.done, w.folder, w.log, w.r, w.settings = q, st, eng, plane, cancel, make(chan struct{}), t.TempDir(), log, r, set
++	worldBeforeRun(r)
+ 	go func() { r.Run(ctx); close(w.done) }()
+ 	t.Cleanup(func() {
+ 		w.release()
