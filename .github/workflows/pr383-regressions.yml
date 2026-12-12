@@ -32,7 +32,7 @@ jobs:
       - name: Preserve actual failure results
         run: |
           set -o pipefail
-          go test -race -tags integration ./cmd/agentbus -run '^Test(UnrecordedCopyFailedPrunePreservesBytes|InterruptedCopyKeepsWorkUntilDiscard|UnrecordedCopyCleanPutAway)$' -count=1 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/pr383-before.log"
+          go test -race -tags integration ./cmd/agentbus -run '^Test(UnrecordedCopyFailedPrunePreservesBytes|InterruptedCopyKeepsWorkUntilDiscard|UnrecordedCopyCleanPutAway)$' -count=2 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/pr383-before.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

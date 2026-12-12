@@ -1,5 +1,5 @@
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
-index fc8be5a..68794c9 100644
+index fc8be5a..a225094 100644
 --- a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 @@ -49,6 +49,13 @@ func (p *unrecordedProcess) stop() {
@@ -40,7 +40,7 @@ index fc8be5a..68794c9 100644
  	s := newUnrecordedCopy(t, false)
  	s.apply(s.turn("t1", "completed"))
  	failed := s.turn("t2", "failed")
-@@ -523,28 +532,135 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
+@@ -523,29 +532,138 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
  	s.startRunner()
  
  	e := s.x.act(s.workspace, "discard", nil)
@@ -177,8 +177,13 @@ index fc8be5a..68794c9 100644
  
  func TestUnrecordedCopyCleanPutAway(t *testing.T) {
  	s := newUnrecordedCopy(t, true)
- 	first := s.turn("t1", "completed")
-+	s.turn("clean", "completed")
- 	applied := s.apply(first)
+-	first := s.turn("t1", "completed")
+-	applied := s.apply(first)
++	s.turn("t1", "completed")
++	clean := s.turn("clean", "completed")
++	// A zero-file turn still names the whole copy's changeset. Apply through
++	// that latest turn, as the UI's Apply does, before checking cleanup.
++	applied := s.apply(clean)
  	s.restart(120000)
  	e := s.putAway(applied)
+ 	if e.Kind != event.WorkspaceClosed || !s.closed() {
