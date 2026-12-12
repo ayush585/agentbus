@@ -1105,7 +1105,7 @@ index cd2ad96..068c808 100644
  }
  
 diff --git a/jobs/migrate_test.go b/jobs/migrate_test.go
-index 7ff16a2..7714b19 100644
+index 7ff16a2..925a9bd 100644
 --- a/jobs/migrate_test.go
 +++ b/jobs/migrate_test.go
 @@ -4,6 +4,7 @@ import (
@@ -1140,7 +1140,7 @@ index 7ff16a2..7714b19 100644
  	if err != nil {
  		t.Fatal(err)
  	}
-@@ -344,3 +349,85 @@ func TestMigrateAppliedKeepsUnrecordedWork(t *testing.T) {
+@@ -344,3 +349,90 @@ func TestMigrateAppliedKeepsUnrecordedWork(t *testing.T) {
  		})
  	}
  }
@@ -1215,6 +1215,11 @@ index 7ff16a2..7714b19 100644
 +			if outcome == "lost" || outcome == "running" {
 +				if !slices.Equal(st.Unrecorded, []string{j.Turn}) || st.Settled() {
 +					t.Fatalf("snapshot erased interrupted work: %+v", st)
++				}
++				// Lease expiry also aged the runner's presence. It reports
++				// itself again when it returns, before Discard can run there.
++				if err := e.q.RunnerSeen(e.r.ID); err != nil {
++					t.Fatal(err)
 +				}
 +				if _, queued, err := e.q.Discard(queue.DefaultTeam, ws, migCon, nil); err != nil || !queued {
 +					t.Fatalf("Discard did not queue a reset: %v %v", queued, err)
