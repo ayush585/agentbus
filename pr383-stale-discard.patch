@@ -1,9 +1,9 @@
 diff --git a/runner/discard_authority_integration_test.go b/runner/discard_authority_integration_test.go
 new file mode 100644
-index 0000000..dec2af6
+index 0000000..dd67d45
 --- /dev/null
 +++ b/runner/discard_authority_integration_test.go
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,117 @@
 +//go:build integration
 +
 +package runner
@@ -28,19 +28,13 @@ index 0000000..dec2af6
 +)
 +
 +type delayedDiscardStart struct {
-+	next      http.RoundTripper
-+	enabled   atomic.Bool
-+	started   chan string
-+	resume    chan struct{}
-+	beats     chan struct{}
-+	attemptID atomic.Value
++	next    http.RoundTripper
++	enabled atomic.Bool
++	started chan string
++	resume  chan struct{}
 +}
 +
 +func (d *delayedDiscardStart) RoundTrip(req *http.Request) (*http.Response, error) {
-+	if id, ok := d.attemptID.Load().(string); ok &&
-+		strings.HasSuffix(req.URL.Path, "/attempts/"+id+"/heartbeat") {
-+		<-d.beats
-+	}
 +	resp, err := d.next.RoundTrip(req)
 +	if err != nil || !strings.HasSuffix(req.URL.Path, "/start") ||
 +		!d.enabled.CompareAndSwap(true, false) {
@@ -56,7 +50,6 @@ index 0000000..dec2af6
 +	if err := json.Unmarshal(b, &start); err != nil {
 +		return nil, err
 +	}
-+	d.attemptID.Store(start.Attempt.ID)
 +	d.started <- start.Attempt.ID
 +	<-d.resume // control accepted start; its reply has not reached the runner
 +	return resp, nil
@@ -64,16 +57,16 @@ index 0000000..dec2af6
 +
 +// Evidence for the review on 2ab1941: delay an accepted Discard start reply,
 +// expire its lease on control, finish a newer turn in the same copy, then
-+// deliver the old reply. No heartbeat of the old attempt arrives before its
-+// reset. Control and runner use the real HTTP protocol and a fake child agent.
++// deliver the old reply. Control and runner use the real HTTP protocol and a
++// fake child agent. A stale heartbeat cannot save the empty copy lane: that
++// path never checks the stale channel.
 +func TestDelayedDiscardCannotEraseANewerTurn(t *testing.T) {
 +	d := &delayedDiscardStart{
 +		next: http.DefaultTransport, started: make(chan string, 1),
-+		resume: make(chan struct{}), beats: make(chan struct{}),
++		resume: make(chan struct{}),
 +	}
-+	var resumeOnce, beatsOnce sync.Once
++	var resumeOnce sync.Once
 +	resume := func() { resumeOnce.Do(func() { close(d.resume) }) }
-+	beats := func() { beatsOnce.Do(func() { close(d.beats) }) }
 +	old := worldBeforeRun
 +	worldBeforeRun = func(r *Runner) {
 +		// The transport waits on test events, not the HTTP client's clock.
@@ -82,7 +75,6 @@ index 0000000..dec2af6
 +	defer func() { worldBeforeRun = old }()
 +	w := newWorld(t, 2)
 +	t.Cleanup(resume)
-+	t.Cleanup(beats)
 +	pinCopy(t)
 +	first := w.create(t, queue.Spec{Harness: "claude", Folder: w.folder,
 +		Isolate: true, Prompt: "write a.txt original"})
@@ -123,7 +115,6 @@ index 0000000..dec2af6
 +	t.Logf("before old attempt %s resumes: Discard=failed/runner_lost, newer turn=finished, b.txt=%q", attemptID, "newer-work")
 +	resume()
 +	waitFor(t, "old Discard returned", func() bool { return w.r.busy.Load() == 0 })
-+	beats()
 +	got, err := os.ReadFile(path)
 +	t.Logf("after old attempt resumes: b.txt=%q, read error=%v", got, err)
 +	if err != nil || string(got) != "newer-work" {
