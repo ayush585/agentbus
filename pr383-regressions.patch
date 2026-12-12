@@ -1,5 +1,5 @@
 diff --git a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
-index fc8be5a..94c2711 100644
+index fc8be5a..68794c9 100644
 --- a/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 +++ b/cmd/agentbus/unrecorded_copy_xprocess_integration_test.go
 @@ -49,6 +49,13 @@ func (p *unrecordedProcess) stop() {
@@ -40,7 +40,7 @@ index fc8be5a..94c2711 100644
  	s := newUnrecordedCopy(t, false)
  	s.apply(s.turn("t1", "completed"))
  	failed := s.turn("t2", "failed")
-@@ -523,28 +532,114 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
+@@ -523,28 +532,135 @@ func TestUnrecordedCopyReportsPartialDiscard(t *testing.T) {
  	s.startRunner()
  
  	e := s.x.act(s.workspace, "discard", nil)
@@ -95,6 +95,27 @@ index fc8be5a..94c2711 100644
 +			})
 +			s.runner.kill()
 +			s.server.stop()
++			// Control renews leases on startup, so merely restarting it with
++			// a skew would still wait a real lease. Sweep its actual queue
++			// with the existing injected clock while both processes are off.
++			rec, err := store.Open(filepath.Join(s.x.serverHome, "events.db"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			owner := ids.OwnerID(rec.Owner())
++			if err := rec.Close(); err != nil {
++				t.Fatal(err)
++			}
++			now := time.Now().Add(2 * time.Minute)
++			q, err := queue.Open(filepath.Join(s.x.serverHome, "jobs.db"), func() time.Time { return now }, owner)
++			if err != nil {
++				t.Fatal(err)
++			}
++			expired, sweepErr := q.Sweep()
++			closeErr := q.Close()
++			if sweepErr != nil || closeErr != nil || expired != 1 {
++				t.Fatalf("expire the lost runner: %d, sweep %v, close %v", expired, sweepErr, closeErr)
++			}
 +			s.startServer(120000)
 +			waitFor(t, "lost runner lease expires", func() bool {
 +				return s.x.turnState(st.Turn) == "failed"
