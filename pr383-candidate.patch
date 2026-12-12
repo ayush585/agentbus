@@ -334,10 +334,10 @@ index e171c15..72478d5 100644
  	s := &Space{ID: r.ID, Backend: Copy, Ref: r.Ref, Root: filepath.Join(r.Workdir, r.ID), Workdir: r.Workdir,
 diff --git a/isolation/discard.go b/isolation/discard.go
 new file mode 100644
-index 0000000..a31c228
+index 0000000..1e30197
 --- /dev/null
 +++ b/isolation/discard.go
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,269 @@
 +package isolation
 +
 +// Discard prepares a whole replacement, including the private checkpoint
@@ -553,7 +553,9 @@ index 0000000..a31c228
 +		return ErrDiscardRecovery
 +	}
 +	committed, err := discardMarker(stage, "committed", "discarded\n")
-+	if err != nil || (committed && !pending) {
++	if err != nil || (!pending && (committed || exists(filepath.Join(stage, "old-copy")) || exists(filepath.Join(stage, "old-state")))) {
++		// A missing marker with originals aside is not an abandoned
++		// preparation. Keep them: their presence proves publication began.
 +		return ErrDiscardRecovery
 +	}
 +	if pending && !committed {
@@ -607,10 +609,10 @@ index 0000000..a31c228
 +}
 diff --git a/isolation/discard_integration_test.go b/isolation/discard_integration_test.go
 new file mode 100644
-index 0000000..8cd3c63
+index 0000000..d9c4abb
 --- /dev/null
 +++ b/isolation/discard_integration_test.go
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,133 @@
 +//go:build integration
 +
 +package isolation
@@ -642,7 +644,7 @@ index 0000000..8cd3c63
 +		}
 +		t.Fatal("publication never reached the requested boundary")
 +	}
-+	for _, step := range []string{"pending", "saved-state", "saved-copy", "placed-copy", "placed-state", "recovery-refused", "committed"} {
++	for _, step := range []string{"pending", "saved-state", "saved-copy", "placed-copy", "placed-state", "recovery-refused", "recovery-marker-missing", "committed"} {
 +		t.Run(step, func(t *testing.T) {
 +			src := t.TempDir()
 +			fixture(t, src, map[string]string{"a.txt": "base\n", ".gitignore": "ignored/\n"})
@@ -661,7 +663,8 @@ index 0000000..8cd3c63
 +			fixture(t, s.Dir, map[string]string{"b.txt": "unrecorded\n\x00original bytes\n", "ignored/keep": "keep\n"})
 +			beforeCopy, beforeState := stateUnder(t, s.Root), stateUnder(t, s.state())
 +			boundary := step
-+			if step == "recovery-refused" {
++			blocked := step == "recovery-refused" || step == "recovery-marker-missing"
++			if blocked {
 +				boundary = "placed-state"
 +			}
 +			cmd := exec.Command(os.Args[0], "-test.run=^TestDiscardPublicationRestart$")
@@ -671,11 +674,17 @@ index 0000000..8cd3c63
 +			if !errors.As(err, &exit) || exit.ExitCode() != 86 {
 +				t.Fatalf("interruption at %s: %v\n%s", step, err, out)
 +			}
-+			if step == "recovery-refused" {
++			if blocked {
 +				// An unreadable recovery record must block both Load and a
 +				// new Open; neither may replace the copy with a fresh one.
 +				marker := filepath.Join(s.discardDir(), "pending")
-+				if err := os.WriteFile(marker, []byte("not a recovery record"), 0o600); err != nil {
++				var err error
++				if step == "recovery-marker-missing" {
++					err = os.Remove(marker)
++				} else {
++					err = os.WriteFile(marker, []byte("not a recovery record"), 0o600)
++				}
++				if err != nil {
 +					t.Fatal(err)
 +				}
 +				if _, err := LoadID(s.Workdir, s.ID); !errors.Is(err, ErrDiscardRecovery) {

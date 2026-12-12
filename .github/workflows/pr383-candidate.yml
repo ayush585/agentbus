@@ -30,7 +30,7 @@ jobs:
           git fetch https://github.com/StaysUp/agentbus.git refs/pull/383/head
           git checkout --detach 6f47fc409fe666061c97496c5f63b8807c0cf86f
           git apply --index "$RUNNER_TEMP/candidate.patch"
-          test "$(git write-tree)" = ad3aa8a9e369cfe1566a156196033046cf45179f
+          test "$(git write-tree)" = bb60c84e558e58f717dc38c1cc86031fde911543
           git rev-parse HEAD
           git write-tree
           git diff --cached --stat
