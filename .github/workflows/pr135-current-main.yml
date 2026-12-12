@@ -1,0 +1,42 @@
+name: PR 135 current main verification
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [.github/workflows/pr135-current-main.yml]
+permissions:
+  contents: read
+jobs:
+  session-holds:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Merge exact PR head into current main
+        run: |
+          set -euo pipefail
+          git fetch https://github.com/StaysUp/agentbus.git main refs/pull/135/head
+          git checkout --detach 172e0a9
+          git -c user.name=Verification -c user.email=verification@example.invalid merge --no-commit --no-ff 3a11d8872232225c82182edc84b8be57a0aec54d
+          git rev-parse HEAD
+          git rev-parse MERGE_HEAD
+          git write-tree
+          test "$(git write-tree)" = 90bc1c3920006e0c9f208313122dd419ea53b20f
+          git diff --cached --stat
+      - name: Session hold lookup and query plan under race
+        run: |
+          set -o pipefail
+          go test -race ./store -run 'Test(SessionHoldsAreOpenHoldsOfTheSession|SessionHoldsReadOnlyRunEvents|OpenCountsHoldsByID|RestartClosesStaleHolds|OneRunEndedPerHold)$' -count=3 -v 2>&1 | tee "$RUNNER_TEMP/pr135.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr135-current-main
+          path: ${{ runner.temp }}/pr135.log
+          retention-days: 14
