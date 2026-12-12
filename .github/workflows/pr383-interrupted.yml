@@ -1,0 +1,45 @@
+name: PR 383 interrupted copy
+on:
+  push:
+    branches: [codex/383-review-ci]
+    paths: [pr383-interrupted.patch, .github/workflows/pr383-interrupted.yml]
+permissions:
+  contents: read
+jobs:
+  interrupted:
+    if: github.repository == 'ayush585/agentbus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Exact candidate
+        run: |
+          set -euo pipefail
+          cp pr383-interrupted.patch "$RUNNER_TEMP/candidate.patch"
+          git fetch https://github.com/StaysUp/agentbus.git refs/pull/383/head
+          git checkout --detach 6f47fc409fe666061c97496c5f63b8807c0cf86f
+          git apply --index "$RUNNER_TEMP/candidate.patch"
+          test "$(git write-tree)" = 160596f3f3d093eef3179bfc33c0b8ec4d7a423f
+          git rev-parse HEAD
+          git write-tree
+          git diff --cached --stat
+      - name: Record fold and separate process regressions
+        run: |
+          set -euo pipefail
+          go test -race ./applied ./store -count=1 -timeout=10m 2>&1 | tee "$RUNNER_TEMP/fold.log"
+          go test -race -tags integration ./cmd/agentbus -run '^Test(InterruptedCopyKeepsWorkUntilDiscard|UnrecordedCopyCleanPutAway)$' -count=3 -timeout=15m -v 2>&1 | tee "$RUNNER_TEMP/interrupted.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pr383-interrupted
+          path: |
+            ${{ runner.temp }}/fold.log
+            ${{ runner.temp }}/interrupted.log
+          retention-days: 14
